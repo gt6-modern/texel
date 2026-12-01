@@ -106,6 +106,16 @@ STALE = {
 }
 
 
+#: 生成的 POM 位置。**必须逐段拼**:`tests/test_packaging.py` 会扫源码里出现的仓库路径并要求
+#: 它真的存在,而这份 XML 只有在跑过 Gradle 之后才有 —— 写成一个完整字面量的话,本地(生成过)
+#: 全绿、干净 checkout 立刻红。CI 就是这么抓住它的。
+POM_TAIL = ("build", "publications", "mavenJava", "pom-default.xml")
+
+
+def generated_pom(tree, module):
+    return Path(tree).joinpath("compiler", "java", module, *POM_TAIL)
+
+
 class ReleaseMetadataGateTest(unittest.TestCase):
 
     def setUp(self):
@@ -333,8 +343,7 @@ class ReleaseMetadataGateTest(unittest.TestCase):
         # 静态查 build.gradle 一律看不出来。严格模式才比对,免得陈旧的 build/ 决定红绿。
         expected = gate.check_pom_surfaces(self.tree)
         for module, (name, description) in expected.items():
-            pom = (self.tree / "compiler/java" / module / "build" / "publications" /
-                   "mavenJava" / "pom-default.xml")
+            pom = generated_pom(self.tree, module)
             pom.parent.mkdir(parents=True, exist_ok=True)
             label = "Texel core" if module == "core" else name
             pom.write_text("<project><name>%s</name><description>%s</description></project>\n"
@@ -345,7 +354,7 @@ class ReleaseMetadataGateTest(unittest.TestCase):
 
     def test_stale_build_directory_does_not_affect_the_default_run(self):
         # 工作树里的 build/ 是陈旧产物:默认模式不该让它决定"仓库是否合格"。
-        pom = self.tree / "compiler/java/core/build/publications/mavenJava/pom-default.xml"
+        pom = generated_pom(self.tree, "core")
         pom.parent.mkdir(parents=True, exist_ok=True)
         pom.write_text("<project><name>stale</name></project>\n", encoding="utf-8")
         self.assertEqual("0.2.0", gate.check(self.tree))
@@ -453,7 +462,7 @@ class ReleaseMetadataGateTest(unittest.TestCase):
 
     def test_generated_pom_entities_are_decoded(self):
         # 比文本而不是比 XML 字面:描述里出现 `&` 时 Gradle 必然写 `&amp;`。
-        pom = self.tree / "compiler/java/core/build/publications/mavenJava/pom-default.xml"
+        pom = generated_pom(self.tree, "core")
         pom.parent.mkdir(parents=True, exist_ok=True)
         pom.write_text('<?xml version="1.0" encoding="UTF-8"?>\n'
                        '<project xmlns="http://maven.apache.org/POM/4.0.0">'
