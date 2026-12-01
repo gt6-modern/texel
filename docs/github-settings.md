@@ -56,7 +56,7 @@ non-fast-forward, required conversation resolution and PR rules. PR parameters:
   "required_approving_review_count": 1,
   "require_code_owner_review": true,
   "dismiss_stale_reviews_on_push": true,
-  "require_last_push_approval": true,
+  "require_last_push_approval": false,
   "required_review_thread_resolution": true
 }
 ```
@@ -70,12 +70,19 @@ Status check parameters:
 }
 ```
 
-A single CODEOWNER approval satisfies both approval conditions. Updating the branch
-may invalidate that approval. No merge queue is introduced. CodeQL is conditional
+A single CODEOWNER approval satisfies both approval conditions, and it may be the
+approval of whoever pushed the latest commit: with `require_last_push_approval`
+off, a maintainer can approve their own pull request and merge it. That is the
+deliberate trade for a two-maintainer repository — the alternative is that a PR
+authored by one of them cannot be merged while the other is unavailable.
+`dismiss_stale_reviews_on_push` stays on, so a push still voids earlier
+approvals and the approver has to approve the bytes that will actually land.
+No merge queue is introduced. CodeQL is conditional
 on successful internal and external PR evidence, with `tool: CodeQL`,
 `security_alerts_threshold: high_or_higher`, `alerts_threshold: errors`.
-Copilot review is advisory; its extra-approval default for unattributed Copilot PRs
-is retained. Human-created PRs do not acquire that special condition.
+Copilot review is advisory, runs on every push to a pull request, and its
+extra-approval default for unattributed Copilot PRs is retained. Human-created
+PRs do not acquire that special condition.
 
 Tag ruleset: active, include `refs/tags/v*`, deletion and non-fast-forward only,
 no bypass and no creation restriction. Do not use a temporary matching tag in the

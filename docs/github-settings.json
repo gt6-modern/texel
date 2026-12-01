@@ -158,7 +158,7 @@
             },
             "require_code_owner_review": true,
             "require_extra_approval_for_unattributed_changes": true,
-            "require_last_push_approval": true,
+            "require_last_push_approval": false,
             "required_approving_review_count": 1,
             "required_review_thread_resolution": true,
             "required_reviewers": []
@@ -181,7 +181,7 @@
         {
           "parameters": {
             "review_draft_pull_requests": true,
-            "review_on_push": false
+            "review_on_push": true
           },
           "type": "copilot_code_review"
         },

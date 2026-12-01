@@ -41,8 +41,12 @@ class GitHubSettingsTest(unittest.TestCase):
         review = rules['pull_request']
         self.assertEqual(1, review['required_approving_review_count'])
         for key in ['require_code_owner_review', 'dismiss_stale_reviews_on_push',
-                    'require_last_push_approval', 'required_review_thread_resolution']:
+                    'required_review_thread_resolution']:
             self.assertTrue(review[key], key)
+        # 推送者本人也可以批准自己的 PR:两人维护的仓库里,否则一方缺席就谁也合不了。
+        # 声明文件曾经写成 true(与线上不符),这条断言把口径钉在"一个人审就能合"。
+        self.assertFalse(review['require_last_push_approval'])
+        self.assertTrue(rules['copilot_code_review']['review_on_push'])
         checks = rules['required_status_checks']
         self.assertTrue(checks['strict_required_status_checks_policy'])
         self.assertEqual([{'context': 'CI required', 'integration_id': 15368}], checks['required_status_checks'])
