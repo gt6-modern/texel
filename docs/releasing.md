@@ -84,17 +84,24 @@ same version; that is the failure mode these checks exist for.
 
 Three further rules are cheap to state and were each a live hole at some point:
 
-- A link to this repository must use `master` and point at a path that exists in
-  the working tree. Absolute-only checking just moved the 404 from a relative
-  link to a hard-coded one; renaming a document or the default branch rots eight
-  URLs silently.
-- Fenced code blocks are not scanned: an example that contains Markdown is not a
-  link. Link scanning also understands `[x](url "title")` and `[x](<url>)`.
+- A link to this repository must use `master` and resolve, segment by segment, to
+  a path that exists in the working tree. Absolute-only checking just moved the
+  404 from a relative link to a hard-coded one; today the three pages carry 31 such
+  links over 12 distinct paths, and renaming a document or the default branch rots
+  all of them silently.
+- Code is not text: fenced blocks and inline spans are stripped before scanning, so
+  an example containing Markdown is not a link. Link scanning covers
+  `[x](url "title")`, `[x](<url>)`, reference definitions (including inside
+  blockquotes and list items, and with the target on the next line), `<a href>`,
+  `<img src>` and autolinks.
 - `python tools/check_release_metadata.py --require-generated-poms` compares the
-  POM that Gradle actually produced (`build/publications/mavenJava/pom-default.xml`)
-  against `ext.pomNames` / `ext.pomDescriptions`. The CI `build` job runs the two
-  `generatePomFileForMavenJavaPublication` tasks and then this mode, because a
-  green static check on `build.gradle` says nothing about what the registry gets.
+  POM that Gradle actually produced
+  (`compiler/java/<module>/build/publications/mavenJava/pom-default.xml`) against
+  `ext.pomNames` / `ext.pomDescriptions`, parsing the XML rather than comparing
+  text. The CI `build` job runs the two `generatePomFileForMavenJavaPublication`
+  tasks and then this mode, because a green static check on `build.gradle` says
+  nothing about what the registry gets. The flag is opt-in so that a stale `build/`
+  directory cannot decide whether the repository passes.
 
 ### GitHub environments
 

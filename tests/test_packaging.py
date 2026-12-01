@@ -86,7 +86,10 @@ class _Scanned(object):
                 rel = path.relative_to(ROOT).as_posix()
                 # 只排除明确的"非本仓库产物/语料"目录。不能写 startswith(".")：
                 # 那会把 .github/ 一起挡掉，而 CI workflow 里的路径引用恰恰要查。
-                if rel.startswith(("docs/", "tests/_sandbox/", "spec/conformance/cases/",
+                # tests/_tmp/ 是本仓库测试约定的 scratch 目录（临时夹具、草稿都在那儿），
+                # 不排除的话随便留个草稿就会把 Markdown 链接门禁搞红。
+                if rel.startswith(("docs/", "tests/_sandbox/", "tests/_tmp/",
+                                   "spec/conformance/cases/",
                                    ".git/", ".gradle-home/", ".review-",
                                    ".venv/", ".idea/", ".vscode/")):
                     continue

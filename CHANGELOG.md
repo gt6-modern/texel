@@ -9,24 +9,25 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - `expected.error_detail`: an optional negative-case file (Core §13.1, §13.2c; Extension §13.3.4)
   holding one substring per line. When present, a failing implementation must match at least one
   line, so "rejected with the right code for the wrong reason" no longer passes. Applied to the
-  38 PNG rejects that all share `PXL006`; `python_ref_verify` and the Java PNG gate both enforce it.
+  39 PNG rejects that all share `PXL006`; `python_ref_verify` and the Java PNG gate both enforce it.
 - `tools/check_release_metadata.py` now gates the release-page text itself, not just version
   numbers: each registry-facing page must exist, carry a required section set, stay above a
-  length floor and contain no relative link, and every Gradle subproject must carry a POM `name`
-  and a `description` above the floor. Links to this repository must use `master` and resolve to a
-  path that exists, fenced code is excluded from link scanning, and
-  `--require-generated-poms` compares the POM Gradle actually emits against those values (the CI
-  `build` job runs it after the `generatePomFileForMavenJavaPublication` tasks).
-  `tests/test_release_metadata.py` proves each rule can fail, including the 1,164-character page
-  that started this.
+  length floor and contain no relative link (inline, reference-style, HTML or autolink; fenced and
+  inline code excluded), and every Gradle subproject must carry a POM `name` and a `description`
+  above the floor. Links to this repository must use `master` and resolve, path segment by path
+  segment, to a file that exists; `--require-generated-poms` compares the POM Gradle actually
+  emits against those values (the CI `build` job runs it after the
+  `generatePomFileForMavenJavaPublication` tasks). `tests/test_release_metadata.py` proves each
+  rule can fail, including one page that had shrunk back to a ~1 KB stub.
 
 ### Changed
 - The three release surfaces now describe the same product. `texel-compiler`'s PyPI page was the
   25-line subdirectory README - 1,164 characters against the importer's 3,185 - and Maven Central
-  showed a one-clause POM description (38 characters for `texel-core`, 43 for `texel-cli`). Both
-  compiler pages now carry the positioning, component table, minimal document, guarantees,
-  verification steps, registry coordinates and community links the importer page already had, and
-  each page names the other half of the mirror.
+  showed a one-clause POM description (38 characters for `texel-core`, 42 for `texel-cli`). The
+  Python page now matches the importer's skeleton (positioning, component table, minimal document,
+  guarantees, verification, registry coordinates, community links), the Java page gets the same
+  positioning, guarantees, registries and community links around its own artifact table, build
+  instructions and Java API example, and each page names the other half of the mirror.
 - Per-module POM `name` and `description` state what the artifact does, which mirror half it is and
   which coordinate to use instead (`Texel Core` / `Texel CLI`, not `Texel core` / `Texel cli`).
   Maven Central renders only the POM for an artifact, so that text is the whole Maven-side page.

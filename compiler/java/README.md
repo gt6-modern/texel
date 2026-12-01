@@ -21,7 +21,7 @@ PxlCompiler.Compiled image = PxlCompiler.compile("entry.pxl", resolver);
 byte[] png = PngEncoder.encode(image.width(), image.height(), image.renderRgba());
 ```
 
-Public returned arrays and collections are defensive copies: `Compiled.renderRgba()` hands back a fresh array on every call. `PxlFormatException.code()` exposes stable `PXL001..PXL012` language codes.
+Public returned arrays are defensive copies (`Compiled.renderRgba()` hands back a fresh array on every call); returned collections are unmodifiable views, not copies. `PxlFormatException.code()` exposes stable `PXL001..PXL012` language codes.
 
 ## CLI
 
@@ -40,7 +40,7 @@ Exit codes distinguish success, usage/conflict, PXL format failure, and host I/O
 ./gradlew --no-daemon :cli:installDist
 ```
 
-Windows users may run `gradlew.bat`. If a custom Gradle cache is required, set `GRADLE_USER_HOME` to any writable directory; no machine-specific path is required. Archives are built with fixed timestamps and a stable entry order, so repeated builds of the same sources produce the same JAR bytes. That claim stops at the bundled `.asc` files: an OpenPGP signature packet embeds its own creation time, so a **signed** bundle differs between runs by construction. Byte equality therefore holds for the JARs, the sources/javadoc artifacts and the unsigned bundle — which is what the GitHub Release assets are compared against.
+Windows users may run `gradlew.bat`. If a custom Gradle cache is required, set `GRADLE_USER_HOME` to any writable directory; no machine-specific path is required. Archives are built with fixed timestamps and a stable entry order, so repeated builds of the same sources produce the same JAR bytes. That claim stops at signatures: an OpenPGP signature packet embeds its own creation time, so a signed bundle differs between runs by construction — and the `central.zip` attached to the GitHub Release is signed, because the release job builds it with `MAVEN_GPG_PRIVATE_KEY` present. Byte equality therefore holds for the JARs, the sources and javadoc artifacts, and an unsigned bundle. Nothing in this repository rebuilds and diffs the signed bundle, so treat its digest as a release-time fact rather than something you can reproduce.
 
 ## Guarantees
 

@@ -330,20 +330,166 @@ class ReleaseMetadataGateTest(unittest.TestCase):
 
     def test_generated_pom_mismatch_is_rejected(self):
         # 真正上网的是 Gradle 生成的那份 XML:key 拼错、`.get()` 返回 null,
-        # 静态查 build.gradle 一律看不出来。
+        # 静态查 build.gradle 一律看不出来。严格模式才比对,免得陈旧的 build/ 决定红绿。
+        expected = gate.check_pom_surfaces(self.tree)
+        for module, (name, description) in expected.items():
+            pom = (self.tree / "compiler/java" / module / "build" / "publications" /
+                   "mavenJava" / "pom-default.xml")
+            pom.parent.mkdir(parents=True, exist_ok=True)
+            label = "Texel core" if module == "core" else name
+            pom.write_text("<project><name>%s</name><description>%s</description></project>\n"
+                           % (label, description), encoding="utf-8")
+        with self.assertRaises(AssertionError) as caught:
+            gate.check(self.tree, require_generated_poms=True)
+        self.assertIn("generated POM name", str(caught.exception))
+
+    def test_stale_build_directory_does_not_affect_the_default_run(self):
+        # 工作树里的 build/ 是陈旧产物:默认模式不该让它决定"仓库是否合格"。
         pom = self.tree / "compiler/java/core/build/publications/mavenJava/pom-default.xml"
         pom.parent.mkdir(parents=True, exist_ok=True)
-        pom.write_text("<project><name>Texel core</name><description>x</description></project>\n",
-                       encoding="utf-8")
-        with self.assertRaises(AssertionError) as caught:
-            gate.check(self.tree)
-        self.assertIn("generated POM name", str(caught.exception))
+        pom.write_text("<project><name>stale</name></project>\n", encoding="utf-8")
+        self.assertEqual("0.2.0", gate.check(self.tree))
 
     def test_generated_poms_can_be_required(self):
         # CI 的 Java 作业先跑生成任务再带这个开关:缺文件必须红,而不是悄悄跳过。
         with self.assertRaises(AssertionError) as caught:
             gate.check(self.tree, require_generated_poms=True)
         self.assertIn("no generated POM for module", str(caught.exception))
+
+    def test_documented_markdown_bypasses_are_all_caught(self):
+        """每一种合法 Markdown 写法都是一条绕过路径:逐条钉住,不留"没人这么写"的侥幸。"""
+        cases = (
+            ("inline with title", '\n[r](../../README.md "repo")\n'),
+            ("blockquote definition", "\n> [r]: ../../README.md\n"),
+            ("list-item definition", "\n- [r]: ../../README.md\n"),
+            ("definition target on next line", "\n[r]:\n   ../../README.md\n"),
+            ("html href", '\n<a href="../../README.md">x</a>\n'),
+            ("html img src", '\n<img src="../../x.png">\n'),
+        )
+        relative = "compiler/python/README.md"
+        for label, suffix in cases:
+            with self.subTest(case=label):
+                self.setUp()
+                self.override(relative, self.page_of(relative) + suffix)
+                with self.assertRaises(AssertionError) as caught:
+                    gate.check(self.tree)
+                self.assertIn("relative links", str(caught.exception))
+
+    def test_inline_code_and_fences_are_not_links(self):
+        # 三页已经在用 `[texel-importer](https://…)` 这种行内写法:示例里出现相对路径不该红。
+        relative = "compiler/python/README.md"
+        self.override(relative, self.page_of(relative) +
+                      '\n示例见 `[r](../../README.md)`,再如:\n\n```md\n[r](../../README.md)\n```\n')
+        self.assertEqual("0.2.0", gate.check(self.tree))
+
+    def test_autolink_is_checked(self):
+        relative = "compiler/python/README.md"
+        self.override(relative, self.page_of(relative) +
+                      "\n<https://github.com/gt6-modern/texel/blob/main/README.md>\n")
+        with self.assertRaises(AssertionError) as caught:
+            gate.check(self.tree)
+        self.assertIn("branch other than", str(caught.exception))
+
+    def test_repository_paths_are_matched_exactly(self):
+        # Windows 上 `Path.exists()` 对这三种写法都点头,而 GitHub 上它们都是 404。
+        relative = "compiler/python/README.md"
+        for rest in ("readme.md", "docs\\README.md", "../README.md"):
+            with self.subTest(path=rest):
+                self.setUp()
+                self.override(relative, self.page_of(relative) +
+                              "\n[g](https://github.com/gt6-modern/texel/blob/master/%s)\n" % rest)
+                with self.assertRaises(AssertionError) as caught:
+                    gate.check(self.tree)
+                self.assertIn("do not exist", str(caught.exception))
+
+    def test_headings_use_the_same_scannable_text_as_links(self):
+        """链接扫的是剥掉代码后的正文,标题也必须扫同一份文本。
+
+        否则把 `## Registries` 挪进围栏只是把标题藏起来,判据照旧满足。
+        """
+        sections = gate.PYPI_PAGES[1][2]
+        stripped = "\n".join("## %s\n\n%s\n" % (s, "x" * 600)
+                             for s in sections if s != "Registries")
+        relative = "compiler/python/README.md"
+        self.override(relative, "# S\n\n" + stripped + "\n```md\n## Registries\n```\n")
+        with self.assertRaises(AssertionError) as caught:
+            gate.check(self.tree)
+        self.assertIn("Registries", str(caught.exception))
+
+        # 反向:ATX 收尾 `#` 与 `##\t` 两种写法都是合法标题,不能假红。
+        self.setUp()
+        self.override(relative, self.page_of(relative)
+                      .replace("## Registries", "## Registries ##", 1)
+                      .replace("## Guarantees", "##\tGuarantees", 1))
+        self.assertEqual("0.2.0", gate.check(self.tree))
+
+    def test_gradle_include_forms_are_all_parsed(self):
+        # `include("cli")` 是合法 Groovy:只认 `include 'x'` 会让 texel-cli 从检查集合里消失。
+        self.override("compiler/java/settings.gradle", "include 'core'\ninclude(\"cli\")\n")
+        self.override("compiler/java/build.gradle",
+                      "ext.pomNames = ['core': 'Texel Core']\n"
+                      "ext.pomDescriptions = [\n  'core': ['%s'].join(' '),\n]\n"
+                      % ("core description " * 10))
+        with self.assertRaises(AssertionError) as caught:
+            gate.check(self.tree)
+        self.assertIn("'cli'", str(caught.exception))
+
+    def test_unparseable_include_is_rejected(self):
+        self.override("compiler/java/settings.gradle", "include('core')\ninclude subprojects\n")
+        with self.assertRaises(AssertionError) as caught:
+            gate.check(self.tree)
+        self.assertIn("cannot parse", str(caught.exception))
+
+    def test_commented_out_pom_entry_does_not_count(self):
+        self.override("compiler/java/build.gradle",
+                      "ext.pomNames = [\n  //'core': 'Texel Core',\n  'cli': 'Texel CLI',\n]\n"
+                      "ext.pomDescriptions = [\n"
+                      "  'core': ['%s'].join(' '),\n"
+                      "  'cli': ['%s'].join(' '),\n]\n"
+                      % ("core description " * 10, "cli description " * 10))
+        with self.assertRaises(AssertionError) as caught:
+            gate.check(self.tree)
+        self.assertIn("'core'", str(caught.exception))
+
+    def test_generated_pom_entities_are_decoded(self):
+        # 比文本而不是比 XML 字面:描述里出现 `&` 时 Gradle 必然写 `&amp;`。
+        pom = self.tree / "compiler/java/core/build/publications/mavenJava/pom-default.xml"
+        pom.parent.mkdir(parents=True, exist_ok=True)
+        pom.write_text('<?xml version="1.0" encoding="UTF-8"?>\n'
+                       '<project xmlns="http://maven.apache.org/POM/4.0.0">'
+                       '<name>A &amp; B</name><description>x &lt; y</description></project>\n',
+                       encoding="utf-8")
+        self.assertEqual("A & B", gate.pom_text(pom, "name"))
+        self.assertEqual("x < y", gate.pom_text(pom, "description"))
+
+    def test_readme_table_fields_may_be_reordered(self):
+        # TOML 内联表的字段顺序自由:`content-type` 写在 `file` 前面一样合法。
+        self.override("compiler/python/pyproject.toml",
+                      '[project]\nname = "texel-compiler"\nversion = "0.2.0"\n'
+                      'readme = {content-type = "text/markdown", file = "README.md"}\n')
+        self.assertEqual("0.2.0", gate.check(self.tree))
+
+    def test_unparseable_inline_link_fails_loudly(self):
+        """正则门禁最大的风险是静默漏检:认不出的写法必须红,而不是当作没有链接。"""
+        relative = "compiler/python/README.md"
+        self.override(relative, self.page_of(relative) + "\n[r](../../README.md\n")
+        with self.assertRaises(AssertionError) as caught:
+            gate.check(self.tree)
+        self.assertIn("cannot parse", str(caught.exception))
+
+    def test_nested_parentheses_destination_fails_closed(self):
+        # 不支持的形状允许报错,但不许放行:嵌套括号会被切碎成 `../../(a`,结论仍是红。
+        relative = "compiler/python/README.md"
+        self.override(relative, self.page_of(relative) + "\n[r](../../(a)).md)\n")
+        with self.assertRaises(AssertionError):
+            gate.check(self.tree)
+
+    def test_html_attribute_without_quotes_is_caught(self):
+        relative = "compiler/python/README.md"
+        self.override(relative, self.page_of(relative) + "\n<a href=../../README.md>x</a>\n")
+        with self.assertRaises(AssertionError) as caught:
+            gate.check(self.tree)
+        self.assertIn("relative links", str(caught.exception))
 
     def test_declared_readme_must_exist(self):
         # 页面文件本身在,但 pyproject 把它指到别处:门禁查的必须是 `readme` 声明的那一份。
