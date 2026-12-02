@@ -11,6 +11,11 @@ class GitHubSettingsTest(unittest.TestCase):
     def setUpClass(cls):
         cls.data = json.loads((ROOT / 'docs/github-settings.json').read_text(encoding='utf-8'))
 
+    def ruleset(self, name):
+        matches = [r for r in self.data['rulesets'] if r['name'] == name]
+        self.assertEqual(1, len(matches), name)
+        return matches[0]
+
     def test_repository_and_security_settings(self):
         repo = self.data['repository']
         self.assertEqual('public', repo['visibility'])
@@ -31,27 +36,55 @@ class GitHubSettingsTest(unittest.TestCase):
         self.assertEqual('configured', self.data['codeql']['state'])
         self.assertEqual(['actions', 'python'], self.data['codeql']['languages'])
 
-    def test_single_codeowner_approval_and_strict_trusted_check(self):
-        branch = next(r for r in self.data['rulesets'] if r['target'] == 'branch')
-        self.assertEqual('active', branch['enforcement'])
-        self.assertEqual([], branch['bypass_actors'])
-        self.assertEqual({'ref_name': {'include': ['~DEFAULT_BRANCH'], 'exclude': []}}, branch['conditions'])
-        rules = {r['type']: r.get('parameters', {}) for r in branch['rules']}
-        self.assertTrue({'deletion', 'non_fast_forward', 'copilot_code_review'} <= set(rules))
-        review = rules['pull_request']
-        self.assertEqual(1, review['required_approving_review_count'])
-        for key in ['require_code_owner_review', 'dismiss_stale_reviews_on_push',
-                    'required_review_thread_resolution']:
+    def test_approvals_are_bypassable_only_for_org_admins(self):
+        """审批与状态检查必须分属两个规则集。
+
+        GitHub 不允许任何人批准自己的 PR(`422 Can not approve your own pull
+        request`),所以"作者一个人也能合"只能靠 bypass;而 bypass 会绕过**所在规则集的
+        全部规则**——把审批和要求检查放在同一个规则集里,admin 就能连红 CI 一起合过去。
+        """
+        approvals = self.ruleset("Default branch approvals")
+        self.assertEqual("branch", approvals["target"])
+        self.assertEqual("active", approvals["enforcement"])
+        self.assertEqual({"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+                         approvals["conditions"])
+        self.assertEqual([{"actor_id": None, "actor_type": "OrganizationAdmin",
+                           "bypass_mode": "always"}], approvals["bypass_actors"])
+        rules = {r["type"]: r.get("parameters", {}) for r in approvals["rules"]}
+        self.assertEqual({"pull_request", "copilot_code_review"}, set(rules))
+        review = rules["pull_request"]
+        self.assertEqual(1, review["required_approving_review_count"])
+        for key in ["require_code_owner_review", "dismiss_stale_reviews_on_push",
+                    "required_review_thread_resolution"]:
             self.assertTrue(review[key], key)
-        # 推送者本人也可以批准自己的 PR:两人维护的仓库里,否则一方缺席就谁也合不了。
-        # 声明文件曾经写成 true(与线上不符),这条断言把口径钉在"一个人审就能合"。
-        self.assertFalse(review['require_last_push_approval'])
-        self.assertTrue(rules['copilot_code_review']['review_on_push'])
-        checks = rules['required_status_checks']
-        self.assertTrue(checks['strict_required_status_checks_policy'])
-        self.assertEqual([{'context': 'CI required', 'integration_id': 15368}], checks['required_status_checks'])
+        self.assertFalse(review["require_last_push_approval"])
+        self.assertTrue(rules["copilot_code_review"]["review_on_push"])
+        # 状态检查不在这一个规则集里:否则被 bypass 一起带走。
+        self.assertNotIn("required_status_checks", rules)
+
+    def test_checks_ruleset_has_no_bypass(self):
+        governance = self.ruleset("Default branch governance")
+        self.assertEqual("branch", governance["target"])
+        self.assertEqual("active", governance["enforcement"])
+        self.assertEqual({"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+                         governance["conditions"])
+        self.assertEqual([], governance["bypass_actors"])
+        rules = {r["type"]: r.get("parameters", {}) for r in governance["rules"]}
+        self.assertEqual({"deletion", "non_fast_forward", "required_status_checks"}, set(rules))
+        checks = rules["required_status_checks"]
+        self.assertTrue(checks["strict_required_status_checks_policy"])
+        self.assertEqual([{"context": "CI required", "integration_id": 15368}],
+                         checks["required_status_checks"])
         # External-fork analysis is a prerequisite; advisory mode must not silently become required.
-        self.assertNotIn('code_scanning', rules)
+        self.assertNotIn("code_scanning", rules)
+
+    def test_no_bypass_may_cover_a_required_check(self):
+        """这条是"拆两个规则集"的理由本身:凡是带 required_status_checks 的规则集,
+        都不许有 bypass —— 否则 admin 能绕过红 CI。"""
+        for ruleset in self.data["rulesets"]:
+            types = {r["type"] for r in ruleset["rules"]}
+            if "required_status_checks" in types:
+                self.assertEqual([], ruleset["bypass_actors"], ruleset["name"])
 
     def test_version_tags_cannot_move_or_be_deleted(self):
         tags = next(r for r in self.data['rulesets'] if r['target'] == 'tag')
