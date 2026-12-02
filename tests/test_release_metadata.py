@@ -443,6 +443,21 @@ class ReleaseMetadataGateTest(unittest.TestCase):
             gate.check(self.tree)
         self.assertIn("'cli'", str(caught.exception))
 
+    def test_multiline_include_lists_every_module(self):
+        # `include('core',` 换行 `'cli')` 是合法 Groovy:只读首行会漏掉 cli。
+        self.override("compiler/java/settings.gradle", "include('core',\n        'cli')\n")
+        self.override("compiler/java/build.gradle",
+                      "ext.pomNames = ['core': 'Texel Core']\n"
+                      "ext.pomDescriptions = [\n  'core': ['%s'].join(' '),\n]\n"
+                      % ("core description " * 10))
+        with self.assertRaises(AssertionError) as caught:
+            gate.check(self.tree)
+        self.assertIn("'cli'", str(caught.exception))
+
+    def test_one_include_statement_may_list_several_modules(self):
+        self.override("compiler/java/settings.gradle", "include 'core', 'cli'\n")
+        self.assertEqual(["core", "cli"], gate.gradle_modules("include 'core', 'cli'\n"))
+
     def test_unparseable_include_is_rejected(self):
         self.override("compiler/java/settings.gradle", "include('core')\ninclude subprojects\n")
         with self.assertRaises(AssertionError) as caught:

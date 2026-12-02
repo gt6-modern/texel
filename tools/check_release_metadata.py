@@ -333,7 +333,7 @@ def check_page(root, name, path, sections, minimum):
 #: 有人把写法统一一下,模块就从"要检查的集合"里**静默消失**——而那正是这道门禁要防的
 #: "Central 上出现空 name"。所以这里只认行首的 `include`,名字再从整行里抠;抠不出名字
 #: 的行一律报错,不做静默跳过。
-GRADLE_INCLUDE = re.compile(r"(?m)^[ \t]*include[ \t]*\(?[ \t]*([^\n]*)$")
+GRADLE_INCLUDE = re.compile(r"(?m)^[ \t]*include\b[ \t]*(.*)$")
 GROOVY_BLOCK_COMMENT = re.compile(r"(?s)/\*.*?\*/")
 GROOVY_LINE_COMMENT = re.compile(r"(?m)//.*$")
 
@@ -344,15 +344,33 @@ def strip_groovy_comments(text):
 
 
 def gradle_modules(settings):
-    """`settings.gradle` 里声明的子项目名;解析不出的 include 行直接失败。"""
+    """`settings.gradle` 里声明的子项目名。
+
+    一次列多个、以及换行写(`include('core',` 换行 `'cli')`)都是合法 Groovy。只读首行会让
+    后面列出的模块**静默消失**——那正是这道门禁要防的"Central 上出现空 name",所以括号
+    没配平就继续吃下一行,行的正文里一个名字都抠不出来就直接失败。
+    """
+    lines = settings.splitlines()
     modules = []
     unparsed = []
-    for match in GRADLE_INCLUDE.finditer(settings):
-        names = re.findall(r"""['"]([^'"]+)['"]""", match.group(1))
+    index = 0
+    while index < len(lines):
+        match = GRADLE_INCLUDE.match(lines[index])
+        if match is None:
+            index += 1
+            continue
+        statement = match.group(1)
+        depth = statement.count("(") - statement.count(")")
+        while depth > 0 and index + 1 < len(lines):
+            index += 1
+            statement += " " + lines[index]
+            depth += lines[index].count("(") - lines[index].count(")")
+        names = re.findall(r"""['"]([^'"]+)['"]""", statement)
         if names:
             modules.extend(names)
         else:
-            unparsed.append(match.group(0).strip())
+            unparsed.append(lines[index].strip())
+        index += 1
     if unparsed:
         raise AssertionError("cannot parse these include lines: %r" % (unparsed[:3],))
     return modules

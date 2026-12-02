@@ -249,8 +249,12 @@ That last rule exists because a published version's bytes are final. Rebuilding 
 same commit produces the same jars (Gradle archives are pinned with
 `preserveFileTimestamps = false` and `reproducibleFileOrder = true`) and the same
 wheels (`SOURCE_DATE_EPOCH` is the commit time), but the sdist and the SPDX SBOM
-still carry build-time data, so replacing assets on a re-run could leave the release
-page describing files that no longer match what PyPI and Central accepted.
+still carry build-time data, the Central bundle stamps a fresh `lastUpdated` into
+`maven-metadata.xml` on every publish, and a signed bundle embeds signature times
+on top of that. Replacing assets on a re-run could therefore leave the release page
+describing files that no longer match what PyPI and Central accepted. Measured on
+this repository: two `clean` builds of `centralBundle` give 67 entries, 57 of them
+byte-identical, the other 10 being `maven-metadata.xml` and its checksums.
 
 Never move or delete a `v*` tag: the tag ruleset has no bypass. If the tagged
 commit is wrong, publish a new patch version. Immutable releases lock assets and
