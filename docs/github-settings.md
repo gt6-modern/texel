@@ -80,11 +80,17 @@ rule, not a setting. `require_last_push_approval` off means the approver does no
 have to be distinct from the *last pusher*, which matters when one maintainer
 pushes to the other's branch. `dismiss_stale_reviews_on_push` stays on, so a push
 still voids earlier approvals and the approver has to approve the bytes that will
-actually land. `copilot_code_review` stays in this ruleset, runs on every push,
-and its extra-approval default for unattributed Copilot PRs is retained;
-human-created PRs do not acquire that special condition. Never move approvals into
-the checked ruleset or status checks into this one: the bypass must stay scoped to
-the thing it is allowed to waive.
+actually land.
+
+`copilot_code_review` stays in this ruleset, so a push to a pull request that targets
+the default branch is reviewed again, provided the author has Copilot access (a
+personal licence, an organisation policy, or the organisation's no-licence setting).
+A pull request aimed at any other branch gets no automatic review from this rule. Its
+extra-approval default for unattributed Copilot PRs is retained; human-created PRs do
+not acquire that special condition.
+
+Never move approvals into the checked ruleset or status checks into this one: the
+bypass must stay scoped to the thing it is allowed to waive.
 
 Governance ruleset: active, no bypass actors, same `~DEFAULT_BRANCH` include.
 Status check parameters:
