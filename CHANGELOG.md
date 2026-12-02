@@ -9,7 +9,37 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - `expected.error_detail`: an optional negative-case file (Core §13.1, §13.2c; Extension §13.3.4)
   holding one substring per line. When present, a failing implementation must match at least one
   line, so "rejected with the right code for the wrong reason" no longer passes. Applied to the
-  38 PNG rejects that all share `PXL006`; `python_ref_verify` and the Java PNG gate both enforce it.
+  39 PNG rejects that all share `PXL006`; `python_ref_verify` and the Java PNG gate both enforce it.
+- `tools/check_release_metadata.py` now gates the release-page text itself, not just version
+  numbers: each registry-facing page must exist, carry a required section set, stay above a
+  length floor and contain no relative link (inline, reference-style, HTML or autolink; fenced and
+  inline code excluded), and every Gradle subproject must carry a POM `name` and a `description`
+  above the floor. Links to this repository must use `master` and resolve, path segment by path
+  segment, to a file that exists; `--require-generated-poms` compares the POM Gradle actually
+  emits against those values (the CI `build` job runs it after the
+  `generatePomFileForMavenJavaPublication` tasks). `tests/test_release_metadata.py` proves each
+  rule can fail, including one page that had shrunk back to a ~1 KB stub.
+
+### Changed
+- The three release surfaces now describe the same product. `texel-compiler`'s PyPI page was the
+  25-line subdirectory README - 1,164 characters against the importer's 3,185 - and Maven Central
+  showed a one-clause POM description (38 characters for `texel-core`, 42 for `texel-cli`). The
+  Python page now matches the importer's skeleton (positioning, component table, minimal document,
+  guarantees, verification, registry coordinates, community links), the Java page gets the same
+  positioning, guarantees, registries and community links around its own artifact table, build
+  instructions and Java API example, and each page names the other half of the mirror.
+- Per-module POM `name` and `description` state what the artifact does, which mirror half it is and
+  which coordinate to use instead (`Texel Core` / `Texel CLI`, not `Texel core` / `Texel cli`).
+  Maven Central renders only the POM for an artifact, so that text is the whole Maven-side page.
+- Every Markdown link in the release-page sources is now an absolute URL. PyPI renders
+  `long_description` verbatim and does not rewrite relative paths, so the published pages carried
+  13 targets on the importer page (`README.zh-CN.md`, `spec/PXL.md`, `LICENSE`,
+  `samples/MANIFEST.tsv`, ...) and 2 on each compiler README (`../../README.md`,
+  `../../spec/PXL.md`) that resolved against `pypi.org` and returned 404. The absolute URLs are
+  pinned to the repository's `master` branch, which is the only published head.
+- Both `pyproject.toml` files gained `keywords`, `Changelog` / `Specification` project URLs and a
+  cross-link to the sibling package and the Java artifacts; `Documentation` now points at
+  `docs/getting-started.md` instead of the repository `#readme` anchor.
 
 ### Fixed
 - Core §8.5 now states that a value check depending on another chunk must first establish that the

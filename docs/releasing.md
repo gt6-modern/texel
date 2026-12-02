@@ -72,6 +72,37 @@ Register both as **pending** publishers (the projects do not exist before the
 first upload). `Workflow name` is the file name only, and the environment name must
 be filled in.
 
+PyPI renders `readme` verbatim as the project page, and it does **not** rewrite
+relative links: the page lives under `/project/<name>/`, so `../../README.md` or
+`spec/PXL.md` resolve to a 404 on `pypi.org`. Every link in a release page must be
+absolute. `python tools/check_release_metadata.py` enforces that, together with a
+minimum length and a required section set for `README.md`,
+`compiler/python/README.md` and `compiler/java/README.md` — the three pages a
+registry shows — and the POM `name`/`description` that Maven Central renders in
+place of a README. 0.1.0 shipped 3,185 / 1,164 / 38 characters of page text on the
+same version; that is the failure mode these checks exist for.
+
+Three further rules are cheap to state and were each a live hole at some point:
+
+- A link to this repository must use `master` and resolve, segment by segment, to
+  a path that exists in the working tree. Absolute-only checking just moved the
+  404 from a relative link to a hard-coded one; today the three pages carry 31 such
+  links over 12 distinct paths, and renaming a document or the default branch rots
+  all of them silently.
+- Code is not text: fenced blocks and inline spans are stripped before scanning, so
+  an example containing Markdown is not a link. Link scanning covers
+  `[x](url "title")`, `[x](<url>)`, reference definitions (including inside
+  blockquotes and list items, and with the target on the next line), `<a href>`,
+  `<img src>` and autolinks.
+- `python tools/check_release_metadata.py --require-generated-poms` compares the
+  POM that Gradle actually produced
+  (`compiler/java/<module>/build/publications/mavenJava/pom-default.xml`) against
+  `ext.pomNames` / `ext.pomDescriptions`, parsing the XML rather than comparing
+  text. The CI `build` job runs the two `generatePomFileForMavenJavaPublication`
+  tasks and then this mode, because a green static check on `build.gradle` says
+  nothing about what the registry gets. The flag is opt-in so that a stale `build/`
+  directory cannot decide whether the repository passes.
+
 ### GitHub environments
 
 `release` (GPG secrets), `pypi-importer`, `pypi-compiler`, `maven-central` (Portal
@@ -218,8 +249,12 @@ That last rule exists because a published version's bytes are final. Rebuilding 
 same commit produces the same jars (Gradle archives are pinned with
 `preserveFileTimestamps = false` and `reproducibleFileOrder = true`) and the same
 wheels (`SOURCE_DATE_EPOCH` is the commit time), but the sdist and the SPDX SBOM
-still carry build-time data, so replacing assets on a re-run could leave the release
-page describing files that no longer match what PyPI and Central accepted.
+still carry build-time data, the Central bundle stamps a fresh `lastUpdated` into
+`maven-metadata.xml` on every publish, and a signed bundle embeds signature times
+on top of that. Replacing assets on a re-run could therefore leave the release page
+describing files that no longer match what PyPI and Central accepted. Measured on
+this repository: two `clean` builds of `centralBundle` give 67 entries, 57 of them
+byte-identical, the other 10 being `maven-metadata.xml` and its checksums.
 
 Never move or delete a `v*` tag: the tag ruleset has no bypass. If the tagged
 commit is wrong, publish a new patch version. Immutable releases lock assets and
