@@ -48,19 +48,51 @@ and cannot approve PRs. Enable full-length SHA pinning after the pinned workflow
 lands. Dependabot updates Actions monthly; Gradle updates may be absent because
 production has no external dependencies (AGENTS.md contract 7).
 
-Default branch ruleset: active, no bypass, `~DEFAULT_BRANCH` include; deletion,
-non-fast-forward, required conversation resolution and PR rules. PR parameters:
+Default-branch protection is **two rulesets**, split by what may be waived:
+
+| Ruleset | Rules | Bypass |
+| --- | --- | --- |
+| Default branch approvals | `pull_request`, `copilot_code_review` | `OrganizationAdmin`, `bypass_mode: always` |
+| Default branch governance | `deletion`, `non_fast_forward`, `required_status_checks` | none |
+
+The split exists because GitHub does not let anybody approve their own pull
+request: the review API answers `422 "Can not approve your own pull request"` and
+the UI does not offer *Approve* on your own PR. A bypass actor bypasses **every
+rule in its own ruleset**, so keeping approvals and status checks together would
+mean an admin could also merge red CI. Split this way, an organization admin can
+merge a pull request they authored alone, while `CI required` still blocks
+everybody — admin included.
+
+Approvals ruleset: active, `~DEFAULT_BRANCH` include. PR parameters:
 
 ```json
 {
   "required_approving_review_count": 1,
   "require_code_owner_review": true,
   "dismiss_stale_reviews_on_push": true,
-  "require_last_push_approval": true,
+  "require_last_push_approval": false,
   "required_review_thread_resolution": true
 }
 ```
 
+An approval must come from someone other than the author — that is a platform
+rule, not a setting. `require_last_push_approval` off means the approver does not
+have to be distinct from the *last pusher*, which matters when one maintainer
+pushes to the other's branch. `dismiss_stale_reviews_on_push` stays on, so a push
+still voids earlier approvals and the approver has to approve the bytes that will
+actually land.
+
+`copilot_code_review` stays in this ruleset, so a push to a pull request that targets
+the default branch is reviewed again, provided the author has Copilot access (a
+personal licence, an organisation policy, or the organisation's no-licence setting).
+A pull request aimed at any other branch gets no automatic review from this rule. Its
+extra-approval default for unattributed Copilot PRs is retained; human-created PRs do
+not acquire that special condition.
+
+Never move approvals into the checked ruleset or status checks into this one: the
+bypass must stay scoped to the thing it is allowed to waive.
+
+Governance ruleset: active, no bypass actors, same `~DEFAULT_BRANCH` include.
 Status check parameters:
 
 ```json
@@ -70,12 +102,9 @@ Status check parameters:
 }
 ```
 
-A single CODEOWNER approval satisfies both approval conditions. Updating the branch
-may invalidate that approval. No merge queue is introduced. CodeQL is conditional
+No merge queue is introduced. CodeQL is conditional
 on successful internal and external PR evidence, with `tool: CodeQL`,
 `security_alerts_threshold: high_or_higher`, `alerts_threshold: errors`.
-Copilot review is advisory; its extra-approval default for unattributed Copilot PRs
-is retained. Human-created PRs do not acquire that special condition.
 
 Tag ruleset: active, include `refs/tags/v*`, deletion and non-fast-forward only,
 no bypass and no creation restriction. Do not use a temporary matching tag in the
@@ -113,11 +142,14 @@ the target configuration as a silent fallback.
 
 ## Break-glass exercise
 
-Save the complete default-branch ruleset. Temporarily remove only the required
-status/code-scanning rule under test. Confirm PR/approval/conversation/deletion/
-force-push protections remain; strict base freshness disappears with the status
-rule. Restore the original parameters, including integration ID 15368 and
-`strict_required_status_checks_policy: true`, and compare every field.
+Save both default-branch rulesets. Temporarily remove only the required
+status/code-scanning rule under test from **Default branch governance**, and
+confirm the approval, conversation, deletion and force-push protections still
+apply; strict base freshness disappears with the status rule. Restore the original
+parameters, including integration ID 15368 and
+`strict_required_status_checks_policy: true`, and compare every field. Do not
+"test" the bypass by moving rules between the two rulesets: the governance ruleset
+must never acquire bypass actors.
 For release-environment recovery, a complete PUT may temporarily set
 `can_admins_bypass: true`; preserve all other fields and policies, restore false,
 and record the change. This is an emergency procedure, not a routine bypass.
