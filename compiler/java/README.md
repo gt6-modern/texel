@@ -21,7 +21,7 @@ PxlCompiler.Compiled image = PxlCompiler.compile("entry.pxl", resolver);
 byte[] png = PngEncoder.encode(image.width(), image.height(), image.renderRgba());
 ```
 
-Public returned arrays are defensive copies (`Compiled.renderRgba()` hands back a fresh array on every call); returned collections are unmodifiable views, not copies. `PxlFormatException.code()` exposes stable `PXL001..PXL012` language codes.
+`Compiled.renderRgba()` hands back a fresh array on every call, and `Compiled.dependencies()` returns an unmodifiable view. `PxlCompiler.dependencies(...)` is the batch entry: it appends what it read into the `partial` list you pass in, so that list is yours to mutate. `PxlFormatException.code()` exposes stable `PXL001..PXL012` language codes.
 
 ## CLI
 

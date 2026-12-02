@@ -111,8 +111,13 @@ PAGE_HTML_ATTR = re.compile(
     r"""(?i)\b(?:href|src)[ \t]*=[ \t]*(?:"([^"]+)"|'([^']+)'|([^\s>"']+))""")
 PAGE_AUTOLINK = re.compile(r"<((?:https?|mailto):[^>\s]+)>")
 #: 围栏代码块与行内代码里的内容不是链接:示例里出现 Markdown 片段不该让门禁变红。
-PAGE_FENCE = re.compile(r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?^ {0,3}\1[ \t]*$")
-PAGE_INLINE_CODE = re.compile(r"`+[^`\n]*`+")
+#: 两个都按 CommonMark 的**长度规则**来,不能用 `\1` 或 `(`+)…`+` 图省事:
+#: * 结束围栏必须同字符、且长度**不小于**开始围栏,所以 `~~~` 开、`~~~~` 关是合法结束。
+#:   把"必须等长"写死,匹配会越过这个结束点,把后面的真实链接一起吞掉——静默放行。
+#: * 代码 span 的反引号串必须**整段等长**:`` ` [r](…) `` `` 首尾是 1 个和 2 个反引号,
+#:   它不是代码,里面的相对链接必须照样被扫到。
+PAGE_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+PAGE_INLINE_CODE = re.compile(r"(`+)(?!`)[^`\n]*?(?<!`)\1(?!`)")
 #: 行内链接的起始标记。**这道门禁只支持常见写法**,所以每出现一个 `](` 都必须被
 #: `PAGE_LINK` 解析掉;解析不掉的宁可报错,也不要静默放行——静默放行正是这些洞的来源。
 PAGE_INLINE_LINK_START = re.compile(r"\]\(")
@@ -129,9 +134,30 @@ REPO_LINK = re.compile(
     r"^https://github\.com/gt6-modern/texel/(?:blob|tree)/([^/]+)/(.+?)(?:[?#].*)?$")
 
 
+def strip_fences(text):
+    """剥掉围栏代码块:结束围栏须同字符、长度不小于开始围栏,且其后没有别的内容。"""
+    kept = []
+    opening = None
+    for line in text.split("\n"):
+        match = PAGE_FENCE_OPEN.match(line)
+        if opening is None:
+            if match is not None:
+                opening = (match.group(1)[0], len(match.group(1)))
+                kept.append("")
+                continue
+            kept.append(line)
+            continue
+        if (match is not None and match.group(1)[0] == opening[0]
+                and len(match.group(1)) >= opening[1]
+                and not line.strip()[len(match.group(1)):].strip()):
+            opening = None
+        kept.append("")
+    return "\n".join(kept)
+
+
 def scannable_text(text):
     """剥掉围栏代码与行内代码:留在里面的 Markdown 是示例,不是这条页面的链接。"""
-    return PAGE_INLINE_CODE.sub("", PAGE_FENCE.sub("", text))
+    return PAGE_INLINE_CODE.sub("", strip_fences(text))
 
 
 def link_targets(text):
@@ -198,6 +224,24 @@ def repo_path_exists(root, rest):
 
 
 
+def project_table(text):
+    """只取 `[project]` 表的内容。
+
+    PEP 621 的发布正文来自 `[project].readme`;`[tool.*]` 里同名的 `readme` 与发布无关。
+    整文件搜索会让后者抢先命中,于是门禁去查一个没人发布的文件。
+    """
+    block = []
+    inside = False
+    for line in text.split("\n"):
+        header = re.match(r"^[ \t]*\[([^\]]+)\][ \t]*$", line)
+        if header is not None:
+            inside = header.group(1).strip() == "project"
+            continue
+        if inside:
+            block.append(line)
+    return "\n".join(block)
+
+
 def resolve_readme(root, project):
     """`pyproject` 的 `readme` 指向哪个文件,注册表上那一页就是哪个文件。
 
@@ -210,7 +254,10 @@ def resolve_readme(root, project):
     path = Path(root) / project
     if not path.is_file():
         raise AssertionError("%s is missing, so its registry page is undefined" % project)
-    text = path.read_text(encoding="utf-8")
+    text = project_table(path.read_text(encoding="utf-8"))
+    if not text.strip():
+        raise AssertionError("%s has no [project] table, so its registry page is undefined"
+                             % project)
     declared = None
     table = re.search(r"(?m)^readme = \{(.*)\}$", text)
     if table is not None:

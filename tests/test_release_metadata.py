@@ -500,6 +500,41 @@ class ReleaseMetadataGateTest(unittest.TestCase):
             gate.check(self.tree)
         self.assertIn("relative links", str(caught.exception))
 
+    def test_fence_closes_on_a_longer_run(self):
+        """CommonMark 允许结束围栏比开始围栏长:`~~~` 开、`~~~~` 关是合法结束。
+
+        把长度写死成相等,匹配就会越过这个结束点,把后面的真实链接一起吞掉。
+        """
+        relative = "compiler/python/README.md"
+        self.override(relative, self.page_of(relative) +
+                      "\n~~~md\ndemo\n~~~~\n[r](../../README.md)\n")
+        with self.assertRaises(AssertionError) as caught:
+            gate.check(self.tree)
+        self.assertIn("relative links", str(caught.exception))
+
+    def test_inline_code_needs_matching_backtick_runs(self):
+        """代码 span 的首尾反引号串必须等长;`` ` x `` `` 不是代码,里面的链接要照样扫。"""
+        relative = "compiler/python/README.md"
+        self.override(relative, self.page_of(relative) +
+                      "\n` [r](../../README.md) ``\n")
+        with self.assertRaises(AssertionError) as caught:
+            gate.check(self.tree)
+        self.assertIn("relative links", str(caught.exception))
+
+    def test_readme_outside_the_project_table_is_ignored(self):
+        """PEP 621 的正文来自 `[project].readme`;`[tool.*]` 里的同名键与发布无关。"""
+        self.override("compiler/python/pyproject.toml",
+                      "[project]\nname = \"texel-compiler\"\nversion = \"0.2.0\"\n"
+                      "readme = \"short.md\"\n"
+                      "[tool.docs]\n"
+                      "readme = {file = \"README.md\", content-type = \"text/markdown\"}\n")
+        # 路径逐段拼接:整条字面量会被 test_packaging 的"引用路径必须存在"判据咬住。
+        (self.tree / "compiler" / "python" / "short.md").write_text("# Compiler\n",
+                                                                   encoding="utf-8")
+        with self.assertRaises(AssertionError) as caught:
+            gate.check(self.tree)
+        self.assertIn("floor", str(caught.exception))
+
     def test_declared_readme_must_exist(self):
         # 页面文件本身在,但 pyproject 把它指到别处:门禁查的必须是 `readme` 声明的那一份。
         self.override("compiler/python/pyproject.toml",
