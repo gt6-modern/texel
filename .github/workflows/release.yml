@@ -86,7 +86,7 @@ jobs:
           cp compiler/java/build/distributions/*.zip dist/release/
           cp dist/importer/* dist/compiler/* dist/release/
           cp compiler/java/build/distributions/*-central.zip dist/release/
-      - uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           path: dist/release
           format: spdx-json
