@@ -226,6 +226,9 @@ jobs:
           # 所以按名字找而不是写死路径。
           binary=$(find build/cpp -type f \( -name texel-compiler-cpp -o -name texel-compiler-cpp.exe \) | head -1)
           test -n "$binary"
+          # 绝对化：门禁以 cwd=用例目录启动该二进制，相对路径会在用例目录里解析。
+          # 工具侧也做了同样的 resolve（任何调用方都受益），这里显式一次是给读工作流的人看。
+          binary="$(cd "$(dirname "$binary")" && pwd)/$(basename "$binary")"
           echo "binary=$binary"
           python compiler/cpp/tools/conformance.py --binary "$binary"
           # 确定性门禁：语料比的是像素摘要，这里比两次运行的输出字节（第二遍带敌意 locale）。

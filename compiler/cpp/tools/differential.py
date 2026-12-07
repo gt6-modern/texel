@@ -43,6 +43,9 @@ def main():
     args = parser.parse_args()
     if args.conformance_dir:
         corpus.CONF = Path(args.conformance_dir)
+    # 两个 CLI 也都在 cwd=case_dir 下启动，相对路径必须先绝对化。
+    args.cpp = str(Path(args.cpp).resolve())
+    args.java = str(Path(args.java).resolve())
 
     mismatches = []
     compared = 0

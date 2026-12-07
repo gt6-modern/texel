@@ -240,6 +240,10 @@ def main():
     if args.conformance_dir:
         global CONF
         CONF = Path(args.conformance_dir)
+    # 二进制必须绝对化：每个用例都以 cwd=case_dir 启动，相对路径会解析到用例目录里。
+    # Linux 的 execve 按子进程 cwd 解析，Windows 的 CreateProcess 按父进程 cwd 解析——
+    # 同一段代码在 Windows 上能过、在 Ubuntu 上 FileNotFoundError，就是这一处差别。
+    args.binary = str(Path(args.binary).resolve())
 
     selected = [c for c in cases(suites) if args.only is None or args.only in c[1].name]
     if args.list:

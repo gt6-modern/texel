@@ -86,6 +86,8 @@ def main():
     args = parser.parse_args()
     if args.conformance_dir:
         corpus.CONF = Path(args.conformance_dir)
+    # 用例以 cwd=case_dir 启动，相对二进制路径会解析到用例目录里（同 conformance.py）。
+    args.binary = str(Path(args.binary).resolve())
 
     selected = [(suite, case_dir, mode) for suite, case_dir, mode in corpus.cases(args.suite or ["base", "v1"])
                 if args.only is None or args.only in case_dir.name]
