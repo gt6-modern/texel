@@ -30,11 +30,20 @@ int main(void) {
   resolver.user = NULL;
   resolver.read = no_assets;
   texel_result* result = NULL;
-  /* 不存在的入口：必须在 host I/O 层失败，而不是崩溃。 */
+  /* 不存在的入口：缺依赖是 PXL009（语言层），不是宿主 I/O 错。
+     这里必须**只**接受 TEXEL_FORMAT_ERROR 并核对码，否则「把缺失资产误分类成 I/O 错误」
+     的回归仍会静默通过——这正是这条断言曾经的样子。 */
   int status = texel_check("missing.pxl", &resolver, NULL, &result);
-  if (status != TEXEL_IO_ERROR && status != TEXEL_FORMAT_ERROR) {
+  if (status != TEXEL_FORMAT_ERROR) {
     texel_result_free(result);
     return 1;
+  }
+  {
+    const char* code = texel_result_error_code(result);
+    if (code == NULL || strcmp(code, "PXL009") != 0) {
+      texel_result_free(result);
+      return 1;
+    }
   }
   texel_result_free(result);
 

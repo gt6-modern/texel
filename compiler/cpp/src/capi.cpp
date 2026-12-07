@@ -231,7 +231,9 @@ const unsigned char* texel_result_pixels(const texel_result* result, int* width,
 }
 
 const char* texel_result_dependencies_tsv(const texel_result* result) {
-  if (result == nullptr || result->dependencies_tsv.empty()) {
+  // 失败句柄也返回空串而不是 NULL：头文件说过 compile/check 成功失败都交回句柄，宿主于是
+  // 会无差别地读访问器。让它在失败时给 "" 比让每个宿主各写一次判空更不容易崩。
+  if (result == nullptr) {
     return nullptr;
   }
   return result->dependencies_tsv.c_str();

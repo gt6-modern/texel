@@ -101,7 +101,9 @@ TEXEL_API const unsigned char* texel_result_pixels(const texel_result* result,
                                          int* height,
                                          size_t* rgba_size);
 
-/* 依赖清单文本（Extension §9，制表符分隔、无表头）。compile 与 check 都会填，不会返回 NULL。 */
+/* 依赖清单文本（Extension §9，制表符分隔、无表头）。
+ * compile 与 check 都会填；失败句柄上没有清单，此时返回空串而不是 NULL——只有 result 本身
+ * 为 NULL 时才返回 NULL。 */
 TEXEL_API const char* texel_result_dependencies_tsv(const texel_result* result);
 
 TEXEL_API void texel_result_free(texel_result* result);
