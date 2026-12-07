@@ -187,10 +187,54 @@ jobs:
           cd ../..
           bash integrations/gradle/verify-conflicts.sh
 
+  cpp:
+    # 两个平台都要跑：Windows 侧多的是 junction / 硬链接 / 大小写折叠三道门禁，
+    # 而那正是引擎构建机最常见的目标平台（UE 用 MSVC）。
+    name: C++ compiler（${{ matrix.os }}）
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: 生成型用例的输入
+        run: python spec/conformance/tools/gen_cases.py --all
+      # 只用标准库、不 vendor 第三方源码，所以这里没有依赖安装步骤；
+      # 构建机只需要 cmake 与一个 C++17 编译器，与引擎构建机的假设一致。
+      - name: 配置与构建
+        # Windows runner 的默认 shell 是 pwsh：不带 shell: bash 时 set -euo pipefail 会被
+        # PowerShell 当成自己的参数（"找不到与参数名称 euo 匹配的参数"），步骤在 cmake 之前就挂。
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S compiler/cpp -B build/cpp -DCMAKE_BUILD_TYPE=Release
+          # --config 对单配置生成器（Make/Ninja）是空操作，对多配置（MSVC）才是选中 Release；
+          # 写成同一行，两个平台共用一条命令。
+          cmake --build build/cpp --config Release --parallel
+      - name: 单元测试与 ABI smoke
+        shell: bash
+        run: ctest --test-dir build/cpp -C Release --output-on-failure
+      - name: 语料门禁
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 多配置生成器把产物放在 build/cpp/Release/ 下，单配置放在 build/cpp/ 根，
+          # 所以按名字找而不是写死路径。
+          binary=$(find build/cpp -type f \( -name texel-compiler-cpp -o -name texel-compiler-cpp.exe \) | head -1)
+          test -n "$binary"
+          echo "binary=$binary"
+          python compiler/cpp/tools/conformance.py --binary "$binary"
+          # 确定性门禁：语料比的是像素摘要，这里比两次运行的输出字节（第二遍带敌意 locale）。
+          python compiler/cpp/tools/determinism.py --binary "$binary"
+
   required:
     name: CI required
     if: always()
-    needs: [python, build, runtime, windows]
+    needs: [python, build, runtime, windows, cpp]
     runs-on: ubuntu-latest
     steps:
       - name: Require success from every CI job

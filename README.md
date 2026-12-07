@@ -16,8 +16,9 @@ PXL makes a pixel change reviewable as a token at a coordinate instead of an opa
 | [`texel-compiler`](https://pypi.org/project/texel-compiler/) | Independent Python PXL compiler | Python 3.8+, standard library only |
 | [`texel-core`](https://central.sonatype.com/artifact/io.github.gt6-modern/texel-core) | Embeddable Java PXL compiler | Java 8 bytecode, `java.base` only |
 | [`texel-cli`](https://central.sonatype.com/artifact/io.github.gt6-modern/texel-cli) | Java command-line compiler | Java 8+ |
+| [`compiler/cpp/`](https://github.com/gt6-modern/texel/tree/master/compiler/cpp) | C++17 compiler: CLI, a static library and a C ABI shared library for engine build chains | C++17, no JVM/Python; the MSVC build links the MSVC/UCRT runtime |
 
-The importer and the compilers are halves of one mirror, published separately: the importer writes PXL, the compilers read it back. Two independent compilers exist (Python and Java) so that a misreading of the specification cannot pass unnoticed; they share the specification and the conformance corpus, never production code.
+The importer and the compilers are halves of one mirror, published separately: the importer writes PXL, the compilers read it back. Three independent compilers exist (Python, Java and C++) so that a misreading of the specification cannot pass unnoticed; they share the specification and the conformance corpus, never production code. The C++ one exists for engine build chains: `include/texel.h` is a C ABI a Unity project can P/Invoke and an Unreal project can link, and the same source builds the CLI both engines can shell out to. The build produces three artifacts: the CLI, a static library for Unreal to link, and a shared library (`texel_c.dll` / `libtexel_c.so`) that a Unity project can P/Invoke. Built and gated on Linux and Windows today; macOS is untested, and the binaries are **not** part of the release asset set yet — until they are, build it from source.
 
 ## Five-minute workflow
 

@@ -152,6 +152,7 @@ class CodeDomainTest(unittest.TestCase):
     JAVA = "compiler/java/core/src/main/java/io/github/texel/core/Codes.java"
     PYTHON = "importer/errors.py"
     PY_CODES = "compiler/python/texel_compiler/errors.py"
+    CPP = "compiler/cpp/src/core/codes.h"
 
     @staticmethod
     def extract(text, pattern):
@@ -185,6 +186,9 @@ class CodeDomainTest(unittest.TestCase):
                          "两侧完整码空间不一致（Java ALL∪V1_EXTRA vs Python CODES）")
         self.assertEqual(["PXL%03d" % number for number in range(1, 13)], sorted(py_all),
                          "完整码空间应恰好是 PXL001..PXL012")
+        cpp_all = set(re.findall(r"PXL\d{3}", read(self.CPP)))
+        self.assertEqual(sorted(java_v0 | java_v1), sorted(cpp_all),
+                         "C++ 码空间与 Java 不一致（compiler/cpp/src/core/codes.h）")
 
 
 class IgnoreHygieneTest(unittest.TestCase):

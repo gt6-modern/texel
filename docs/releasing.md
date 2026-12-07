@@ -115,7 +115,7 @@ See [GitHub settings](github-settings.md) for the complete configuration.
 
 ## 2. Bump the version
 
-The same version appears in seven files. `python tools/check_release_metadata.py`
+The same version appears in ten files. `python tools/check_release_metadata.py`
 reads every one of them and fails if any disagrees with `VERSION`:
 
 - `VERSION` (the source of truth)
@@ -124,6 +124,9 @@ reads every one of them and fails if any disagrees with `VERSION`:
 - `compiler/python/texel_compiler/capabilities.py` (`COMPILER_VERSION`)
 - `compiler/python/texel_compiler/__init__.py` (`__version__`)
 - `compiler/java/cli/src/main/java/io/github/texel/cli/Capabilities.java`
+- `compiler/cpp/CMakeLists.txt` (`project(texel_cpp VERSION ...)`)
+- `compiler/cpp/src/cli/capabilities.cpp` (`compiler_version`)
+- `compiler/cpp/include/texel.h` (`TEXEL_VERSION_STRING`, the C ABI's own report)
 - `spec/conformance/capabilities/pxl-v1.json`
 
 Plus the `CHANGELOG.md` section, which the gate also requires.
