@@ -82,6 +82,18 @@ final class Validator {
      */
     static Doc validate(byte[] raw, Json.Value root, boolean v1, String documentPath)
             throws PxlFormatException {
+        return validate(raw, root, v1, documentPath, null);
+    }
+
+    /**
+     * 带**声明来源**的校验入口：{@code declarationSource} 是替换前的原始文档，用来在阶段 6
+     * 数 {@code params}/{@code assets} 的声明数——替换后的具体文档已经没有 {@code params} 成员。
+     *
+     * <p>为什么必须在这里而不是在 {@code PxlCompiler} 里提前判：Extensions §10.1 的两个上限属
+     * 文档级数值域（阶段 6），提前判会让结构错（阶段 3 的 PXL001）被 PXL002 抢掉。见 issue #37。
+     */
+    static Doc validate(byte[] raw, Json.Value root, boolean v1, String documentPath,
+                        Json.Value declarationSource) throws PxlFormatException {
         if (!root.isObject()) {
             throw fail(Codes.PXL001, "顶层必须是 JSON 对象");
         }
@@ -103,6 +115,12 @@ final class Validator {
             throw fail(Codes.PXL003, "encoding 取值非法: " + doc.encoding);
         }
         int tokenWidth = tokenWidth(doc.encoding);
+
+        // ---------- 阶段 6 的一部分：文档级声明数上限（Extension §10.1） ----------
+        // 放在阶段 4 之后：encoding 取值非法时上面已经返回 PXL003，不会被 PXL002 抢答。
+        if (declarationSource != null) {
+            Params.validateDeclarationCounts(declarationSource);
+        }
 
         // ---------- 阶段 5：依赖 token 宽度的检查 ----------
         phaseTokens(doc, tokenWidth);

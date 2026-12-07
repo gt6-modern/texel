@@ -1,0 +1,34 @@
+#pragma once
+
+#include <map>
+#include <string>
+#include <vector>
+
+#include "core/manifest.h"
+#include "core/resolver.h"
+#include "raster/raster.h"
+
+namespace texel {
+
+// 编译产物（参考实现 PxlCompiler.Compiled）：位图 + 依赖清单（§9.4）。
+struct Compiled {
+  int width = 0;
+  int height = 0;
+  Raster raster;
+  std::vector<Dependency> dependencies;
+};
+
+// Extension §9/§10 的三相位编译：
+//   A 只解析与记账（宽高、每个 stamp 的裁剪面积），一个像素都不写；
+//   B 依赖图固定之后，按 §11.2 R4 的表内顺序统一判预算；
+//   C 预算通过才光栅化。
+//
+// 预算若只在末尾判，超预算的图会先被完整渲染（出现「先 OOM 再报 PXL011」）；预算若插在
+// 解析中途判，「依赖缺失」就会被误报成「预算超限」（§11.2：R2 先于 R4）。
+//
+// bindings 只影响**入口**文档；子文档的参数由 asset 声明里的 params 映射给出（§5.2/§6.3）。
+// 失败一律抛 PxlException，detail 已含「（引用链: …）」（§9.3）；宿主 I/O 失败是 IoException。
+Compiled session_compile(const std::string& entry_logical_path, const AssetResolver& resolver,
+                         const std::map<std::string, std::string>& bindings);
+
+}  // namespace texel

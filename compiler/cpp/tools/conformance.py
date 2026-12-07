@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Corpus gate for the C++ compiler, independent of the Java and Python runners.
+
+Walks spec/conformance/{cases,v1/cases} by artifact rather than by TSV row, so a
+missing column cannot silently drop a case out of the gate. Modes:
+
+  negative  entry.pxl + expected.error          -> check must exit 3 with that code
+  compile   entry.pxl + expected.pixels.sha256  -> compile, digest of row-major RGBA8
+  single    expected.pxl + expected.pixels.sha256 -> same, entry is expected.pxl
+  importer  input.png only                      -> out of scope for the compiler side
+
+With expected.dependencies.tsv present the --deps output must match byte for byte.
+PNG decoding uses the reference decoder so the gate never trusts the code under test.
+"""
+import argparse
+import hashlib
+import concurrent.futures
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+CONF = ROOT / "spec" / "conformance"
+sys.path.insert(0, str(CONF / "tools"))
+import png_ref  # noqa: E402
+
+
+def read_text(path):
+    return path.read_text(encoding="utf-8").strip()
+
+
+def expected_code(path):
+    text = read_text(path)
+    if not text:
+        raise SystemExit("empty expected.error: " + str(path))
+    return text.split()[0]
+
+
+def binding_text(value):
+    """Binding values reach --bind as their declared-type text, never as JSON."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return value
+    if isinstance(value, int):
+        return str(value)
+    raise SystemExit("unsupported binding value: " + repr(value))
+
+
+def bind_args(bindings):
+    out = []
+    for name in sorted(bindings):
+        out.extend(["--bind", name + "=" + binding_text(bindings[name])])
+    return out
+
+
+def targets_of(case_dir):
+    """(target name or None, bindings) pairs for one case directory.
+
+    A batch target carries its own oracle file (expected.<name>.pixels.sha256), so the
+    name is part of the expectation and must not be flattened away.
+    """
+    path = case_dir / "bindings.json"
+    if not path.exists():
+        return [(None, {})]
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise SystemExit("bindings.json is not an object: " + str(path))
+    if "targets" in loaded:
+        return [(item.get("name"), item.get("bindings") or {}) for item in loaded["targets"]]
+    return [(None, loaded)]
+
+
+import re as _re
+
+CODE_PATTERN = _re.compile(r"PXL\d{3}")
+
+DOCUMENT_NAMES = ("entry.pxl", "expected.pxl", "input.pxl")
+
+
+def document_of(case_dir):
+    """The .pxl file this directory asks a compiler to read, if any.
+
+    Three spellings are in use across the corpus and all three are compile targets:
+    ``entry.pxl`` (graph/negative/batch), ``expected.pxl`` (generated single cases), and
+    ``input.pxl`` (op and blend cases, plus a family of negatives). Treating only the first
+    two as documents silently drops 86 directories out of the gate — which is exactly the
+    kind of omission a gate exists to prevent.
+    """
+    for name in DOCUMENT_NAMES:
+        if (case_dir / name).exists():
+            return name
+    return None
+
+
+def classify(case_dir):
+    document = document_of(case_dir)
+    has_error = (case_dir / "expected.error").exists()
+    has_pixels = (case_dir / "expected.pixels.sha256").exists()
+    if document is not None and has_error:
+        return "negative"
+    if document is not None:
+        return "compile"
+    if has_pixels:
+        return "single"
+    return "importer"
+
+
+def cases(suites):
+    """Every directory carrying a compile target, nested batch members included.
+
+    Batch cases keep one directory per member (members/<name>/expected.pxl), so
+    walking the tree is the only way to gate them without trusting an index column.
+    """
+    out = []
+    for suite in suites:
+        base = CONF / "cases" if suite == "base" else CONF / "v1" / "cases"
+        for dirpath, dirnames, filenames in os.walk(str(base)):
+            dirnames.sort()
+            case_dir = Path(dirpath)
+            names = set(filenames)
+            if not (names & set(DOCUMENT_NAMES) or "expected.error" in names):
+                continue
+            out.append((suite, case_dir, classify(case_dir)))
+    return out
+
+
+class Report(object):
+    def __init__(self):
+        self.ok = 0
+        self.skipped = 0
+        self.failures = []
+
+    def pass_(self):
+        self.ok += 1
+
+    def skip(self, name, reason):
+        self.skipped += 1
+        print("SKIP " + name + ": " + reason)
+
+    def fail(self, name, message):
+        self.failures.append(name + ": " + message)
+        print("FAIL " + name + ": " + message)
+
+
+def run(binary, argv, workdir):
+    # 显式 UTF-8：Windows 的 text=True 用**本地代码页**（zh-CN 是 GBK）解码子进程输出，
+    # 而 CLI 的诊断行是 UTF-8 —— 不钉编码会在中文 Windows 上直接 UnicodeDecodeError。
+    completed = subprocess.run([binary] + argv, capture_output=True, text=True, cwd=workdir,
+                               encoding="utf-8", errors="replace")
+    return completed.returncode, completed.stdout, completed.stderr
+
+
+def check_case(binary, suite, case_dir, mode, report, tmpdir):
+    name = suite + "/" + case_dir.name
+    root = str(case_dir)
+    document = document_of(case_dir) or "entry.pxl"
+    if mode == "negative":
+        want = expected_code(case_dir / "expected.error")
+        if want is None:
+            report.skip(name, "no expected.error code")
+            return
+        for target, values in targets_of(case_dir):
+            label = name if target is None else name + "#" + target
+            argv = ["check", document, "--asset-root", root] + bind_args(values)
+            code, _, err = run(binary, argv, root)
+            if code != 3:
+                report.fail(label, "check exit " + str(code) + ", want 3 (" + want + ")")
+                return
+            # 等值比较首个码，而不是子串搜索：子串搜索会让「PXL002 恰好出现在一条 PXL012
+            # 诊断的细节文本里」这种情形通过，而规范判的是**报出来的那个码**。
+            seen = CODE_PATTERN.search(err)
+            if seen is None or seen.group(0) != want:
+                report.fail(label, "stderr code " + (seen.group(0) if seen else "none") + ", want "
+                             + want + ": " + err.strip()[:120])
+                return
+        report.pass_()
+        return
+
+    entry = document
+    if not (case_dir / entry).exists():
+        report.skip(name, "no " + entry)
+        return
+    deps = case_dir / "expected.dependencies.tsv"
+    for target, values in targets_of(case_dir):
+        label = name if target is None else name + "#" + target
+        digest = (case_dir / ("expected." + target + ".pixels.sha256") if target is not None
+                  else case_dir / "expected.pixels.sha256")
+        if not digest.exists():
+            report.skip(label, "no " + digest.name)
+            return
+        out_png = Path(tmpdir) / (suite + "-" + case_dir.name + "-" + str(target) + ".png")
+        argv = ["compile", entry, "--asset-root", root, "-o", str(out_png)] + bind_args(values)
+        deps_out = Path(tmpdir) / (suite + "-" + case_dir.name + "-" + str(target) + ".deps.tsv")
+        if deps.exists():
+            argv += ["--deps", str(deps_out)]
+        code, _, err = run(binary, argv, root)
+        if code != 0:
+            report.fail(label, "compile exit " + str(code) + ": " + err.strip()[:140])
+            return
+        if not out_png.exists():
+            report.fail(label, "no output png")
+            return
+        want = read_text(digest)
+        got = hashlib.sha256(png_ref.decode_rgba8(out_png.read_bytes())[2]).hexdigest()
+        if got != want:
+            report.fail(label, "pixels " + got[:16] + " != " + want[:16])
+            return
+        if deps.exists():
+            if not deps_out.exists():
+                report.fail(label, "no --deps output")
+                return
+            if deps_out.read_bytes() != deps.read_bytes():
+                report.fail(label, "--deps bytes differ")
+                return
+    report.pass_()
+
+
+def default_work_dir(binary):
+    return Path(binary).resolve().parent / "texel-gate-work"
+
+
+def main():
+    default_binary = Path(__file__).resolve().parents[1] / "build" / "texel-compiler-cpp"
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", default=str(default_binary))
+    parser.add_argument("--suite", action="append", choices=["base", "v1"], default=None)
+    parser.add_argument("--list", action="store_true", help="enumerate only, run nothing")
+    parser.add_argument("--only", default=None, help="substring filter on the case name")
+    parser.add_argument("--jobs", type=int, default=8, help="parallel case workers")
+    parser.add_argument("--conformance-dir", default=None,
+                        help="override the corpus root (use a container-local copy on mounted volumes)")
+    parser.add_argument("--work-dir", default=None,
+                        help="where compiled outputs land (default: next to the binary)")
+    args = parser.parse_args()
+    suites = args.suite or ["base", "v1"]
+    if args.conformance_dir:
+        global CONF
+        CONF = Path(args.conformance_dir)
+
+    selected = [c for c in cases(suites) if args.only is None or args.only in c[1].name]
+    if args.list:
+        counts = {}
+        for suite, case_dir, mode in selected:
+            counts[mode] = counts.get(mode, 0) + 1
+        print("total " + str(len(selected)) + " " + json.dumps(counts, sort_keys=True))
+        return 0
+
+    report = Report()
+    runnable = []
+    for suite, case_dir, mode in selected:
+        if mode == "importer":
+            report.skip(suite + "/" + case_dir.name, "importer-side case")
+            continue
+        runnable.append((suite, case_dir, mode))
+
+    # 输出目录不用 tempfile：Windows 上 mkdtemp 建出的目录带**受保护**的 DACL（不继承父目录），
+    # 子进程写它就 EACCES——本仓库在 Windows 上实测过，CLI 会报 CLI003 而不是跑出结果。
+    # os.makedirs 建出的目录正常继承权限，sandbox 与 ACL 两道都不拦。
+    tmpdir = Path(args.work_dir or default_work_dir(args.binary))
+    tmpdir.mkdir(parents=True, exist_ok=True)
+
+    if True:
+        def one(item):
+            suite, case_dir, mode = item
+            local = Report()
+            check_case(args.binary, suite, case_dir, mode, local, tmpdir)
+            return local
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            for local in pool.map(one, runnable):
+                report.ok += local.ok
+                report.skipped += local.skipped
+                report.failures.extend(local.failures)
+
+    print("passed " + str(report.ok) + ", skipped " + str(report.skipped) + ", failed " + str(len(report.failures)))
+    return 1 if report.failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

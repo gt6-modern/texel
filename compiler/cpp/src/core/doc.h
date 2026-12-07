@@ -1,0 +1,98 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/json.h"
+
+namespace texel {
+
+// 规范 §5.0.2 与 §10 的硬上限：数值是规范定义的一部分，不许在实现侧分叉。
+constexpr int kMaxDimension = 65536;
+constexpr std::int64_t kMaxArea = 4194304;              // 2^22
+constexpr int kMaxLayers = 256;
+constexpr std::int64_t kMaxLayersTimesArea = 16777216;  // 2^24
+constexpr int kMaxOpsPerLayer = 32768;
+constexpr int kMaxSprites = 4096;
+constexpr int kMaxSpriteRows = 65536;
+constexpr std::int64_t kMaxDocBytes = 67108864;         // 64 MiB
+constexpr std::int64_t kMaxRasterWork = 4194304;        // 2^22
+constexpr int kMaxTokensPerRow = 65536;
+constexpr int kMaxCoord = 65536;
+constexpr int kMaxSlot = 65535;
+constexpr int kMaxPalette = 65535;
+constexpr int kTierChar = 61;
+constexpr int kTierIndex = 255;
+constexpr int kTierIndex4 = 65535;
+
+// 'pxl-v1'：唯一公开档位，同时是 capabilities 的 conformance_profile。
+const char* conformance_profile();
+
+// 一条调色板项：RGBA8 四字节，索引 slot-1（slot 0 不在此数组中）。
+using Rgba = std::array<std::uint8_t, 4>;
+
+struct Asset {
+  std::string kind;            // "pxl" | "png"
+  std::string path;            // 已规范化的逻辑路径
+  const JsonValue* params;     // 指向解析树中的 members["params"]，可为 nullptr
+};
+
+struct Op {
+  std::string kind;
+  int x = 0, y = 0;
+  int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+  int w = 0, h = 0;
+  int slot = 0;
+  int from_x = 0, from_y = 0, from_w = 0, from_h = 0;
+  bool flip_x = false, flip_y = false;
+  std::string sprite;          // 空串表示未引用
+  std::string asset;           // 空串表示未引用
+  std::vector<std::uint8_t> asset_rgba;  // 解析期填入的被引用位图（RGBA8）
+  int asset_width = 0, asset_height = 0;
+  std::vector<std::string> rows;          // grid 的 token 行
+};
+
+struct Layer {
+  std::string name;
+  std::string blend;
+  std::vector<Op> ops;
+};
+
+// Extension §6 的五类参数。默认值按类型分槽存放，避免把 JSON 树钉进调用方生命周期。
+enum class ParamType { kColor, kInteger, kBoolean, kSprite, kAsset };
+
+struct ParamDecl {
+  ParamType type = ParamType::kInteger;
+  bool has_default = false;
+  bool required = false;
+  std::int64_t integer_default = 0;
+  bool boolean_default = false;
+  std::string text_default;  // color 的规范大写十六进制，或 sprite/asset 的符号名
+};
+
+// 校验通过后的文档模型（对应 Java 的 Doc）。字段顺序与语义一一对应。
+struct Doc {
+  int width = 0;
+  int height = 0;
+  std::string encoding;
+  std::vector<Rgba> palette;
+  std::map<std::string, std::vector<std::string>> sprites;  // 名字序，确定
+  std::map<std::string, Asset> assets;
+  std::vector<Layer> layers;
+  std::map<std::string, ParamDecl> params;
+  // 拥有解析树：Asset::params 是指向它的非拥有指针，树必须活到 Doc 之后。
+  std::shared_ptr<const JsonValue> tree;
+};
+
+// PXL 文档字节 → 已校验模型。任何不合法的输入都从这里以 PxlException 抛出：
+// 字节上限（PXL002）先于 UTF-8/JSON 语法（PXL001），版本分派再先于九阶段校验。
+Doc parse_document(const std::string& bytes);
+
+std::string max_doc_bytes_text();
+
+}  // namespace texel

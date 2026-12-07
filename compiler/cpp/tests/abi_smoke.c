@@ -1,0 +1,53 @@
+/* 以 C11 编译：证明 texel.h 没有 C++ 依赖，且 ABI 形状对宿主可用。 */
+#include <stdio.h>
+#include <string.h>
+
+#include "texel.h"
+
+static texel_asset_status no_assets(void* user, const char* logical_path,
+                                   size_t logical_path_len,
+                                   const unsigned char** out_bytes, size_t* out_size) {
+  (void)user;
+  (void)logical_path;
+  (void)logical_path_len;
+  (void)out_bytes;
+  (void)out_size;
+  return TEXEL_ASSET_MISSING;
+}
+
+int main(void) {
+  if (texel_abi_version() != TEXEL_ABI_VERSION) {
+    return 1;
+  }
+  if (texel_version() == NULL || texel_version()[0] == 0) {
+    return 1;
+  }
+  const char* capabilities = texel_capabilities_json();
+  if (capabilities == NULL || strstr(capabilities, "conformance_profile") == NULL) {
+    return 1;
+  }
+  texel_resolver resolver;
+  resolver.user = NULL;
+  resolver.read = no_assets;
+  texel_result* result = NULL;
+  /* 不存在的入口：必须在 host I/O 层失败，而不是崩溃。 */
+  int status = texel_check("missing.pxl", &resolver, NULL, &result);
+  if (status != TEXEL_IO_ERROR && status != TEXEL_FORMAT_ERROR) {
+    texel_result_free(result);
+    return 1;
+  }
+  texel_result_free(result);
+
+  /* 用法错误也必须交回句柄：头文件承诺成功与失败都返回结果，宿主统一 free。
+     这条曾被实现漏掉（直接 return 而不写 *out_result），宿主会拿未初始化指针去 free。 */
+  result = NULL;
+  status = texel_check(NULL, &resolver, NULL, &result);
+  if (status != TEXEL_USAGE_ERROR || result == NULL) {
+    texel_result_free(result);
+    return 1;
+  }
+  texel_result_free(result);
+
+  printf("abi_smoke: OK\n");
+  return 0;
+}

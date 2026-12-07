@@ -1,0 +1,729 @@
+#include "core/session.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "core/bind.h"
+#include "core/codes.h"
+#include "core/doc.h"
+#include "core/error.h"
+#include "core/graph.h"
+#include "core/json.h"
+#include "core/num.h"
+#include "core/sha256.h"
+#include "png/reader.h"
+#include "raster/raster.h"
+
+namespace texel {
+namespace {
+
+// 规范 §10.2 的会话上界。单文档的 64 MiB 边界复用 doc.h 的 kMaxDocBytes。
+constexpr int kMaxDepth = 64;
+constexpr std::int64_t kMaxNodes = 4096;
+constexpr std::int64_t kMaxFiles = 8192;
+constexpr std::int64_t kMaxPngPixels = 1LL << 24;
+constexpr std::int64_t kMaxSessionRasterWork = 1LL << 24;
+
+bool ends_with(const std::string& text, const std::string& suffix) {
+  return text.size() >= suffix.size()
+      && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+[[noreturn]] void fail_chained(const char* code, std::string detail) {
+  throw ChainedError{PxlError{code, std::move(detail)}, std::string()};
+}
+
+// 首见即定型：内层已经补过链就原样返回，外层不再改写（否则链会被从中间截断）。
+ChainedError with_chain(ChainedError failure, std::string chain) {
+  if (failure.chain.empty()) failure.chain = std::move(chain);
+  return failure;
+}
+
+// ---------------------------------------------------------------- 文档入口判定
+
+// 会话要加载**任意**逻辑路径的文档，而 parse_document 只认入口（document_path 恒为空串），
+// 所以这三条判定在这里各有一份。文案与 parser.cpp 逐字相同：同一份文档无论是入口还是被
+// 引用，都由同一句话解释。
+// 编译入口的 format 判定：缺失与取值错共用一句话，对标 PxlCompiler.java:455-458。
+// parse 入口（parser.cpp，对标 PxlParser.java:72）用的是另一句——Java 确实有两句，
+// 两个入口各一条，这里不能“统一”掉，否则 CLI 的可见文本就和参考实现分叉。
+void require_format(const JsonValue& root) {
+  const JsonValue* format = root.member("format");
+  if (format == nullptr || !format->is_string() || format->text != "PXL") {
+    fail_chained(codes::k001, "format 必须是字符串 PXL");
+  }
+}
+
+std::int64_t version_of(const JsonValue& root) {
+  const JsonValue* version = root.member("version");
+  if (version == nullptr) fail_chained(codes::k001, "缺少必需字段 \"version\"");
+  if (!version->is_number()) fail_chained(codes::k001, "\"version\" 必须是数字");
+  const NumInfo info = analyze_number(version->text);
+  if (!info.integral || !info.in_range) {
+    fail_chained(codes::k001, "version 必须是可表示的整数: " + version->text);
+  }
+  return info.value;
+}
+
+// ---------------------------------------------------------------- 参数身份与转发
+
+// params 声明：名字 → 类型。阶段 P 已经通过，形状必然合法。
+std::map<std::string, std::string> declared_types(const JsonValue& root) {
+  std::map<std::string, std::string> out;
+  const JsonValue* params = root.member("params");
+  if (params == nullptr || !params->is_object()) return out;
+  for (const auto& entry : params->members) {
+    const JsonValue* type = entry.second.member("type");
+    if (type != nullptr && type->is_string()) out.emplace(entry.first, type->text);
+  }
+  return out;
+}
+
+// 身份文本取的是 JsonValue::text，而解析树里的布尔只填了 truth（json.cpp），所以这里补上
+// 规范字面量——否则 true 与 false 的身份会一起退化成空串，两个不同的渲染节点被并成一个。
+JsonValue identity_value(JsonValue value) {
+  if (value.is_boolean() && value.text.empty()) value.text = value.truth ? "true" : "false";
+  return value;
+}
+
+// 规范 bindings（§6.4）：名字序由 std::map 保证 ASCII 升序，与参考实现显式排序同序。
+std::map<std::string, JsonValue> canonical_of(const JsonValue& root,
+                                             const std::map<std::string, JsonValue>& given) {
+  std::map<std::string, JsonValue> out;
+  const JsonValue* params = root.member("params");
+  if (params == nullptr || !params->is_object()) return out;
+  for (const auto& entry : params->members) {
+    const auto bound = given.find(entry.first);
+    if (bound != given.end()) {
+      out.emplace(entry.first, identity_value(bound->second));
+      continue;
+    }
+    const JsonValue* fallback = entry.second.member("default");
+    if (fallback != nullptr) out.emplace(entry.first, identity_value(*fallback));
+  }
+  return out;
+}
+
+// 入口的文本绑定按声明类型还原成强类型字面量。bind_document 已经判过形式合法性，
+// 这里只负责还原类型：身份文本因此与参考实现的 canonical 值逐字相同。
+JsonValue text_literal(const std::string& type, const std::string& text) {
+  JsonValue value;
+  if (type == "integer") {
+    value.kind = JsonKind::kNumber;
+    value.text = text;
+    return value;
+  }
+  if (type == "boolean") {
+    value.kind = JsonKind::kBoolean;
+    value.truth = text == "true";
+    value.text = text;
+    return value;
+  }
+  value.kind = JsonKind::kString;
+  value.text = text;
+  return value;
+}
+
+std::map<std::string, JsonValue> canonical_of_text(
+    const JsonValue& root, const std::map<std::string, std::string>& bindings) {
+  std::map<std::string, JsonValue> out;
+  const JsonValue* params = root.member("params");
+  if (params == nullptr || !params->is_object()) return out;
+  for (const auto& entry : params->members) {
+    const JsonValue* type = entry.second.member("type");
+    if (type == nullptr || !type->is_string()) continue;
+    const auto given = bindings.find(entry.first);
+    if (given != bindings.end()) {
+      out.emplace(entry.first, text_literal(type->text, given->second));
+      continue;
+    }
+    const JsonValue* fallback = entry.second.member("default");
+    if (fallback != nullptr) out.emplace(entry.first, identity_value(*fallback));
+  }
+  return out;
+}
+
+// 父→子的来源类型转发表（§5.2）：asset 名 → 子参数名 → 父参数的声明类型。
+// 必须从**替换前**的原始树读：替换之后参引已经变成常量值，来源类型就丢了。
+// 转发表的消费点是 check_forwarded_origins（bind_document_typed 的强类型校验只能看值）。
+std::map<std::string, std::map<std::string, std::string>> source_kind_table(const JsonValue& root) {
+  std::map<std::string, std::map<std::string, std::string>> out;
+  const JsonValue* assets = root.member("assets");
+  if (assets == nullptr || !assets->is_object()) return out;
+  const std::map<std::string, std::string> types = declared_types(root);
+  for (const auto& asset : assets->members) {
+    const JsonValue* params = asset.second.member("params");
+    if (params == nullptr || !params->is_object()) continue;
+    for (const auto& bound : params->members) {
+      if (!bound.second.is_string()) continue;
+      const std::string& text = bound.second.text;
+      if (text.size() < 2 || text[0] != 0x24) continue;
+      // 参引合法性已由阶段 P 判定；匹配不到声明时留给绑定阶段报 PXL012。
+      const auto declared = types.find(text.substr(1));
+      if (declared == types.end()) continue;
+      out[asset.first][bound.first] = declared->second;
+    }
+  }
+  return out;
+}
+
+// 转发的那一跳必须保留来源类型：父的 sprite 参数流进子的 asset 参数是 PXL012，
+// 而不是「值恰好是个已声明名字」就放行（§5.2 + §6.3）。
+void check_forwarded_origins(const JsonValue& root,
+                             const std::map<std::string, JsonValue>& given,
+                             const std::map<std::string, std::string>& source_kinds) {
+  if (given.empty()) return;
+  const std::map<std::string, std::string> types = declared_types(root);
+  for (const auto& entry : source_kinds) {
+    if (given.find(entry.first) == given.end()) continue;
+    const auto declared = types.find(entry.first);
+    if (declared == types.end()) continue;
+    if (declared->second != entry.second) {
+      fail_chained(codes::k012, "参数 \"" + entry.first + "\" 的来源类型 " + entry.second
+                   + " 与声明的 " + declared->second + " 不符");
+    }
+  }
+}
+
+// asset 声明里的 params 映射 → 子文档的强类型绑定（值已由上一级替换成常量 JSON 值）。
+std::map<std::string, JsonValue> typed_bindings_of(const JsonValue* params) {
+  std::map<std::string, JsonValue> out;
+  if (params == nullptr || !params->is_object()) return out;
+  for (const auto& entry : params->members) out.emplace(entry.first, entry.second);
+  return out;
+}
+
+// ---------------------------------------------------------------- 依赖图
+
+struct Node;
+
+// 一个已解析的 asset 引用：pxl 子节点，或已解码的 PNG（同一个 PNG 被多个节点引用时共用一份）。
+struct Ref {
+  Node* node = nullptr;
+  std::shared_ptr<const PngImage> image;
+  int width = 0;
+  int height = 0;
+};
+
+struct Node {
+  Node(std::string path_in, std::string key_in, Doc doc_in)
+      : path(std::move(path_in)), key(std::move(key_in)), doc(std::move(doc_in)) {}
+
+  // 这棵子树完整遍历过的后代逻辑路径：缓存命中时用来判「祖先是否已在其中」。
+  std::set<std::string> subtree;
+  // 后代逻辑路径 → 从本节点出发的最小/最大边距，以及冷遍历顺序号（越小越先被访问）。
+  std::map<std::string, int> min_depth;
+  std::map<std::string, int> max_depth;
+  std::map<std::string, int> min_order;
+  // 直接子节点（按渲染节点身份）：重建引用链时按**真实边**下降，不能靠深度猜。
+  std::map<std::string, Node*> children;
+  // 这棵子树的高度（自身算 1）。
+  int height = 1;
+
+  std::string path;
+  std::string key;
+  Doc doc;
+  std::map<std::string, Ref> refs;
+  bool rendered = false;
+  std::vector<std::uint8_t> rgba;
+};
+
+class Session {
+ public:
+  explicit Session(const AssetResolver& resolver)
+      : resolver_(resolver),
+        node_budget_("唯一渲染节点数", kMaxNodes),
+        file_budget_("唯一实际源文件数", kMaxFiles),
+        byte_budget_("累计 PXL UTF-8 字节数", kMaxDocBytes),
+        pixel_budget_("累计 PNG 解码像素数", kMaxPngPixels),
+        raster_budget_("全局光栅工作", kMaxSessionRasterWork) {}
+
+  // 相位 A：解析并校验一个节点（递归），**不写任何像素**，只统计尺寸与几何量。
+  Node* load_graph(const std::string& logical_path, bool entry,
+                   const std::map<std::string, std::string>& bindings,
+                   const std::map<std::string, JsonValue>& typed_bindings,
+                   const std::map<std::string, std::string>* source_kinds) {
+    if (static_cast<int>(stack_.size()) >= kMaxDepth) {
+      // 印**实际进到第几篇**（= 祖先数 + 1）：只写「超过 64」会让 66 层与 65 层报同一句话。
+      const int entering = static_cast<int>(stack_.size()) + 1;
+      ChainedError failure = ChainedError{
+          PxlError{codes::k011, "PXL 引用深度 " + std::to_string(entering) + " 超过 "
+                                  + std::to_string(kMaxDepth) + "（已进入 "
+                                  + std::to_string(stack_.size()) + " 篇，拒绝再进入第 "
+                                  + std::to_string(entering) + " 篇；更深的层未被读取）"},
+          std::string()};
+      throw with_chain(std::move(failure), chain(logical_path));
+    }
+    // §10.4 第 3 条：深度在进入更深一层之前判，不随其余预算延后。
+    if (std::find(stack_.begin(), stack_.end(), logical_path) != stack_.end()) {
+      std::string cycle_chain = chain(logical_path);
+      const bool self_loop = !stack_.empty() && stack_.back() == logical_path;
+      // 直接自环（栈顶就是自己）时 chain_of 不会再补一次，闭环末端就丢了。
+      if (self_loop || !ends_with(cycle_chain, " -> " + logical_path)) {
+        cycle_chain += " -> " + logical_path;
+      }
+      throw ChainedError{PxlError{codes::k010, "循环引用: " + cycle_chain}, cycle_chain};
+    }
+    stack_.push_back(logical_path);
+    Node* node = nullptr;
+    try {
+      node = load_node(logical_path, entry, bindings, typed_bindings, source_kinds);
+    } catch (ChainedError& failure) {
+      ChainedError wrapped = with_chain(std::move(failure), chain(logical_path));
+      stack_.pop_back();
+      throw wrapped;
+    } catch (const PxlException& failure) {
+      // 被引用文档**原样传播上来的码**也要带「入口 -> … -> 失败文件」（§9.3）。
+      ChainedError wrapped = ChainedError{failure.error, std::string()};
+      wrapped = with_chain(std::move(wrapped), chain(logical_path));
+      stack_.pop_back();
+      throw wrapped;
+    }
+    stack_.pop_back();
+    return node;
+  }
+
+  // 相位 B：依赖图固定之后才判，按 §11.2 R4 的表内顺序（阶乘方式固定，不依赖哈希序）。
+  void check_budgets() {
+    check(node_budget_);
+    check(file_budget_);
+    check(byte_budget_);
+    check(pixel_budget_);
+    check(raster_budget_);
+  }
+
+  // 相位 C：预算通过之后才走这里。子节点先画，父节点再画。
+  const std::vector<std::uint8_t>& rasterize(Node* node) {
+    if (node->rendered) return node->rgba;
+    for (const auto& entry : node->refs) {
+      if (entry.second.node != nullptr) rasterize(entry.second.node);
+    }
+    attach_assets(node);
+    Raster raster = render(node->doc);
+    node->rgba = std::move(raster.rgba);
+    node->rendered = true;
+    return node->rgba;
+  }
+
+  // 依赖清单（§9.4）：入口行恒在首行，其余按逻辑路径 ASCII 升序。
+  std::vector<Dependency> manifest() const {
+    std::vector<Dependency> out;
+    const Dependency* entry = nullptr;
+    std::vector<const Dependency*> rest;
+    for (const auto& item : manifest_) {
+      if (item.second.role == "entry") {
+        entry = &item.second;
+      } else {
+        rest.push_back(&item.second);
+      }
+    }
+    if (entry == nullptr) throw std::logic_error("清单缺少入口行");
+    std::sort(rest.begin(), rest.end(), [](const Dependency* left, const Dependency* right) {
+      return left->logical_path < right->logical_path;
+    });
+    out.push_back(*entry);
+    for (const Dependency* row : rest) out.push_back(*row);
+    return out;
+  }
+
+ private:
+  static void check(const Budget& budget) {
+    if (budget.exceeded()) throw ChainedError{PxlError{codes::k011, budget.describe()}, std::string()};
+  }
+
+  std::string chain(const std::string& failing) const { return chain_of(stack_, failing); }
+
+  Node* load_node(const std::string& logical_path, bool entry,
+                  const std::map<std::string, std::string>& bindings,
+                  const std::map<std::string, JsonValue>& typed_bindings,
+                  const std::map<std::string, std::string>* source_kinds) {
+    std::string raw = read(logical_path, "pxl", entry ? "entry" : "dependency");
+    // 声明 kind=pxl、实际字节却是 PNG：类型不符（PXL009）先于 PXL 文档大小边界，否则一个超大
+    // 的 PNG 会被错误地当成超大 PXL。
+    if (looks_like_png(raw)) {
+      fail_chained(codes::k009, "声明为 pxl 的文档实际是 PNG: " + logical_path);
+    }
+    // 单文档的格式边界（§5.0.2）是 PXL002，不是会话累计的 PXL011；而且必须排在 JSON 解析之前。
+    if (static_cast<std::int64_t>(raw.size()) > kMaxDocBytes) {
+      fail_chained(codes::k002, "文档 UTF-8 字节数 " + std::to_string(raw.size()) + " 超过 "
+                                 + max_doc_bytes_text());
+    }
+    if (pxl_counted_.insert(logical_path).second) {
+      byte_budget_.add(static_cast<std::int64_t>(raw.size()), logical_path, chain(logical_path));
+    }
+    const JsonValue root = parse_json(raw);
+    if (!root.is_object()) fail_chained(codes::k001, "顶层必须是 JSON 对象");
+    require_format(root);
+    const std::int64_t version = version_of(root);
+    if (version != 1) {
+      if (version >= 0 && version <= 65535) {
+        // Java 有两句 PXL007：parse 入口（PxlParser.java:49-50）说「本 compiler 的档位 …」，
+        // 编译入口（PxlCompiler.java:483）说「不支持的文档版本 N: <logicalPath>」。这里是编译入口。
+        fail_chained(codes::k007, "不支持的文档版本 " + std::to_string(version) + ": " + logical_path);
+      }
+      fail_chained(codes::k001, "version 超出通用域 0..65535: " + std::to_string(version));
+    }
+    // 转发表与来源类型检查都必须在替换之前：替换之后参引已经变成常量值。
+    const std::map<std::string, std::map<std::string, std::string>> forwarded =
+        source_kind_table(root);
+    if (source_kinds != nullptr) check_forwarded_origins(root, typed_bindings, *source_kinds);
+    Doc doc = entry ? bind_document(raw.size(), root, bindings, logical_path)
+                    : bind_document_typed(raw.size(), root, typed_bindings, logical_path);
+    // 渲染节点身份 = 规范化逻辑路径 + 规范 bindings（§9.2）：同一路径不同绑定是**不同**节点。
+    const std::string node_key =
+        logical_path + "|"
+        + canonical_bindings_key(entry ? canonical_of_text(root, bindings)
+                                        : canonical_of(root, typed_bindings));
+    Node* cached = find_node(node_key);
+    // 缓存子树可能把引用链推过深度上限时**不使用缓存**：聚合量表示不了「哪一次访问」。
+    if (cached != nullptr && static_cast<int>(stack_.size()) + cached->height - 1 > kMaxDepth) {
+      cached = nullptr;
+    }
+    if (cached != nullptr) {
+      // 子树里出现当前祖先 = 这里可能形成环。此时也不用缓存：重新走一遍即冷语义。
+      for (std::size_t index = 0; index + 1 < stack_.size(); ++index) {
+        if (cached->subtree.count(stack_[index]) != 0) {
+          cached = nullptr;
+          break;
+        }
+      }
+    }
+    if (cached != nullptr) return reuse(cached, logical_path);
+
+    std::unique_ptr<Node> created(new Node(logical_path, node_key, std::move(doc)));
+    Node* node = created.get();
+    nodes_.emplace(node_key, std::move(created));
+    node->subtree.insert(logical_path);
+    node->min_depth[logical_path] = 0;
+    node->max_depth[logical_path] = 0;
+    node->min_order[logical_path] = order_seq_++;
+    node_budget_.add(1, logical_path, chain(logical_path));
+    raster_budget_.add(internal_raster_work(node->doc), logical_path, chain(logical_path));
+    resolve_assets(node, forwarded);
+    return node;
+  }
+
+  // 同一渲染节点第二次被引用：不重解析、不重复计内部工作量（§10.3 第 1 条）。但**当前上下文**
+  // 的校验不能省——深度是相对入口算的，循环是相对路径算的，两者都要在这里重判。
+  Node* reuse(Node* cached, const std::string& logical_path) {
+    // 冷遍历先撞到什么就报什么：把「回到某个祖先」与「某个后代超过深度上限」都换算成
+    // **冷遍历顺序号**，序号小的先发生（只用最短祖先距离不够：先超深的分支会被误报成循环）。
+    int cycle_order = kUnreached;
+    int cycle_ancestor = -1;
+    for (std::size_t index = 0; index + 1 < stack_.size(); ++index) {
+      const auto offset = cached->min_depth.find(stack_[index]);
+      const auto order = cached->min_order.find(stack_[index]);
+      if (offset != cached->min_depth.end() && order != cached->min_order.end()
+          && order->second < cycle_order) {
+        cycle_order = order->second;
+        cycle_ancestor = static_cast<int>(index);
+      }
+    }
+    int depth_order = kUnreached;
+    int depth_worst = 0;
+    std::string depth_at;
+    // 前沿 = **最小的越界绝对深度**（同深度再按顺序号取最早）。
+    for (const auto& probe : cached->max_depth) {
+      const int absolute = static_cast<int>(stack_.size()) + probe.second;
+      if (absolute <= kMaxDepth) continue;
+      const auto order = cached->min_order.find(probe.first);
+      const int order_value = order == cached->min_order.end() ? kUnreached : order->second;
+      bool better = absolute < depth_worst || depth_worst == 0;
+      if (!better && absolute == depth_worst && order_value < depth_order) better = true;
+      if (!better) continue;
+      depth_worst = absolute;
+      depth_order = order_value;
+      depth_at = probe.first;
+    }
+    if (cycle_ancestor >= 0 && cycle_order < depth_order) {
+      fail_chained(codes::k010,
+                   "循环引用: " + chain(logical_path) + " -> " + stack_[cycle_ancestor]);
+    }
+    if (depth_order != kUnreached) throw depth_breach(cached, depth_worst, depth_at);
+    if (cycle_ancestor >= 0) {
+      fail_chained(codes::k010,
+                   "循环引用: " + chain(logical_path) + " -> " + stack_[cycle_ancestor]);
+    }
+    const int depth = static_cast<int>(stack_.size()) + cached->height - 1;
+    if (depth > kMaxDepth) {
+      fail_chained(codes::k011, "PXL 引用深度 " + std::to_string(depth) + " 超过 "
+                                 + std::to_string(kMaxDepth) + "（经已缓存的子树 " + logical_path
+                                 + "）");
+    }
+    for (std::size_t index = 0; index + 1 < stack_.size(); ++index) {
+      if (cached->subtree.count(stack_[index]) != 0) {
+        fail_chained(codes::k010,
+                     "循环引用: " + chain(logical_path) + " -> " + stack_[index]);
+      }
+    }
+    return cached;
+  }
+
+  // 缓存命中越深：链必须**逐层展开**到越界的那一篇，只写「缓存根 -> 目标」是把捷径当成期望。
+  ChainedError depth_breach(Node* cached, int depth_worst, const std::string& target) {
+    ChainedError failure = ChainedError{
+        PxlError{codes::k011, "PXL 引用深度 " + std::to_string(depth_worst) + " 超过 "
+                                + std::to_string(kMaxDepth) + "（经已缓存的子树 " + cached->path
+                                + "）"},
+        std::string()};
+    if (target.empty()) return failure;
+    std::vector<std::string> hops;
+    Node* cursor = cached;
+    int guard = 0;
+    while (cursor->path != target && guard++ < 4096) {
+      Node* step = nullptr;
+      int best = 0;
+      for (const auto& kid : cursor->children) {
+        const auto reach = kid.second->max_depth.find(target);
+        if (reach != kid.second->max_depth.end() && (step == nullptr || reach->second > best)) {
+          best = reach->second;
+          step = kid.second;
+        }
+      }
+      if (step == nullptr) break;
+      hops.push_back(step->path);
+      cursor = step;
+    }
+    std::string walked;
+    for (const std::string& hop : hops) {
+      if (!walked.empty()) walked += " -> ";
+      walked += hop;
+    }
+    return with_chain(std::move(failure), walked);
+  }
+
+  Node* find_node(const std::string& key) {
+    const auto found = nodes_.find(key);
+    return found == nodes_.end() ? nullptr : found->second.get();
+  }
+
+  // 解析本文档实际选中的 asset（§9.1），只记尺寸与几何量。
+  void resolve_assets(Node* node,
+                      const std::map<std::string, std::map<std::string, std::string>>& forwarded) {
+    Doc& doc = node->doc;
+    // §9.3：按 asset 名的 ASCII 升序访问，而不是 op 在文档里的先后——否则「第一个失败」
+    // 取决于作者把哪条 op 写在前，两套实现的错误码就会分叉。
+    std::vector<Op*> ordered;
+    for (Layer& layer : doc.layers) {
+      for (Op& op : layer.ops) {
+        if (!op.asset.empty()) ordered.push_back(&op);
+      }
+    }
+    std::stable_sort(ordered.begin(), ordered.end(), [](const Op* left, const Op* right) {
+      return left->asset < right->asset;
+    });
+    for (Op* op : ordered) {
+      if (node->refs.find(op->asset) == node->refs.end()) {
+        const auto decl = doc.assets.find(op->asset);
+        if (decl == doc.assets.end()) {
+          fail_chained(codes::k005, "stamp 引用了未声明的 asset: " + op->asset);
+        }
+        // R1 已经把声明路径规范化成「相对 asset root 的唯一名称」，这里不能再 resolve 一次。
+        const std::string& child_path = decl->second.path;
+        Ref ref;
+        if (decl->second.kind == "png") {
+          const auto cached = png_cache_.find(child_path);
+          if (cached != png_cache_.end()) {
+            ref = cached->second;
+          } else {
+            ref = load_png(child_path);
+            png_cache_.emplace(child_path, ref);
+          }
+        } else {
+          const std::map<std::string, JsonValue> typed = typed_bindings_of(decl->second.params);
+          const auto kinds = forwarded.find(op->asset);
+          Node* child = load_graph(child_path, false, std::map<std::string, std::string>(), typed,
+                                   kinds == forwarded.end() ? nullptr : &kinds->second);
+          absorb(node, child);
+          ref.node = child;
+          ref.width = child->doc.width;
+          ref.height = child->doc.height;
+        }
+        node->refs.emplace(op->asset, ref);
+      }
+      const Ref& ref = node->refs.at(op->asset);
+      // §10.3：父文档里的每个 asset stamp 按**实际裁剪后**的写入面积计一次；同一依赖被多次
+      // stamp 时每次都计（缓存命中不减免语义预算）。
+      raster_budget_.add(clip_area(doc.width, doc.height, op->x, op->y, ref.width, ref.height),
+                         node->path, chain(node->path));
+    }
+  }
+
+  // 把子树的聚合量并进父节点：缓存命中时靠这些量还原「冷遍历会在第几层撞上什么」。
+  static void absorb(Node* node, Node* child) {
+    node->subtree.insert(child->subtree.begin(), child->subtree.end());
+    node->children.emplace(child->key, child);
+    for (const auto& step : child->min_depth) {
+      const int candidate = step.second + 1;
+      const auto known = node->min_depth.find(step.first);
+      if (known == node->min_depth.end() || candidate < known->second) {
+        node->min_depth[step.first] = candidate;
+      }
+    }
+    for (const auto& step : child->max_depth) {
+      const int candidate = step.second + 1;
+      const auto known = node->max_depth.find(step.first);
+      if (known == node->max_depth.end() || candidate > known->second) {
+        node->max_depth[step.first] = candidate;
+      }
+    }
+    for (const auto& step : child->min_order) {
+      const auto known = node->min_order.find(step.first);
+      if (known == node->min_order.end() || step.second < known->second) {
+        node->min_order[step.first] = step.second;
+      }
+    }
+    if (1 + child->height > node->height) node->height = 1 + child->height;
+  }
+
+  // 读入并解码一个 PNG 叶节点。两个码的边界（§11.1，两个实现必须同码）：没有签名（含短于
+  // 8 字节）是 PXL009；有签名但结构非法是 PXL006。
+  Ref load_png(const std::string& child_path) {
+    try {
+      const std::string png = read(child_path, "png", "dependency");
+      if (!has_png_signature(png)) {
+        fail_chained(codes::k009, "asset 声明为 png，但实际字节不是 PNG: " + child_path);
+      }
+      const PngHeader header = read_png_header(png);
+      pixel_budget_.add(static_cast<std::int64_t>(header.width) * header.height, child_path,
+                        chain(child_path));
+      if (pixel_budget_.exceeded()) {
+        // 已超预算：后面的 PNG 一律不再解码（仍继续解析，让 R2 的 PXL009/PXL008 优先）。
+        Ref ref;
+        ref.width = header.width;
+        ref.height = header.height;
+        return ref;
+      }
+      PngImage image = decode_png(png);
+      Ref ref;
+      ref.width = image.width;
+      ref.height = image.height;
+      ref.image = std::make_shared<const PngImage>(std::move(image));
+      return ref;
+    } catch (ChainedError& failure) {
+      throw with_chain(std::move(failure), chain(child_path));
+    } catch (const PxlException& failure) {
+      // 解码器（png/reader.cpp）直接抛 PxlException（PXL006）。它不在引用栈上，链的最后一跳
+      // 必须在这里补上，否则失败文件会被记成入口（§9.3：链指向**实际失败的文件**）。
+      throw with_chain(ChainedError{failure.error, std::string()}, chain(child_path));
+    }
+  }
+
+  std::string read(const std::string& logical_path, const std::string& kind,
+                   const std::string& role) {
+    const ResolveResult result = resolver_.resolve(logical_path, kind);
+    if (result.status == ResolveStatus::kOk) {
+      // 声明的 kind 与实际字节不符（声明 pxl、实际是 PNG）：§11.1 的 PXL009 先于大小边界。
+      if (result.too_large) {
+        fail_chained(codes::k009, "声明类型与实际资源不符: " + logical_path);
+      }
+      // resolver 因超过字节上限而**没有**读出字节：§5.0.2 的单文档边界先于 JSON 解析。
+      // 判据只能是 over_limit，不能拿「bytes 为空」去猜——真正 0 字节的文档是 PXL001。
+      if (result.over_limit) {
+        fail_chained(codes::k002, "文档超过 " + max_doc_bytes_text() + " 字节上限: " + logical_path);
+      }
+      // §10.2 的口径是**唯一实际源文件数**，不是读取次数。
+      if (files_.insert(logical_path).second) {
+        file_budget_.add(1, logical_path, chain(logical_path));
+      }
+      record_file(role, kind, logical_path, result.bytes);
+      return result.bytes;
+    }
+    if (result.status == ResolveStatus::kMissing) {
+      fail_chained(codes::k009, "依赖不存在: " + logical_path);
+    }
+    // kCaseMismatch 与 kEscape 同码不同因：外部目录的存在性不得经由错误码泄露。
+    fail_chained(codes::k008, "依赖路径不符合逻辑路径的实际拼写: " + logical_path);
+  }
+
+  void record_file(const std::string& role, const std::string& kind,
+                   const std::string& logical_path, const std::string& raw) {
+    if (manifest_.find(logical_path) != manifest_.end()) return;
+    manifest_.emplace(logical_path,
+                      Dependency{role, kind, logical_path, sha256_hex(raw)});
+  }
+
+  void attach_assets(Node* node) {
+    for (Layer& layer : node->doc.layers) {
+      for (Op& op : layer.ops) {
+        if (op.asset.empty()) continue;
+        const auto found = node->refs.find(op.asset);
+        if (found == node->refs.end()) throw std::logic_error("asset 未解析: " + op.asset);
+        const Ref& ref = found->second;
+        const std::vector<std::uint8_t>* pixels = nullptr;
+        if (ref.node != nullptr) {
+          if (!ref.node->rendered) {
+            throw std::logic_error("asset 未渲染就进入光栅化: " + op.asset);
+          }
+          pixels = &ref.node->rgba;
+        } else if (ref.image != nullptr) {
+          pixels = &ref.image->rgba;
+        } else {
+          // 只有一种可能：像素预算已超、loadPng 跳过了解码。相位 B 必先失败。
+          throw std::logic_error("asset 未解码就进入光栅化: " + op.asset);
+        }
+        op.asset_rgba = *pixels;
+        op.asset_width = ref.width;
+        op.asset_height = ref.height;
+      }
+    }
+  }
+
+  static constexpr int kUnreached = 2147483647;
+
+  const AssetResolver& resolver_;
+  std::vector<std::string> stack_;
+  // 渲染节点身份 → 节点。既是去重表，也是「内部 op 工作只计一次」的依据（§10.3）。
+  std::map<std::string, std::unique_ptr<Node>> nodes_;
+  std::map<std::string, Dependency> manifest_;
+  std::set<std::string> files_;
+  std::set<std::string> pxl_counted_;
+  std::map<std::string, Ref> png_cache_;
+  Budget node_budget_;
+  Budget file_budget_;
+  Budget byte_budget_;
+  Budget pixel_budget_;
+  Budget raster_budget_;
+  int order_seq_ = 0;
+};
+
+}  // namespace
+
+Compiled session_compile(const std::string& entry_logical_path, const AssetResolver& resolver,
+                         const std::map<std::string, std::string>& bindings) {
+  Session session(resolver);
+  Node* root = nullptr;
+  std::vector<Dependency> rows;
+  try {
+    // 相位 A：只解析与记账，一个像素都不写。
+    root = session.load_graph(entry_logical_path, true, bindings,
+                              std::map<std::string, JsonValue>(), nullptr);
+    // 相位 B：R4。依赖图已固定，「依赖缺失」该报的早就报了（§11.2 的 R2 先于 R4）。
+    session.check_budgets();
+    // 相位 C：预算通过，才允许写像素。
+    session.rasterize(root);
+    rows = session.manifest();
+  } catch (const ChainedError& failure) {
+    // 公开边界：链折进 detail，诊断行因此仍是「<CODE>: <说明>（引用链: …）」。
+    PxlError error = failure.error;
+    if (!failure.chain.empty()) error.detail += "（引用链: " + failure.chain + "）";
+    throw PxlException{error};
+  }
+  Compiled out;
+  out.width = root->doc.width;
+  out.height = root->doc.height;
+  out.raster.width = root->doc.width;
+  out.raster.height = root->doc.height;
+  out.raster.rgba = std::move(root->rgba);
+  out.dependencies = std::move(rows);
+  return out;
+}
+
+}  // namespace texel
