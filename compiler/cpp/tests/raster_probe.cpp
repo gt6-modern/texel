@@ -657,10 +657,9 @@ std::string read_file(const char* path) {
   return bytes;
 }
 
-// 输出格式与 spec/conformance/tools/pxl_render_ref.py 逐字相同，便于直接 diff——
-// 注意参考脚本印的是 `Path(args[0]).as_posix()`（它会把反斜杠换成斜杠），不是原样转发参数。
-// 所以两边要传同一个路径，且 Windows 上别拿反斜杠形式去比：差异只会是路径拼写。
-// 只比尺寸与摘要时直接截掉前缀更稳。
+// 尺寸与摘要的格式和参考脚本一致，但路径前缀可能不同：参考脚本调用
+// `Path(args[0]).as_posix()`，例如把 `./a.pxl` 写成 `a.pxl`，探针则保留原参数。
+// 逐字 diff 前先统一路径前缀，或只比较尺寸与摘要。
 int run_doc_mode(const char* path) {
   try {
     const Doc doc = doc_from_json(texel::parse_json(read_file(path)));

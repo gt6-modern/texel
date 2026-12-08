@@ -20,17 +20,20 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import conformance as corpus  # noqa: E402  (same runner, same corpus walk; not a copy)
 
-PREFIX = re.compile(r"^texel-compiler(?:-cpp)?: ", re.MULTILINE)
+PREFIX = re.compile(rb"^texel-compiler(?:-cpp)?: ", re.MULTILINE)
 
 
 def run(binary, args, cwd):
-    done = subprocess.run([binary] + args, capture_output=True, text=True, cwd=str(cwd),
-                          encoding="utf-8", errors="replace")
+    done = subprocess.run([binary] + args, capture_output=True, cwd=str(cwd))
     return done.returncode, done.stdout, done.stderr
 
 
-def normalize(text):
-    return PREFIX.sub("PROG: ", text)
+def normalize(data):
+    return PREFIX.sub(b"PROG: ", data)
+
+
+def preview(data, limit):
+    return repr(normalize(data)[:limit].decode("utf-8", errors="surrogateescape"))
 
 
 def main():
@@ -70,10 +73,10 @@ def main():
 
     for label, ours, theirs in mismatches[:20]:
         print("MISMATCH " + label, flush=True)
-        print("  cpp  rc=" + str(ours[0]) + " out=" + normalize(ours[1]).strip()[:120]
-              + " err=" + normalize(ours[2]).strip()[:160], flush=True)
-        print("  java rc=" + str(theirs[0]) + " out=" + normalize(theirs[1]).strip()[:120]
-              + " err=" + normalize(theirs[2]).strip()[:160], flush=True)
+        print("  cpp  rc=" + str(ours[0]) + " out=" + preview(ours[1], 120)
+              + " err=" + preview(ours[2], 160), flush=True)
+        print("  java rc=" + str(theirs[0]) + " out=" + preview(theirs[1], 120)
+              + " err=" + preview(theirs[2], 160), flush=True)
     print("compared " + str(compared) + ", mismatches " + str(len(mismatches)), flush=True)
     return 1 if mismatches else 0
 

@@ -132,6 +132,12 @@ std::string comparable(const std::filesystem::path& path) {
   return text;
 }
 
+bool same_target(const std::filesystem::path& first, const std::filesystem::path& second) {
+  std::error_code code;
+  return comparable(first) == comparable(second)
+      || std::filesystem::equivalent(first, second, code);
+}
+
 // 输出/清单不得覆盖任何**源文件**（入口或依赖）：写完 PNG 就把 .pxl 顶掉，命令还报成功。
 // 判据与 Java PxlCompiler.conflictingSource 一致，顺序也一致：先入口，再依赖。
 std::string conflicting_source(const std::filesystem::path& target,
@@ -160,38 +166,43 @@ void discard_staged(const Staged& staged) {
 // 提交一组 staged 文件：先把已有目标挪到备份，再逐个换上；中途失败全部回滚。
 bool commit_staged(std::vector<Staged>& staged, std::string* failure) {
   std::error_code code;
+  auto rollback = [&staged, failure](const std::filesystem::path& target, const char* detail) {
+    *failure = target.string() + ": " + detail;
+    for (const Staged& item : staged) {
+      std::error_code cleanup;
+      if (item.had_target) {
+        std::filesystem::rename(item.backup, item.target, cleanup);
+        if (cleanup) {
+          *failure += "；无法恢复 " + item.target.string() + "，备份保留在 " + item.backup.string();
+        }
+      } else if (item.committed) {
+        std::filesystem::remove(item.target, cleanup);
+        if (cleanup) {
+          *failure += "；无法移除新目标 " + item.target.string();
+        }
+      }
+      discard_staged(item);
+    }
+    return false;
+  };
   // 目标已存在且是**目录**时必须在动任何东西之前拒绝：exists() 对目录也为真，
   // 否则下一步会把目录改名成备份，再在原路径写一个文件——把用户的目录换成 PNG。
   for (const Staged& item : staged) {
     if (std::filesystem::is_directory(item.target, code) && !code) {
-      *failure = item.target.string() + ": 目标是一个目录";
-      return false;
+      return rollback(item.target, "目标是一个目录");
     }
     code.clear();
   }
-  // 备份阶段任何一步失败，都要把**已经**备份走的旧目标恢复回去，并清掉临时文件。
-  // 只在提交阶段回滚是不够的：第二个备份失败时，第一个目标已经不在原位了。
-  auto restore_backups = [&staged]() {
-    for (Staged& item : staged) {
-      if (!item.had_target) {
-        continue;
-      }
-      std::error_code restore;
-      std::filesystem::rename(item.backup, item.target, restore);
-      item.had_target = false;
-    }
-  };
   for (Staged& item : staged) {
-    if (std::filesystem::exists(item.target, code) && !code) {
+    const auto status = std::filesystem::symlink_status(item.target, code);
+    if (code && status.type() != std::filesystem::file_type::not_found) {
+      return rollback(item.target, "无法检查旧目标");
+    }
+    if (std::filesystem::exists(status)) {
       item.backup = item.target.string() + ".texel-bak." + unique_suffix();
       std::filesystem::rename(item.target, item.backup, code);
       if (code) {
-        *failure = item.target.string() + ": 无法备份旧目标";
-        restore_backups();
-        for (Staged& other : staged) {
-          discard_staged(other);
-        }
-        return false;
+        return rollback(item.target, "无法备份旧目标");
       }
       item.had_target = true;
     }
@@ -200,19 +211,7 @@ bool commit_staged(std::vector<Staged>& staged, std::string* failure) {
   for (Staged& item : staged) {
     std::filesystem::rename(item.temp, item.target, code);
     if (code) {
-      *failure = item.target.string() + ": 无法替换目标";
-      // 回滚：已经换上的删掉，备份全部恢复。
-      for (Staged& other : staged) {
-        if (other.committed) {
-          std::filesystem::remove(other.target, code);
-        }
-        if (other.had_target) {
-          std::error_code restore;
-          std::filesystem::rename(other.backup, other.target, restore);
-        }
-        discard_staged(other);
-      }
-      return false;
+      return rollback(item.target, "无法替换目标");
     }
     item.committed = true;
   }
@@ -243,8 +242,11 @@ int publish_manifest(const std::string& deps, const std::string& manifest, std::
     return 0;
   }
   if (deps == "-") {
-    std::fwrite(manifest.data(), 1, manifest.size(), stdout);
-    std::fflush(stdout);
+    const std::size_t written = std::fwrite(manifest.data(), 1, manifest.size(), stdout);
+    const bool flushed = std::fflush(stdout) == 0;
+    if (written != manifest.size() || !flushed) {
+      return io_failure("CLI003", "stdout: 清单写入不完整");
+    }
     return 0;
   }
   if (!write_file_atomically(deps, manifest, failure)) {
@@ -397,7 +399,7 @@ int main(int argc, char** argv) {
     if (!clash.empty()) {
       return usage("CLI002: 输出路径与源文件相同: " + options.out + "（" + clash + "）");
     }
-    if (writes_manifest && comparable(options.out) == comparable(options.deps)) {
+    if (writes_manifest && same_target(options.out, options.deps)) {
       return usage("CLI002: 输出与清单指向同一路径: " + options.out);
     }
   }
@@ -408,16 +410,16 @@ int main(int argc, char** argv) {
   // PNG 与清单**一组提交**：先各自 stage，再一起 commit。分开做的话，清单写失败会在
   // 磁盘上留下「新 PNG + 旧清单」，而调用方只看到一个退出码 4。
   std::vector<Staged> staged;
-  staged.resize(options.deps.empty() ? 1 : 2);
+  staged.resize(writes_manifest ? 2 : 1);
   if (!stage_file(options.out, png, &staged[0], &failure)) {
     return io_failure("CLI003", failure);
   }
-  if (!options.deps.empty() && !stage_file(options.deps, manifest, &staged[1], &failure)) {
+  if (writes_manifest && !stage_file(options.deps, manifest, &staged[1], &failure)) {
     discard_staged(staged[0]);
     return io_failure("CLI003", failure);
   }
   if (!commit_staged(staged, &failure)) {
     return io_failure("CLI003", failure);
   }
-  return 0;
+  return options.deps == "-" ? publish_manifest(options.deps, manifest, &failure) : 0;
 }
