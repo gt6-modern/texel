@@ -368,10 +368,15 @@ int main(int argc, char** argv) {
   const bool writes_manifest = !options.deps.empty() && options.deps != "-";
   // 目标已存在且是目录：Java 在 Main.java:182-186 就按用法错误（exit 2）拒掉，
   // 不能等到 commit 阶段——那时目录会被改名成备份，用户看到的是 I/O 失败。
-  if (options.mode != "check" && std::filesystem::is_directory(options.out)) {
+  // 用带 error_code 的重载：无 error_code 的 is_directory 在路径上出现符号链接环、
+  // 权限不可读等情形会**抛 filesystem_error**，而这个函数没有 catch —— 直接 std::terminate。
+  // 查询失败就当"不是目录"放过去，真正的 I/O 失败由后面的 stage/commit 报成 CLI003。
+  std::error_code probe_code;
+  if (options.mode != "check" && std::filesystem::is_directory(options.out, probe_code)) {
     return usage("输出路径是一个目录: " + options.out);
   }
-  if (writes_manifest && std::filesystem::is_directory(options.deps)) {
+  probe_code.clear();
+  if (writes_manifest && std::filesystem::is_directory(options.deps, probe_code)) {
     return usage("--deps 路径是一个目录: " + options.deps);
   }
   if (writes_manifest) {
