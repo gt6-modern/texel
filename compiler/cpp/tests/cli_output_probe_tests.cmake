@@ -1,0 +1,46 @@
+file(REMOVE_RECURSE "${TEST_DIR}")
+file(MAKE_DIRECTORY "${TEST_DIR}/directory")
+
+function(run_cli expected_code expected_error)
+  execute_process(
+    COMMAND "${TEXEL_CLI}" ${ARGN} entry.pxl --asset-root "${ASSET_ROOT}"
+    RESULT_VARIABLE result OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr)
+  if(NOT "${result}" STREQUAL "${expected_code}" OR NOT stderr MATCHES "${expected_error}")
+    message(FATAL_ERROR "Unexpected CLI result: ${result}; stdout=${stdout}; stderr=${stderr}")
+  endif()
+endfunction()
+
+# New paths must still work, and existing directories keep the usage error.
+run_cli(0 "^$" compile -o "${TEST_DIR}/new.png" --deps "${TEST_DIR}/new.tsv")
+if(NOT EXISTS "${TEST_DIR}/new.png" OR NOT EXISTS "${TEST_DIR}/new.tsv")
+  message(FATAL_ERROR "New output and manifest were not created")
+endif()
+run_cli(2 "CLI004: 输出路径是一个目录" compile -o "${TEST_DIR}/directory")
+run_cli(2 "CLI004: --deps 路径是一个目录" check --deps "${TEST_DIR}/directory")
+
+# A self-referential link fails the target query even though its sibling temp path is writable.
+# Symlink creation may be unavailable on Windows without the required privileges.
+file(CREATE_LINK "loop" "${TEST_DIR}/loop" SYMBOLIC RESULT link_result)
+if(link_result STREQUAL "0")
+  file(WRITE "${TEST_DIR}/existing.png" "original output")
+  file(WRITE "${TEST_DIR}/existing.tsv" "original manifest")
+  run_cli(4 "CLI003: I/O 失败: .*无法查询目标" compile -o "${TEST_DIR}/loop"
+          --deps "${TEST_DIR}/existing.tsv")
+  run_cli(4 "CLI003: I/O 失败: .*无法查询目标" compile -o "${TEST_DIR}/existing.png"
+          --deps "${TEST_DIR}/loop")
+  run_cli(4 "CLI003: I/O 失败: .*无法查询目标" check --deps "${TEST_DIR}/loop")
+  file(READ "${TEST_DIR}/existing.png" output)
+  file(READ "${TEST_DIR}/existing.tsv" manifest)
+  if(NOT output STREQUAL "original output" OR NOT manifest STREQUAL "original manifest"
+     OR NOT IS_SYMLINK "${TEST_DIR}/loop")
+    message(FATAL_ERROR "Query failure changed an existing target")
+  endif()
+  file(GLOB staged "${TEST_DIR}/*.texel-tmp.*" "${TEST_DIR}/*.texel-bak.*")
+  if(staged)
+    message(FATAL_ERROR "Query failure left temporary or backup files: ${staged}")
+  endif()
+else()
+  message(STATUS "Symlink assertions skipped: ${link_result}")
+endif()
+
+file(REMOVE_RECURSE "${TEST_DIR}")

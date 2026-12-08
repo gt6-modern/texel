@@ -142,3 +142,9 @@ add_executable(graph_tests tests/graph_tests.cpp)
 target_link_libraries(graph_tests PRIVATE texel_core_cpp)
 target_compile_options(graph_tests PRIVATE ${TEXEL_WARNINGS})
 add_test(NAME graph_tests COMMAND graph_tests)
+
+add_test(NAME cli_output_probe_tests COMMAND ${CMAKE_COMMAND}
+  "-DTEXEL_CLI=$<TARGET_FILE:texel-compiler-cpp>"
+  "-DASSET_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/../../spec/conformance/v1/cases/single-fill-4x4"
+  "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/cli-output-probe-tests"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_output_probe_tests.cmake")
