@@ -109,6 +109,48 @@ bool stage_file(const std::filesystem::path& target, const std::string& bytes, S
   return true;
 }
 
+// 真实身份：先解析符号链接与 `..`，解析不了就退回词法归一（输出文件常常还不存在）。
+std::filesystem::path realish(const std::filesystem::path& path) {
+  std::error_code code;
+  const std::filesystem::path absolute = std::filesystem::absolute(path, code);
+  const std::filesystem::path base = code ? path : absolute;
+  const std::filesystem::path real = std::filesystem::weakly_canonical(base, code);
+  return code ? base.lexically_normal() : real;
+}
+
+std::string comparable(const std::filesystem::path& path) {
+  std::string text = realish(path).generic_string();
+#ifdef _WIN32
+  // Windows 上大小写不同的两个路径是同一个文件；Java 的 Path.equals 也按文件系统语义比。
+  for (char& ch : text) {
+    if (ch >= 'A' && ch <= 'Z') {
+      ch = static_cast<char>(ch - 'A' + 'a');
+    }
+  }
+#endif
+  return text;
+}
+
+// 输出/清单不得覆盖任何**源文件**（入口或依赖）：写完 PNG 就把 .pxl 顶掉，命令还报成功。
+// 判据与 Java PxlCompiler.conflictingSource 一致，顺序也一致：先入口，再依赖。
+std::string conflicting_source(const std::filesystem::path& target,
+                               const std::filesystem::path& root,
+                               const std::vector<texel::Dependency>& dependencies,
+                               const std::string& entry_logical_path) {
+  const std::string wanted = comparable(target);
+  std::vector<std::string> sources;
+  sources.push_back(entry_logical_path);
+  for (const texel::Dependency& dependency : dependencies) {
+    sources.push_back(dependency.logical_path);
+  }
+  for (const std::string& logical : sources) {
+    if (comparable(root / logical) == wanted) {
+      return logical;
+    }
+  }
+  return std::string();
+}
+
 void discard_staged(const Staged& staged) {
   std::error_code ignored;
   std::filesystem::remove(staged.temp, ignored);
@@ -117,16 +159,42 @@ void discard_staged(const Staged& staged) {
 // 提交一组 staged 文件：先把已有目标挪到备份，再逐个换上；中途失败全部回滚。
 bool commit_staged(std::vector<Staged>& staged, std::string* failure) {
   std::error_code code;
+  // 目标已存在且是**目录**时必须在动任何东西之前拒绝：exists() 对目录也为真，
+  // 否则下一步会把目录改名成备份，再在原路径写一个文件——把用户的目录换成 PNG。
+  for (const Staged& item : staged) {
+    if (std::filesystem::is_directory(item.target, code) && !code) {
+      *failure = item.target.string() + ": 目标是一个目录";
+      return false;
+    }
+    code.clear();
+  }
+  // 备份阶段任何一步失败，都要把**已经**备份走的旧目标恢复回去，并清掉临时文件。
+  // 只在提交阶段回滚是不够的：第二个备份失败时，第一个目标已经不在原位了。
+  auto restore_backups = [&staged]() {
+    for (Staged& item : staged) {
+      if (!item.had_target) {
+        continue;
+      }
+      std::error_code restore;
+      std::filesystem::rename(item.backup, item.target, restore);
+      item.had_target = false;
+    }
+  };
   for (Staged& item : staged) {
     if (std::filesystem::exists(item.target, code) && !code) {
       item.backup = item.target.string() + ".texel-bak." + unique_suffix();
       std::filesystem::rename(item.target, item.backup, code);
       if (code) {
         *failure = item.target.string() + ": 无法备份旧目标";
+        restore_backups();
+        for (Staged& other : staged) {
+          discard_staged(other);
+        }
         return false;
       }
       item.had_target = true;
     }
+    code.clear();
   }
   for (Staged& item : staged) {
     std::filesystem::rename(item.temp, item.target, code);
@@ -294,6 +362,35 @@ int main(int argc, char** argv) {
   const std::string manifest =
       options.deps.empty() ? std::string() : texel::format_manifest(compiled.dependencies);
 
+  // 三个输出冲突必须在**写任何文件之前**判掉（Java Main.java:1130-1162 的同一条判据）：
+  // 覆盖入口或依赖会把源文件顶掉却仍报成功；输出与清单同路径会互相覆盖。
+  const std::filesystem::path root(options.asset_root);
+  const bool writes_manifest = !options.deps.empty() && options.deps != "-";
+  // 目标已存在且是目录：Java 在 Main.java:182-186 就按用法错误（exit 2）拒掉，
+  // 不能等到 commit 阶段——那时目录会被改名成备份，用户看到的是 I/O 失败。
+  if (options.mode != "check" && std::filesystem::is_directory(options.out)) {
+    return usage("输出路径是一个目录: " + options.out);
+  }
+  if (writes_manifest && std::filesystem::is_directory(options.deps)) {
+    return usage("--deps 路径是一个目录: " + options.deps);
+  }
+  if (writes_manifest) {
+    const std::string clash =
+        conflicting_source(options.deps, root, compiled.dependencies, options.entry);
+    if (!clash.empty()) {
+      return usage("CLI002: --deps 路径与源文件相同: " + options.deps + "（" + clash + "）");
+    }
+  }
+  if (options.mode != "check") {
+    const std::string clash =
+        conflicting_source(options.out, root, compiled.dependencies, options.entry);
+    if (!clash.empty()) {
+      return usage("CLI002: 输出路径与源文件相同: " + options.out + "（" + clash + "）");
+    }
+    if (writes_manifest && comparable(options.out) == comparable(options.deps)) {
+      return usage("CLI002: 输出与清单指向同一路径: " + options.out);
+    }
+  }
   if (options.mode == "check") {
     // check 不产出 PNG，清单就是它唯一的产物（集成层靠 check --deps 收集依赖）。
     return publish_manifest(options.deps, manifest, &failure);

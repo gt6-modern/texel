@@ -59,7 +59,7 @@ cd ../..
 Then with a C++17 toolchain and CMake 3.20+:
 
 ```console
-cmake -S compiler/cpp -B build/cpp && cmake --build build/cpp
+cmake -S compiler/cpp -B build/cpp && cmake --build build/cpp --config Release
 ctest --test-dir build/cpp --output-on-failure
 python spec/conformance/tools/gen_cases.py --all
 python compiler/cpp/tools/conformance.py --binary build/cpp/texel-compiler-cpp

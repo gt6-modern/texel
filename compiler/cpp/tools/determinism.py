@@ -39,8 +39,9 @@ def run(binary, args, cwd, extra_env=None):
     env = dict(os.environ)
     if extra_env:
         env.update(extra_env)
-    completed = subprocess.run([binary] + args, capture_output=True, text=True, cwd=str(cwd),
-                               env=env, encoding="utf-8", errors="replace")
+    # 不解码：text=True 会把 CRLF 折成 LF，errors="replace" 还会把不同的无效字节并成
+    # 同一个 U+FFFD——两种都会让「两次运行其实不同」变成「看起来相同」。
+    completed = subprocess.run([binary] + args, capture_output=True, cwd=str(cwd), env=env)
     return completed.returncode, completed.stdout, completed.stderr
 
 
