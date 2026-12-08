@@ -24,7 +24,11 @@ int token_width(const std::string& encoding);
 // 切分是纯位置的：index 档下 "0001" 只能切成 "00"、"01"（Core §4.6）。
 int decode_slot(const std::string& row, std::size_t offset, int token_width);
 
-// Doc → RGBA8。前置条件：doc 是 parse_document 的产物（越界坐标已完成校验）。
+// Doc → RGBA8。前置条件有两条：
+//   1) doc 是 parse_document 的产物（越界坐标已完成校验）；
+//   2) **所有 asset 已解析并把像素挂到 Doc 上**。单独调用 parse_document 不会填 asset_rgba，
+//      含外部依赖的文档必须走 session_compile —— 否则 stamp 一个已声明但未解析的 asset 会渲染成空。
+// 本函数不读文件、不解析路径，只做像素运算。
 Raster render(const Doc& doc);
 
 }  // namespace texel

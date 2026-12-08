@@ -57,6 +57,35 @@ def bind_args(bindings):
     return out
 
 
+def expected_size(case_name):
+    """(width, height) from the base index, when the index carries one.
+
+    Contract 1 says equivalence is **dimensions and** row-major RGBA8. The pixel digest alone
+    cannot see a transposed image: 4x2 and 2x4 have the same byte count, so a wrong shape with
+    the right bytes would still match the digest.
+    """
+    index = CONF / "CASES.tsv"
+    if not index.exists():
+        return None
+    rows = index.read_text(encoding="utf-8").splitlines()
+    if not rows:
+        return None
+    header = rows[0].split("\t")
+    if "case" not in header or "size" not in header:
+        return None
+    case_at = header.index("case")
+    size_at = header.index("size")
+    for row in rows[1:]:
+        cells = row.split("\t")
+        if len(cells) <= max(case_at, size_at) or cells[case_at] != case_name:
+            continue
+        match = _re.fullmatch(r"(\d+)x(\d+)", cells[size_at])
+        if match:
+            return (int(match.group(1)), int(match.group(2)))
+        return None
+    return None
+
+
 def targets_of(case_dir):
     """(target name or None, bindings) pairs for one case directory.
 
@@ -205,7 +234,13 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
             report.fail(label, "no output png")
             return
         want = read_text(digest)
-        got = hashlib.sha256(png_ref.decode_rgba8(out_png.read_bytes())[2]).hexdigest()
+        width, height, rgba = png_ref.decode_rgba8(out_png.read_bytes())
+        size = expected_size(case_dir.name)
+        if size is not None and (width, height) != size:
+            report.fail(label, "size " + str(width) + "x" + str(height) + " != " +
+                         str(size[0]) + "x" + str(size[1]))
+            return
+        got = hashlib.sha256(rgba).hexdigest()
         if got != want:
             report.fail(label, "pixels " + got[:16] + " != " + want[:16])
             return

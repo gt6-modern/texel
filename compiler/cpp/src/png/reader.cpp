@@ -300,7 +300,10 @@ PngImage decode_png(const std::string& bytes) {
     if (offset + 8 > bytes.size()) fail_png("chunk 头被截断");
     const std::size_t length = uint32_at(bytes, offset);
     if (length > 0x7FFFFFFFu) fail_png("chunk 长度最高位为 1");
-    if (offset + 8 + length + 4 > bytes.size()) fail_png("chunk 声明长度越过文件尾");
+    // 用「剩余字节」比较而不是 offset+8+length+4：后者在 32 位 size_t 上会回绕，
+    // 一个 0x7FFFFFFF 的声明长度就能把边界检查整段吃掉。
+    const std::size_t remaining = bytes.size() - offset;
+    if (remaining < 12 || length > remaining - 12) fail_png("chunk 声明长度越过文件尾");
     const std::string type = chunk_type_of(bytes, offset + 4);
     const std::size_t data_start = offset + 8;
     const std::size_t data_end = data_start + length;

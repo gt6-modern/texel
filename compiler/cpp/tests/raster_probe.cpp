@@ -615,8 +615,11 @@ Doc doc_from_json(const texel::JsonValue& root) {
   doc.width = int_of(need_member(root, "width"));
   doc.height = int_of(need_member(root, "height"));
   doc.encoding = need_member(root, "encoding").text;
-  for (const texel::JsonValue& item : need_member(root, "palette").items) {
-    doc.palette.push_back(color(item.text.c_str()));
+  // palette 可以缺失：全透明的文档（只有 '.'）在规范里就是 palette 长度 0。
+  if (const texel::JsonValue* palette = root.member("palette")) {
+    for (const texel::JsonValue& item : palette->items) {
+      doc.palette.push_back(color(item.text.c_str()));
+    }
   }
   if (const texel::JsonValue* sprites = root.member("sprites")) {
     for (const auto& entry : sprites->members) {
@@ -654,7 +657,9 @@ std::string read_file(const char* path) {
   return bytes;
 }
 
-// 输出格式与 spec/conformance/tools/pxl_render_ref.py 逐字相同，便于直接 diff。
+// 输出格式与 spec/conformance/tools/pxl_render_ref.py 逐字相同，便于直接 diff——
+// 但参考脚本会把**传给它的路径**原样印出来，所以两边必须用同一个路径字符串调用，
+// 否则差异只是路径拼写。只比尺寸与摘要时可以直接截掉前缀。
 int run_doc_mode(const char* path) {
   try {
     const Doc doc = doc_from_json(texel::parse_json(read_file(path)));

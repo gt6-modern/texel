@@ -53,6 +53,7 @@ Then with JDK 21:
 ```console
 cd compiler/java
 ./gradlew --no-daemon clean check -Ppython=python
+cd ../..
 ```
 
 Then with a C++17 toolchain and CMake 3.20+:

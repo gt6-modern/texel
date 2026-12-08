@@ -4,6 +4,8 @@
 #include <filesystem>
 
 #ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
 #include <windows.h>
 #else
 #include <unistd.h>
@@ -192,6 +194,13 @@ struct Options {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+  // stdout/stderr 必须是**二进制**模式：Windows 文本模式会把 '\n' 翻成 CRLF，而 Java CLI
+  // 与 texel_capabilities_json() 都只写 '\n'。翻了之后 `--deps -` 与 capabilities 的字节
+  // 就不一致，与 Java CLI 的逐字节差分也会在 Windows 上假红。
+  _setmode(_fileno(stdout), _O_BINARY);
+  _setmode(_fileno(stderr), _O_BINARY);
+#endif
   std::vector<std::string> args(argv + 1, argv + argc);
   if (!args.empty() && args[0] == "capabilities") {
     if (args.size() == 2 && args[1] == "--json") {
