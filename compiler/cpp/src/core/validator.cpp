@@ -1212,7 +1212,8 @@ Doc build(const syntax::Skeleton& doc) {
 }  // namespace
 
 Doc validate_document(std::size_t doc_bytes, const JsonValue& root,
-                      const std::string& document_path) {
+                      const std::string& document_path,
+                      const ValidateOptions& options) {
   if (!root.is_object()) fail(codes::k001, "顶层必须是 JSON 对象");
   syntax::Skeleton doc;
   doc.doc_bytes = doc_bytes;
@@ -1237,8 +1238,14 @@ Doc validate_document(std::size_t doc_bytes, const JsonValue& root,
   // ---------- 阶段 6 的一部分：文档级声明数上限（Extension §10.1） ----------
   // 三条约束同时成立：①不早于阶段 3（否则结构错 PXL001 会被 PXL002 抢掉）；②不早于
   // 阶段 5（声明数是数值域 PXL002，token 检查是 PXL001，规范阶段序优先）；
-  // ③不早于阶段 4（encoding 非法时先报 PXL003）。Java 的 Validator 也在同一位置。
-  phase_declaration_counts(root);
+  // ③不早于阶段 4（encoding 非法时先报 PXL003）。
+  // 声明要在**替换前**的树上数：替换后的具体文档已经没有 params 成员，数出来永远是 0。
+  // Java 的 Validator 也在阶段 5 之后判（它此前排在阶段 4 与 5 之间，属于偏离阶段表的位置，
+  // 已按 §11.2 第 7 行一并修正）。
+  if (!options.skip_declaration_counts) {
+    phase_declaration_counts(options.declaration_source != nullptr ? *options.declaration_source
+                                                                   : root);
+  }
 
   // ---------- 阶段 6：数值域与资源上界 ----------
   phase_numbers(doc, token_width_value);

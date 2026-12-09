@@ -296,7 +296,9 @@ int main(int argc, char** argv) {
 
   // ---------------- 声明数上限的 encoding 守卫（PxlCompiler.java:477 / :1009） ----------------
   check_equal(text_failure(count_doc(300, "\"encoding\":\"nope\""), {}), "PXL003|encoding 取值非法: nope", "counts: illegal encoding text wins over the declaration-count limit");
-  check_equal(text_failure(count_doc(300, "\"encoding\":5"), {}), "PXL002|params 声明数 300 超过上限 256", "counts: non-string encoding still allows the limit (validEncoding is true)");
+  // 非字符串的 encoding 属阶段 3 的类型错（PXL001），比阶段 6 的声明数上限更早；
+  // 此前那条断言期望 PXL002，记录的是"上限被 bind.cpp 提前抛"的旧行为（已删）。
+  check_equal(text_failure(count_doc(300, "\"encoding\":5"), {}), "PXL001|encoding 必须是字符串", "counts: non-string encoding is a stage-3 type error, ahead of the limit");
   check_equal(text_failure(count_doc(257, "\"encoding\":\"char\""), {}), "PXL002|params 声明数 257 超过上限 256", "counts: 257 declarations with a legal encoding");
 
   // ---------------- 身份文本（§9.2） ----------------

@@ -116,14 +116,16 @@ final class Validator {
         }
         int tokenWidth = tokenWidth(doc.encoding);
 
+        // ---------- 阶段 5：依赖 token 宽度的检查 ----------
+        phaseTokens(doc, tokenWidth);
+
         // ---------- 阶段 6 的一部分：文档级声明数上限（Extension §10.1） ----------
-        // 放在阶段 4 之后：encoding 取值非法时上面已经返回 PXL003，不会被 PXL002 抢答。
+        // 三条约束同时成立：不早于阶段 3（结构错 PXL001 优先）、不早于阶段 4（PXL003 优先）、
+        // 不早于阶段 5（token 检查是 PXL001，规范阶段序优先）。此前排在这里的上一行（阶段 4
+        // 与 5 之间）会让「257 params + 行非法 token」报出 PXL002，而规范与 Python 都是 PXL001。
         if (declarationSource != null) {
             Params.validateDeclarationCounts(declarationSource);
         }
-
-        // ---------- 阶段 5：依赖 token 宽度的检查 ----------
-        phaseTokens(doc, tokenWidth);
 
         // ---------- 阶段 6：数值域与资源上界 ----------
         phaseNumbers(doc, tokenWidth);

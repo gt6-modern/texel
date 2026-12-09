@@ -196,6 +196,14 @@ void draw_sprite_stamp(std::uint8_t* buffer, int width, int height, const Doc& d
 void draw_asset_stamp(std::uint8_t* buffer, int width, int height, const Op& op) {
   const int rows = op.asset_height;
   const int columns = op.asset_width;
+  // 下面的索引计算依赖 asset_rgba 恰好是 rows×columns 的 RGBA8。当前 attach_assets 总是
+  // 成对赋值，但这条不变量若被将来某处只赋一半就会变成越界读——和 pixel_of 的 slot 检查
+  // 一样，宁可在这里 fail 也不要在循环里踩内存。
+  if (op.asset_rgba->size()
+      != static_cast<std::size_t>(rows) * static_cast<std::size_t>(columns)
+             * static_cast<std::size_t>(kChannels)) {
+    fail(codes::k005, "asset 像素长度与声明的宽高不符");
+  }
   // 先把目标矩形和画布求交，再遍历：不裁剪的话，一个 1×1 文档可以引用 65536×1 的 PNG、
   // 在 32 层里各放 32768 条 x=-65536 的 stamp，循环次数按素材尺寸而不是可见像素走。
   const long x_begin = std::max(0L, static_cast<long>(op.x));

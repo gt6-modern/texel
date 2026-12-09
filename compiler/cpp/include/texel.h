@@ -8,8 +8,9 @@
  * 所有权：texel_compile / texel_check 成功与失败都返回结果句柄（失败时只带错误码），
  * 必须用 texel_result_free 释放。其余 const char* / 指针都指向句柄内部，句柄释放前有效。
  *
- * 返回码与 CLI 退出码同值，构建脚本可以直接复用：0 成功、2 用法错、3 PXL 语义错、4 宿主 I/O 错。
- */
+ * 返回码与 CLI 退出码同值，构建脚本可以直接复用：0 成功、2 用法错、3 PXL 语义错、
+ * 4 内部失败。注意 4 在 ABI 上的含义比 CLI 窄：宿主的 I/O 条件都通过 texel_asset_status
+ * 返回（MISSING / ESCAPE 等），不会变成 4；4 只来自内存不足与未预期的内部异常。 */
 #ifndef TEXEL_H
 #define TEXEL_H
 

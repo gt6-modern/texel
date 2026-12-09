@@ -259,39 +259,19 @@ JsonValue param_phase_probe(const JsonValue& root) {
   return make_object(std::move(members));
 }
 
-// 声明数上限属于文档级数值域，参考实现把它排在 bindings 之后、替换之前（阶段表第 7 行）。
-bool is_declaration_count_error(const PxlError& error) {
-  if (error.code != codes::k002) return false;
-  return error.detail.rfind("params 声明数 ", 0) == 0
-      || error.detail.rfind("assets 声明数 ", 0) == 0;
-}
-
-// PxlCompiler.java:1009 的 validEncoding：缺失或非字符串都算"通过"，只有「是字符串且取值
-// 非法」才是假。声明数上限不能抢在 PXL003 前面报，所以这条判据必须落在**真实 root** 上——
-// 阶段 P 的骨架把 encoding 固定成 "char"，那里读不出文档自己的声明。
-bool encoding_permits_declaration_counts(const JsonValue& root) {
-  const JsonValue* encoding = root.member("encoding");
-  if (encoding == nullptr || !encoding->is_string()) return true;
-  const std::string& text = encoding->text;
-  return text == "char" || text == "index" || text == "index4";
-}
-
+// 声明数上限由 validate_document 在阶段 6 判——它需要**替换前**的原始树，本模块第 6 步
+// 已经把那个树传进去，所以这里不再需要"把上限错误从阶段 P 里挑出来延后重抛"这套机制。
 struct ParamPhase {
   Declarations declarations;
-  bool counts_failed = false;
-  PxlError counts_error;
 };
 
 ParamPhase run_param_phase(const JsonValue& root) {
   ParamPhase phase;
-  try {
-    // 字节数给 0：文档级字节上限是调用方（loader）的判定，不该在这里抢先。
-    validate_document(0, param_phase_probe(root), "");
-  } catch (const PxlException& error) {
-    if (!is_declaration_count_error(error.error)) throw;
-    phase.counts_failed = true;
-    phase.counts_error = error.error;
-  }
+  // 字节数给 0：文档级字节上限是调用方（loader）的判定，不该在这里抢先。
+  // 跳过声明数：探针骨架带着真实 params，但它不是整份文档的校验，上限归第 6 步。
+  ValidateOptions probe_options;
+  probe_options.skip_declaration_counts = true;
+  validate_document(0, param_phase_probe(root), "", probe_options);
   phase.declarations = read_declarations(root);
   return phase;
 }
@@ -613,19 +593,16 @@ Doc bind_and_substitute(std::size_t doc_bytes, const JsonValue& root, const Give
   }
   validate_symbol_values(canonical, phase.declarations, root);
 
-  // 4：声明数上限（参考实现排在 bindings 之后、替换之前）。参考实现还要求文档自己的
-  // encoding 已声明为合法取值才查（PxlCompiler.java:477 的守卫）：否则 PXL003 才是终判，
-  // 因此这里丢掉后延的声明数错误，把它留给第 6 步的九阶段校验。
-  if (phase.counts_failed && encoding_permits_declaration_counts(root)) {
-    throw PxlException{phase.counts_error};
-  }
-
-  // 5：替换。树由返回的 Doc 持有：Asset::params 是指向它的非拥有指针。
+  // 4：替换。声明数上限（§10.1）不在这里判——它属于阶段 6 的文档级数值域，
+  // 必须在阶段 3/4/5 之后；交给第 6 步的 validate_document（带上替换前的树）。
+  //树由返回的 Doc 持有：Asset::params 是指向它的非拥有指针。
   const std::shared_ptr<const JsonValue> concrete =
       std::make_shared<const JsonValue>(substitute(root, canonical, phase.declarations));
 
   // 6：具体文档再走一次九阶段校验（§6.5 第 6 步）。
-  Doc doc = validate_document(doc_bytes, *concrete, document_path);
+  ValidateOptions options;
+  options.declaration_source = &root;
+  Doc doc = validate_document(doc_bytes, *concrete, document_path, options);
   doc.tree = concrete;
   return doc;
 }

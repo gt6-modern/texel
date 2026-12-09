@@ -10,6 +10,8 @@
 #include <io.h>
 #include <windows.h>
 #else
+#include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -119,6 +121,8 @@ bool stage_file(const std::filesystem::path& target, const std::string& bytes, S
 // 「PNG 来自 A、清单来自 B」这种混用。用输出旁的锁文件做，不依赖平台原生锁语义。
 class PublishLock {
  public:
+  enum class LockResult { kAcquired, kBusy, kFailure };
+
   PublishLock() = default;
   PublishLock(const PublishLock&) = delete;
   PublishLock& operator=(const PublishLock&) = delete;
@@ -131,9 +135,17 @@ class PublishLock {
     // 互斥就没了。句柄锁由内核在进程退出时释放，不存在"陈旧锁"这个概念，也就不需要
     // 回收；代价是输出目录里会留一个 0 字节的锁文件（不删正是为了避免再引入竞态）。
     for (int attempt = 0; attempt < 40; ++attempt) {
-      if (try_lock()) {
+      std::string why;
+      const LockResult result = try_lock(&why);
+      if (result == LockResult::kAcquired) {
         held_ = true;
         return true;
+      }
+      if (result == LockResult::kFailure) {
+        // 打不开锁文件（只读目录、路径上是目录、权限不足）与"被别人持有"是两件事：
+        // 混成一句"被另一个进程占用"会把可修复的配置错误报成并发冲突。
+        *failure = path_ + ": 无法打开锁文件: " + why;
+        return false;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
@@ -142,28 +154,44 @@ class PublishLock {
   }
 
  private:
-  // 非阻塞申请独占锁；拿不到就说明别的进程持有。
-  bool try_lock() {
+  // 非阻塞申请独占锁，并把"被别人持有"与"根本打不开"分开：
+  // 只有前者才值得重试，后者（只读目录、路径上是目录、权限不足）重试 40 次也不会变好。
+  LockResult try_lock(std::string* why) {
 #ifdef _WIN32
     // dwShareMode=0：别人已经打开它时打开失败（ERROR_SHARING_VIOLATION）。
     handle_ = CreateFileW(std::filesystem::path(path_).wstring().c_str(),
                           GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
-                          FILE_ATTRIBUTE_TEMPORARY, nullptr);
+                          FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle_ == INVALID_HANDLE_VALUE) {
-      return false;
+      const DWORD code = GetLastError();
+      if (code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION) {
+        return LockResult::kBusy;
+      }
+      *why = "GetLastError=" + std::to_string(static_cast<unsigned long>(code));
+      return LockResult::kFailure;
     }
-    return true;
+    return LockResult::kAcquired;
 #else
     fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT, 0666);
     if (fd_ < 0) {
-      return false;
+      // 只读共享目录里，锁文件可能已由别人建成 0644：flock 用只读 fd 同样能加独占锁。
+      fd_ = ::open(path_.c_str(), O_RDONLY);
+      if (fd_ < 0) {
+        *why = std::strerror(errno);
+        return LockResult::kFailure;
+      }
     }
     if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+      const int code = errno;
       ::close(fd_);
       fd_ = -1;
-      return false;
+      if (code == EWOULDBLOCK || code == EAGAIN) {
+        return LockResult::kBusy;
+      }
+      *why = std::strerror(code);
+      return LockResult::kFailure;
     }
-    return true;
+    return LockResult::kAcquired;
 #endif
   }
 
@@ -483,8 +511,11 @@ int main(int argc, char** argv) {
     if (writes_manifest && same_target(options.out, options.deps)) {
       return usage("CLI002: 输出与清单指向同一路径: " + options.out);
     }
-    // 清单路径不能落在**内部锁文件**上：那会把锁当清单发布出去，而锁一旦被内容覆盖，
-    // 下一个进程的独占打开就不再是"新建"，互斥随之失效。
+    // 清单路径不能落在**内部锁文件**上，理由是路径本身，不是内容：
+    //   Windows —— 句柄以 dwShareMode=0 打开，而 commit 阶段要把清单 rename 到该路径，
+    //              共享模式禁止这种替换，rename 必然失败；
+    //   POSIX   —— rename 会**替换 inode**，我们持有的 fd 指向旧 inode，之后另一个进程
+    //              加锁落在新 inode 上，互斥从那一刻起真的失效。
     if (writes_manifest && comparable(options.deps) == comparable(options.out + ".texel-lock")) {
       return usage("CLI002: 清单路径与内部锁文件相同: " + options.deps);
     }
