@@ -27,6 +27,8 @@ struct texel_result {
   int status = TEXEL_OK;
   std::string code;
   std::string message;
+  // 不能分配时才用（bad_alloc / 未知异常）；字面量，赋值不需要堆。
+  const char* static_message = nullptr;
   std::string dependencies_tsv;
   std::vector<unsigned char> rgba;
   int width = 0;
@@ -137,13 +139,16 @@ int guarded(texel_result** out_result, Body body) {
     result->status = TEXEL_IO_ERROR;
     result->message = failure.detail;
   } catch (const std::bad_alloc&) {
+    // 在 bad_alloc 处理器里给 std::string 赋值本身就要分配：一旦再抛，异常就会穿过
+    // extern "C" 边界 —— 那是 terminate，正好违反"没有异常穿越边界"的 ABI 契约。
+    // 所以这里只写一个字面量指针，访问器再把它交出去。
     status = TEXEL_IO_ERROR;
     result->status = TEXEL_IO_ERROR;
-    result->message = "宿主内存不足";
+    result->static_message = "宿主内存不足";
   } catch (...) {
     status = TEXEL_IO_ERROR;
     result->status = TEXEL_IO_ERROR;
-    result->message = "未预期的内部失败";
+    result->static_message = "未预期的内部失败";
   }
   *out_result = result;
   return status;
@@ -207,10 +212,13 @@ const char* texel_result_error_code(const texel_result* result) {
 }
 
 const char* texel_result_error_message(const texel_result* result) {
-  if (result == nullptr || result->message.empty()) {
+  if (result == nullptr) {
     return nullptr;
   }
-  return result->message.c_str();
+  if (!result->message.empty()) {
+    return result->message.c_str();
+  }
+  return result->static_message;
 }
 
 const unsigned char* texel_result_pixels(const texel_result* result, int* width, int* height,

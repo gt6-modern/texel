@@ -7,6 +7,7 @@
 #include "core/json.h"
 #include "core/num.h"
 #include "core/text.h"
+#include "texel.h"
 
 namespace {
 
@@ -120,7 +121,7 @@ int main() {
         "{\n"
         "  \"capabilities_version\": 1,\n"
         "  \"compiler_id\": \"io.github.texel.compiler.cpp\",\n"
-        "  \"compiler_version\": \"0.1.0\",\n"
+        "  \"compiler_version\": \"" TEXEL_VERSION_STRING "\",\n"
         "  \"conformance_profile\": \"pxl-v1\",\n"
         "  \"language_versions\": [\n"
         "    1\n"

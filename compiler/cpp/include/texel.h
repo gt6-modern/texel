@@ -80,7 +80,12 @@ TEXEL_API const char* texel_capabilities_json(void);
  * 调用线程的栈大小（自己生成的可执行文件由 CMake 链接 /STACK 处理，那不是 ABI 的一部分）。
  *
  * 入口逻辑路径 + 显式资产根解析器 + 入口绑定。bindings_json 是 JSON 对象文本
- * （成员名 → 已定型的 JSON 值），NULL 或空串表示没有绑定。 */
+ * （成员名 → 值），NULL 或空串表示没有绑定。
+ *
+ * 值的解释与 Java CLI 的 --bind name=value 一致：字符串取其文本，数字取**原始词法**
+ * （"01"、"1e41" 这类非规范拼写因此仍按 PXL012 拒绝），布尔取 true/false。代价是
+ * JSON 字符串 "true" 与布尔 true 在绑定阶段不可区分——两者本来就是同一种 CLI 文本。
+ * 需要区分类型时走子文档 params 的强类型路径（Extension §6.3），那里用的是 JSON 值本身。 */
 TEXEL_API int texel_compile(const char* entry_path,
                   const texel_resolver* resolver,
                   const char* bindings_json,

@@ -131,7 +131,7 @@ reads every one of them and fails if any disagrees with `VERSION`:
 
 Plus the `CHANGELOG.md` section, which the gate also requires.
 
-No test needs editing for a bump: `tests/test_capabilities.py` and
+No test needs editing for a bump: `compiler/cpp/tests/core_tests.cpp` compares the capability JSON against `TEXEL_VERSION_STRING` from the header rather than a literal, so it follows `texel.h` automatically. `tests/test_capabilities.py` and `tests/test_public_release.py` derive the expected version from `VERSION`. `tests/test_capabilities.py` and
 `tests/test_public_release.py` derive the expected version from `VERSION`, and
 `tests/test_release_metadata.py` runs the gate itself — including a check that
 this list still names every file the gate reads.

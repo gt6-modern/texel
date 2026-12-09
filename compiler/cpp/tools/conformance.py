@@ -147,6 +147,10 @@ def cases(suites):
     out = []
     for suite in suites:
         base = CONF / "cases" if suite == "base" else CONF / "v1" / "cases"
+        if not base.is_dir():
+            # os.walk 对不存在的目录直接产出空序列：不拦住的话，--conformance-dir 指错
+            # 会打印 "passed 0, skipped 0, failed 0" 并以 exit 0 退出——门禁撒谎。
+            raise SystemExit("conformance corpus directory not found: " + str(base))
         for dirpath, dirnames, filenames in os.walk(str(base)):
             dirnames.sort()
             case_dir = Path(dirpath)

@@ -1,6 +1,7 @@
 #include "core/json.h"
 
 #include <cstddef>
+#include <set>
 #include <cstdint>
 
 #include "core/codes.h"
@@ -144,6 +145,10 @@ class Parser {
     expect('{');
     JsonValue value;
     value.kind = JsonKind::kObject;
+    // 成员名集合只用于查重：members 是 vector 以保持成员顺序（规范形式要求顺序），
+    // 拿它线性查重会让含 n 个成员的对象变成 O(n^2)——100000 个参数声明就是 5e9 次
+    // 字符串比较，一份合法文档能把解析拖到分钟级。
+    std::set<std::string> seen_names;
     skip_whitespace();
     if (peek() == '}') {
       ++position_;
@@ -153,7 +158,7 @@ class Parser {
       skip_whitespace();
       if (peek() != '"') error("JSON 对象的成员名必须是字符串");
       const std::string name = parse_string();
-      if (value.member(name) != nullptr) {
+      if (!seen_names.insert(name).second) {
         fail(codes::k001, "同一对象内成员名重复: \"" + name + "\"");
       }
       skip_whitespace();

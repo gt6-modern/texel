@@ -397,9 +397,17 @@ class Session {
     }
     if (cached != nullptr) return reuse(cached, logical_path);
 
+    // 走到这里说明**没有使用**缓存（深度或环的判据把它排除了），但表里可能仍有同一身份的
+    // 节点：`-warm` 用例正是这种情况。此时不能新建第二个节点——emplace 会拒绝插入、
+    // 新节点被销毁，随后拿它的裸指针写 subtree 就是悬垂写（旧实现的行为，靠运气不炸）。
+    // 正确做法是复用表内那个对象：冷路径要的只是"重算这条路径的记账"。
     std::unique_ptr<Node> created(new Node(logical_path, node_key, std::move(doc)));
     Node* node = created.get();
-    nodes_.emplace(node_key, std::move(created));
+    owned_nodes_.push_back(std::move(created));
+    // 冷路径必须用**新**节点替换同一身份的旧聚合：subtree / min-max 深度是"这一次遍历"
+    // 看到的聚合量，沿用旧值就会让 -warm 用例漏掉环与深度超限。旧节点留在 owned_nodes_
+    // 里，因此先前的 AssetRef 裸指针仍然有效。
+    nodes_[node_key] = node;
     node->subtree.insert(logical_path);
     node->min_depth[logical_path] = 0;
     node->max_depth[logical_path] = 0;
@@ -501,7 +509,7 @@ class Session {
 
   Node* find_node(const std::string& key) {
     const auto found = nodes_.find(key);
-    return found == nodes_.end() ? nullptr : found->second.get();
+    return found == nodes_.end() ? nullptr : found->second;
   }
 
   // 解析本文档实际选中的 asset（§9.1），只记尺寸与几何量。
@@ -681,7 +689,10 @@ class Session {
   const AssetResolver& resolver_;
   std::vector<std::string> stack_;
   // 渲染节点身份 → 节点。既是去重表，也是「内部 op 工作只计一次」的依据（§10.3）。
-  std::map<std::string, std::unique_ptr<Node>> nodes_;
+  // 所有创建过的节点都留在这里：AssetRef 持裸 Node*，冷路径重算时要用**新**节点替换
+  // nodes_ 里的旧聚合，但旧节点不能死——否则前面解析出的引用就悬垂了。
+  std::vector<std::unique_ptr<Node>> owned_nodes_;
+  std::map<std::string, Node*> nodes_;
   std::map<std::string, Dependency> manifest_;
   std::set<std::string> files_;
   std::set<std::string> pxl_counted_;
