@@ -8,6 +8,14 @@
 #include <system_error>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include "core/doc.h"
 
 namespace fs = std::filesystem;
@@ -28,6 +36,137 @@ ResolveResult ResolveResult::ok(std::string bytes) {
 }
 
 namespace {
+
+// ---------------------------------------------------------------- 按句柄校验
+//
+// 只校验路径字符串挡不住一件事：检查通过之后，本地参与者把中间目录换成指向根外的
+// 符号链接，我们再按**路径名**打开——读到的就是根外文件（spec/PXL.md:1514-1515）。
+// 所以安全判定必须落在**真正打开的那个对象**上：先打开，再从对象取真实路径，再判包含。
+#ifdef _WIN32
+struct FileHandle {
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  FileHandle() = default;
+  FileHandle(const FileHandle&) = delete;
+  FileHandle& operator=(const FileHandle&) = delete;
+  ~FileHandle() {
+    if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+  }
+  bool valid() const { return handle != INVALID_HANDLE_VALUE; }
+};
+
+bool open_for_read(const fs::path& path, FileHandle* out) {
+  out->handle = CreateFileW(path.wstring().c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  return out->valid();
+}
+
+bool handle_real_path(const FileHandle& file, fs::path* out, std::string* why) {
+  wchar_t buffer[4096];
+  const DWORD length = GetFinalPathNameByHandleW(file.handle, buffer, 4096,
+                                                 FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  if (length == 0 || length >= 4096) {
+    *why = "无法从句柄取真实路径";
+    return false;
+  }
+  std::wstring text(buffer, length);
+  // GetFinalPathNameByHandleW 返回 \?\ 前缀（长路径形式），比较前要剥掉。
+  // 长路径形式的前缀是 4 个字符：反斜杠、反斜杠、问号、反斜杠。用字符数组比较，避免转义歧义。
+  static const wchar_t kLongPrefix[] = {L'\\', L'\\', L'?', L'\\', 0};
+  if (text.compare(0, 4, kLongPrefix) == 0) text.erase(0, 4);
+  *out = fs::path(text);
+  return true;
+}
+
+bool handle_size(const FileHandle& file, std::uintmax_t* out, std::string* why) {
+  LARGE_INTEGER size{};
+  if (!GetFileSizeEx(file.handle, &size)) {
+    *why = "无法从句柄取文件大小";
+    return false;
+  }
+  *out = static_cast<std::uintmax_t>(size.QuadPart);
+  return true;
+}
+
+bool handle_head(const FileHandle& file, std::string* out, std::size_t want) {
+  char buffer[8] = {0};
+  DWORD got = 0;
+  if (!ReadFile(file.handle, buffer, static_cast<DWORD>(want), &got, nullptr)) return false;
+  out->assign(buffer, static_cast<std::size_t>(got));
+  return true;
+}
+
+bool handle_read_all(const FileHandle& file, std::string* out) {
+  char chunk[65536];
+  DWORD got = 0;
+  out->clear();
+  while (ReadFile(file.handle, chunk, sizeof(chunk), &got, nullptr) && got != 0) {
+    out->append(chunk, static_cast<std::size_t>(got));
+  }
+  return true;
+}
+#else
+struct FileHandle {
+  int fd = -1;
+  FileHandle() = default;
+  FileHandle(const FileHandle&) = delete;
+  FileHandle& operator=(const FileHandle&) = delete;
+  ~FileHandle() {
+    if (fd >= 0) ::close(fd);
+  }
+  bool valid() const { return fd >= 0; }
+};
+
+bool open_for_read(const fs::path& path, FileHandle* out) {
+  // O_NOFOLLOW：最后一段本身是符号链接就直接失败（中间段由下面的句柄真实路径兜住）。
+  out->fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  return out->valid();
+}
+
+bool handle_real_path(const FileHandle& file, fs::path* out, std::string* why) {
+  char link[4096];
+  const std::string via = "/proc/self/fd/" + std::to_string(file.fd);
+  const ssize_t length = ::readlink(via.c_str(), link, sizeof(link) - 1);
+  if (length <= 0) {
+    *why = "无法从句柄取真实路径";
+    return false;
+  }
+  link[length] = 0;
+  *out = fs::path(std::string(link, static_cast<std::size_t>(length)));
+  return true;
+}
+
+bool handle_size(const FileHandle& file, std::uintmax_t* out, std::string* why) {
+  struct stat info {};
+  if (::fstat(file.fd, &info) != 0) {
+    *why = "无法从句柄取文件大小";
+    return false;
+  }
+  *out = static_cast<std::uintmax_t>(info.st_size);
+  return true;
+}
+
+bool handle_head(const FileHandle& file, std::string* out, std::size_t want) {
+  char buffer[8] = {0};
+  const ssize_t got = ::read(file.fd, buffer, want);
+  if (got < 0) return false;
+  out->assign(buffer, static_cast<std::size_t>(got));
+  if (::lseek(file.fd, 0, SEEK_SET) != 0) return false;
+  return true;
+}
+
+bool handle_read_all(const FileHandle& file, std::string* out) {
+  char chunk[65536];
+  out->clear();
+  while (true) {
+    const ssize_t got = ::read(file.fd, chunk, sizeof(chunk));
+    if (got < 0) return false;
+    if (got == 0) break;
+    out->append(chunk, static_cast<std::size_t>(got));
+  }
+  return true;
+}
+#endif
 
 std::string ascii_lower(std::string text) {
   for (char& ch : text) {
@@ -215,27 +354,32 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
     }
     return ResolveResult::of(ResolveStatus::kMissing);
   }
-  // (2)(3) 真实路径必须仍在 root 之下（解析重解析点之后再判一次）。
-  fs::path real = fs::canonical(current, failure);
-  if (failure) {
-    throw_io("读取真实路径失败: " + current.string());
+  // (2)(3) 包含判定必须落在**实际打开的那个对象**上：上面的路径级检查只是提前拒绝，
+  // 从"检查通过"到"按路径打开"之间存在窗口（中间目录被换成指向根外的符号链接）。
+  // 先打开，再从句柄取真实路径，再判包含——此后读的也是同一个句柄，窗口消失。
+  FileHandle file;
+  if (!open_for_read(current, &file)) {
+    return ResolveResult::of(ResolveStatus::kMissing);
+  }
+  std::string handle_why;
+  fs::path real;
+  if (!handle_real_path(file, &real, &handle_why)) {
+    throw_io(handle_why + ": " + current.string());
   }
   if (!is_within(real, root)) {
     return ResolveResult::of(ResolveStatus::kEscape);
   }
-  // 先看大小再读：超大文件在 readAllBytes 之前就必须被分类。
-  std::uintmax_t size = fs::file_size(real, failure);
-  if (failure) {
-    throw_io("读取文件大小失败: " + real.string());
+  // 先看大小再读：超大文件在整块读取之前就必须被分类。
+  std::uintmax_t size = 0;
+  if (!handle_size(file, &size, &handle_why)) {
+    throw_io(handle_why + ": " + real.string());
   }
   if (size > static_cast<std::uintmax_t>(kMaxDocBytes)) {
-    std::ifstream probe(real, std::ios::binary);
-    if (!probe) {
-      throw_io("打开文件失败: " + real.string());
+    std::string head;
+    if (!handle_head(file, &head, 8)) {
+      throw_io("读取文件失败: " + real.string());
     }
-    char head[8] = {0};
-    probe.read(head, 8);
-    bool png = looks_like_png(std::string(head, static_cast<std::size_t>(probe.gcount())));
+    const bool png = looks_like_png(head);
     // 声明的 kind 与真实字节不符时，类型不符（PXL009）优先于 64 MiB 的文档字节边界：
     // Extension §11.1 说的是「声明 kind 与实际资源不符」，而 64 MiB 限的是 PXL **文档**。
     // 两侧顺序反过来就会出现「声明 png、实际是任意二进制、且超过 64 MiB」→ 报 PXL002 的分歧。
@@ -257,12 +401,8 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
       return result;
     }
   }
-  std::ifstream input(real, std::ios::binary);
-  if (!input) {
-    throw_io("打开文件失败: " + real.string());
-  }
-  std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-  if (input.bad()) {
+  std::string bytes;
+  if (!handle_read_all(file, &bytes)) {
     throw_io("读取文件失败: " + real.string());
   }
   return ResolveResult::ok(std::move(bytes));
