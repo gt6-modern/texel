@@ -171,19 +171,20 @@ void draw_sprite_stamp(std::uint8_t* buffer, int width, int height, const Doc& d
   }
   const std::size_t rows = slots.size();
   const std::size_t columns = slots[0].size();
-  for (std::size_t row_index = 0; row_index < rows; ++row_index) {
-    const std::size_t destination_row = op.flip_y ? (rows - 1 - row_index) : row_index;
-    const long y = static_cast<long>(op.y) + static_cast<long>(destination_row);
-    if (y < 0 || y >= static_cast<long>(height)) {
-      continue;
-    }
-    for (std::size_t column_index = 0; column_index < columns; ++column_index) {
-      const std::size_t destination_column =
-          op.flip_x ? (columns - 1 - column_index) : column_index;
-      const long x = static_cast<long>(op.x) + static_cast<long>(destination_column);
-      if (x < 0 || x >= static_cast<long>(width)) {
-        continue;
-      }
+  // 与 asset stamp 同理：先把目标矩形和画布求交。不裁剪时，一条完全落在画布外的 sprite
+  // stamp 仍要按 sprite 尺寸逐像素判断，成本按素材而不是可见像素计。
+  const long x_begin = std::max(0L, static_cast<long>(op.x));
+  const long y_begin = std::max(0L, static_cast<long>(op.y));
+  const long x_end = std::min(static_cast<long>(width), static_cast<long>(op.x) + static_cast<long>(columns));
+  const long y_end = std::min(static_cast<long>(height), static_cast<long>(op.y) + static_cast<long>(rows));
+  for (long y = y_begin; y < y_end; ++y) {
+    const long destination_row = y - static_cast<long>(op.y);
+    const std::size_t row_index = static_cast<std::size_t>(
+        op.flip_y ? (static_cast<long>(rows) - 1 - destination_row) : destination_row);
+    for (long x = x_begin; x < x_end; ++x) {
+      const long destination_column = x - static_cast<long>(op.x);
+      const std::size_t column_index = static_cast<std::size_t>(
+          op.flip_x ? (static_cast<long>(columns) - 1 - destination_column) : destination_column);
       const std::uint8_t* pixel = pixel_of(doc, slots[row_index][column_index]);
       std::memcpy(buffer + offset_of(width, x, y), pixel, kChannels);
     }

@@ -289,7 +289,10 @@ bool reference_allowed(const std::string& path, const std::string& op_kind) {
   return false;
 }
 
-void scan_references(const JsonValue& node, const std::string& where, const std::string& op_kind) {
+// where 用**可复用的缓冲**而不是逐层拼接：递归时 push 当前段、返回时 resize 回原位。
+// 原来每下降一层都构造一个新字符串（"祖先路径 + 段"），一棵 10 万成员的文档就是 10 万次
+// 分配加拷贝，而绝大多数字符串根本不是参引候选。字符串内容与逐层拼接完全一致。
+void scan_references(const JsonValue& node, std::string& where, const std::string& op_kind) {
   if (node.is_string()) {
     if (!is_reference_candidate(node.text)) return;
     // 以 '$' 开头的候选即使名字不合法也算参引：白名单位置上必须报 PXL012，不能落到阶段 3。
@@ -307,15 +310,23 @@ void scan_references(const JsonValue& node, const std::string& where, const std:
     }
     for (const auto& entry : node.members) {
       // 一律以 '/' 开头拼：根自己也是空段，空键才能保留成独立一层。
-      scan_references(entry.second, where + "/" + escape_path_key(entry.first), kind);
+      const std::size_t mark = where.size();
+      where += '/';
+      where += escape_path_key(entry.first);
+      scan_references(entry.second, where, kind);
+      where.resize(mark);
     }
     return;
   }
   if (node.is_array()) {
     for (std::size_t index = 0; index < node.items.size(); ++index) {
       // 数组下标用 [i] 编码：对象键与下标不能混为一谈（W11）。
-      scan_references(node.items[index], where + "/[" + number_text(static_cast<std::int64_t>(index)) + "]",
-                      op_kind);
+      const std::size_t mark = where.size();
+      where += "/[";
+      where += number_text(static_cast<std::int64_t>(index));
+      where += ']';
+      scan_references(node.items[index], where, op_kind);
+      where.resize(mark);
     }
   }
 }
@@ -446,7 +457,8 @@ void phase_params(const JsonValue& root, syntax::Skeleton& doc) {
     }
   }
   check_symbol_defaults(root, doc.params);
-  scan_references(root, "", "");
+  std::string where;
+  scan_references(root, where, "");
 }
 
 // Extension §10.1 的每文档声明数上限。doc.h 只公开了它们未覆盖的那批硬上限，
@@ -942,7 +954,8 @@ bool inside(std::int64_t width, std::int64_t height, std::int64_t x, std::int64_
 // 一条 op 裁剪后的像素写入数（§5.0.2 的计数口径）：line 按步数计（越界点也走一步），
 // grid / stamp 按与画布求交后的行列计，mirror 按目标侧面积计。
 std::int64_t op_work(const syntax::Skeleton& doc, const syntax::RawOp& op, int width,
-                     int height, int token_width_value) {
+                     int height, int token_width_value,
+                     const std::map<std::string, std::int64_t>& sprite_columns) {
   const std::int64_t w = width;
   const std::int64_t h = height;
   if (op.kind == "fill") return w * h;
@@ -966,9 +979,10 @@ std::int64_t op_work(const syntax::Skeleton& doc, const syntax::RawOp& op, int w
   if (op.kind == "stamp") {
     const auto rows = doc.sprite_rows.find(op.sprite);
     if (rows == doc.sprite_rows.end() || rows->second.empty()) return 0;
-    const std::int64_t columns =
-        static_cast<std::int64_t>(code_point_count(rows->second[0])) / token_width_value;
-    return clipped_area(w, h, op.x, op.y, std::min<std::int64_t>(columns, kMaxTokensPerRow),
+    // 列数在进入循环前算好（每张 sprite 一次），否则每条 stamp 都要重新数首行的码点。
+    const auto columns = sprite_columns.find(op.sprite);
+    if (columns == sprite_columns.end()) return 0;
+    return clipped_area(w, h, op.x, op.y, std::min<std::int64_t>(columns->second, kMaxTokensPerRow),
                         static_cast<std::int64_t>(rows->second.size()));
   }
   return 0;
@@ -1022,6 +1036,14 @@ void phase_numbers(syntax::Skeleton& doc, int token_width_value) {
              + " 超过 " + max_doc_bytes_text());
   }
 
+  // 每张 sprite 的列数只算一次：原来每条 stamp 都会重新 code_point_count 一遍首行。
+  std::map<std::string, std::int64_t> sprite_columns;
+  for (const auto& entry : doc.sprite_rows) {
+    if (!entry.second.empty()) {
+      sprite_columns[entry.first] =
+          static_cast<std::int64_t>(code_point_count(entry.second[0])) / token_width_value;
+    }
+  }
   std::int64_t raster_work = 0;
   for (syntax::RawLayer& layer : doc.layers) {
     const std::int64_t op_count = static_cast<std::int64_t>(layer.ops.size());
@@ -1033,7 +1055,7 @@ void phase_numbers(syntax::Skeleton& doc, int token_width_value) {
       if (!is_known_op(op.kind)) continue;
       phase_op_numbers(op);
       if (op.kind == "grid") check_token_count(op.rows, token_width_value, "grid op");
-      raster_work += op_work(doc, op, doc.width, doc.height, token_width_value);
+      raster_work += op_work(doc, op, doc.width, doc.height, token_width_value, sprite_columns);
       if (raster_work > kMaxRasterWork) {
         fail(codes::k002, "光栅工作 " + number_text(raster_work)
              + " 超过 2^22 的预算（裁剪后的像素写入总数）");
@@ -1209,13 +1231,14 @@ Doc validate_document(std::size_t doc_bytes, const JsonValue& root,
   }
   const int token_width_value = token_width(doc.encoding);
 
-  // ---------- 阶段 6 的一部分：文档级声明数上限（Extension §10.1） ----------
-  // 放这里而不是阶段 3 之前：257 个 params + 顶层未定义字段应当是结构错 PXL001，
-  // 而不是数值域 PXL002。放这里也不抢阶段 4：encoding 取值非法时上面已经返回 PXL003。
-  phase_declaration_counts(root);
-
   // ---------- 阶段 5：依赖 token 宽度的检查 ----------
   phase_tokens(doc, token_width_value);
+
+  // ---------- 阶段 6 的一部分：文档级声明数上限（Extension §10.1） ----------
+  // 三条约束同时成立：①不早于阶段 3（否则结构错 PXL001 会被 PXL002 抢掉）；②不早于
+  // 阶段 5（声明数是数值域 PXL002，token 检查是 PXL001，规范阶段序优先）；
+  // ③不早于阶段 4（encoding 非法时先报 PXL003）。Java 的 Validator 也在同一位置。
+  phase_declaration_counts(root);
 
   // ---------- 阶段 6：数值域与资源上界 ----------
   phase_numbers(doc, token_width_value);
