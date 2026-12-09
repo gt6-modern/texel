@@ -23,13 +23,20 @@ import conformance as corpus  # noqa: E402  (same runner, same corpus walk; not 
 PREFIX = re.compile(rb"^texel-compiler(?:-cpp)?: ", re.MULTILINE)
 
 
-def run(binary, args, cwd):
-    done = subprocess.run([binary] + args, capture_output=True, cwd=str(cwd))
+def command_of(spec):
+    return [spec]
+
+
+def run(command, args, cwd):
+    done = subprocess.run(command + args, capture_output=True, cwd=str(cwd))
     return done.returncode, done.stdout, done.stderr
 
 
 def normalize(data):
-    return PREFIX.sub(b"PROG: ", data)
+    # 行尾先归一：Java 在 Windows 上把 System.out/err 的 '\n' 翻成 "\r\n"（平台文本模式），
+    # 而本 CLI 用二进制模式只写 '\n'。不归一就会把"传输层的行尾约定"当成 180 处诊断文本
+    # 不一致——那既不是语义差异，也不是任何一侧的缺陷。
+    return PREFIX.sub(b"PROG: ", data.replace(b"\r\n", b"\n"))
 
 
 def preview(data, limit):
@@ -39,7 +46,11 @@ def preview(data, limit):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cpp", required=True, help="C++ CLI binary")
-    parser.add_argument("--java", required=True, help="Java CLI binary")
+    parser.add_argument("--java", required=True, help="Java CLI executable")
+    # 批处理文件不能直接 exec：Windows 上必须经 cmd /c。单独一个开关比让调用方
+    # 去拼 "cmd /c ..." 更可靠（引号在 cmd 与 python 之间会被吞一层）。
+    parser.add_argument("--java-wrapper", action="store_true",
+                        help="run --java through cmd /c (Windows .bat launcher)")
     parser.add_argument("--conformance-dir", default=None)
     parser.add_argument("--only", default=None)
     parser.add_argument("--jobs", type=int, default=8)
@@ -64,8 +75,9 @@ def main():
         for target, values in corpus.targets_of(case_dir):
             label = suite + "/" + case_dir.name + ("" if target is None else "#" + target)
             common = ["--asset-root", str(work)] + corpus.bind_args(values)
-            ours = run(args.cpp, ["check", document] + common, work)
-            theirs = run(args.java, ["check", document] + common, work)
+            ours = run(command_of(args.cpp), ["check", document] + common, work)
+            java_command = ["cmd", "/c", args.java] if args.java_wrapper else [args.java]
+            theirs = run(java_command, ["check", document] + common, work)
             compared += 1
             if (ours[0] != theirs[0] or normalize(ours[1]) != normalize(theirs[1])
                     or normalize(ours[2]) != normalize(theirs[2])):
