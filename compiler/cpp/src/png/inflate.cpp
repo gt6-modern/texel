@@ -22,6 +22,11 @@ constexpr int kCodeLengthCodeCount = 19;
 // 而 §13.1 要求"同码同因"。
 [[noreturn]] void fail_short() { fail(codes::k006, "IDAT 解压后字节数不足"); }
 
+// 位读取在符号中间耗尽时不直接决定诊断：究竟报哪一句取决于**输出是否已经填满**。
+// Java 的判断顺序是"先把输出填满，再检查流是否结束"（PngReader.java:334-345）：输出满而
+// 流没结束报「不是恰好一个完整 zlib 流」，输出没满就没输入了才报「字节数不足」。
+struct ShortInput {};
+
 [[noreturn]] void fail_zlib(const char* reason) {
   fail(codes::k006, std::string("zlib 数据非法(含 Adler-32 校验): ") + reason);
 }
@@ -36,7 +41,7 @@ struct BitReader {
   bool exhausted() const { return bitpos >= data.size() * 8; }
 
   int bit() {
-    if (exhausted()) fail_short();
+    if (exhausted()) throw ShortInput{};
     const int value = (static_cast<std::uint8_t>(data[bitpos >> 3]) >> (bitpos & 7)) & 1;
     ++bitpos;
     return value;
@@ -285,21 +290,28 @@ std::vector<std::uint8_t> inflate_zlib_exact(const std::string& compressed, std:
   std::vector<std::uint8_t> out;
   out.reserve(expected);
   bool last = false;
-  while (!last) {
-    last = in.bit() != 0;
-    const int type = static_cast<int>(in.bits(2));
-    if (type == 0) {
-      read_stored(in, out, expected);
-    } else if (type == 1) {
-      read_codes(in, fixed_literal_tree(), fixed_distance_tree(), out, expected);
-    } else if (type == 2) {
-      Huffman literal;
-      Huffman distance;
-      read_dynamic(in, literal, distance);
-      read_codes(in, literal, distance, out, expected);
-    } else {
-      fail_zlib("invalid block type");
+  try {
+    while (!last) {
+      last = in.bit() != 0;
+      const int type = static_cast<int>(in.bits(2));
+      if (type == 0) {
+        read_stored(in, out, expected);
+      } else if (type == 1) {
+        read_codes(in, fixed_literal_tree(), fixed_distance_tree(), out, expected);
+      } else if (type == 2) {
+        Huffman literal;
+        Huffman distance;
+        read_dynamic(in, literal, distance);
+        read_codes(in, literal, distance, out, expected);
+      } else {
+        fail_zlib("invalid block type");
+      }
     }
+  } catch (const ShortInput&) {
+    // 输入在符号中间就没了：Java 是先填满输出再判"流是否结束"，所以这里也要按同一口径
+    // 分流——输出已满却还在读下一个符号，等于"不是恰好一个完整 zlib 流"。
+    if (out.size() == expected) fail_too_long();
+    fail_short();
   }
   in.align_to_byte();
   const std::size_t trailer = in.bitpos / 8;
