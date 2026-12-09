@@ -175,90 +175,6 @@ Declarations read_declarations(const JsonValue& root) {
   }
   return out;
 }
-// ---------------------------------------------------------------- 阶段 P 的复用
-
-// 只保留成员名：符号默认值的判定只用到"这个名字声明过没有"，用不到声明体。
-JsonValue names_only_assets(const JsonValue* assets) {
-  std::vector<std::pair<std::string, JsonValue>> members;
-  if (assets != nullptr && assets->is_object()) {
-    std::size_t index = 0;
-    for (const auto& entry : assets->members) {
-      std::vector<std::pair<std::string, JsonValue>> decl;
-      decl.emplace_back("kind", make_string("pxl"));
-      decl.emplace_back("path", make_string("probe" + syntax::number_text(static_cast<std::int64_t>(index)) + ".pxl"));
-      members.emplace_back(entry.first, make_object(std::move(decl)));
-      ++index;
-    }
-  }
-  return make_object(std::move(members));
-}
-
-JsonValue names_only_sprites(const JsonValue* sprites) {
-  std::vector<std::pair<std::string, JsonValue>> members;
-  if (sprites != nullptr && sprites->is_object()) {
-    for (const auto& entry : sprites->members) {
-      // 一行的透明 token（char 档位是 "."）：行内容对符号默认值的判定毫无影响。
-      std::vector<JsonValue> rows;
-      rows.push_back(make_string("."));
-      members.emplace_back(entry.first, make_array(std::move(rows)));
-    }
-  }
-  return make_object(std::move(members));
-}
-
-// 最小骨架的图层：一个必然合法的 fill（palette 只有一项，slot 1 在域内）。
-JsonValue probe_layers() {
-  std::vector<std::pair<std::string, JsonValue>> op;
-  op.emplace_back("op", make_string("fill"));
-  op.emplace_back("slot", make_number("1"));
-  std::vector<JsonValue> ops;
-  ops.push_back(make_object(std::move(op)));
-  std::vector<std::pair<std::string, JsonValue>> layer;
-  layer.emplace_back("name", make_string("probe"));
-  layer.emplace_back("blend", make_string("normal"));
-  layer.emplace_back("ops", make_array(std::move(ops)));
-  std::vector<JsonValue> layers;
-  layers.push_back(make_object(std::move(layer)));
-  return make_array(std::move(layers));
-}
-
-// 阶段 P（声明语法、参引语法、符号默认值）只在 validate_document 里有一份实现，诊断文案
-// 必须与参考实现逐字相同——所以这里不抄它，而是喂它一份**最小骨架**：params 原样，
-// assets/sprites 只留名字，其余成员取必然合法的值，于是 core 阶段不可能失败，任何错误
-// 都必然来自阶段 P。用一条不可达的分支换掉 300 行会漂移的复制品。
-JsonValue param_phase_probe(const JsonValue& root) {
-  std::vector<std::pair<std::string, JsonValue>> members;
-  members.emplace_back("format", make_string("PXL"));
-  members.emplace_back("version", make_number("1"));
-  members.emplace_back("width", make_number("1"));
-  members.emplace_back("height", make_number("1"));
-  members.emplace_back("encoding", make_string("char"));
-  std::vector<JsonValue> palette;
-  palette.push_back(make_string("FF0000FF"));
-  members.emplace_back("palette", make_array(std::move(palette)));
-  members.emplace_back("layers", probe_layers());
-  const JsonValue* params = root.member("params");
-  if (params != nullptr) members.emplace_back("params", *params);
-  members.emplace_back("assets", names_only_assets(root.member("assets")));
-  members.emplace_back("sprites", names_only_sprites(root.member("sprites")));
-  // 未知顶层成员**原样搬进骨架**：它们只可能让阶段 3 报 PXL001，而「257 个 params +
-  // 未定义顶层字段」必须报结构错而不是 PXL002。不搬的话骨架里没有它，阶段 3 永远放行，
-  // 声明数上限就会抢在结构错之前——这正是 issue #37 的一侧。
-  for (const auto& entry : root.members) {
-    static const char* const kSynthesized[] = {"format",     "version", "width",  "height", "encoding",
-                                               "palette",    "layers",  "params", "assets", "sprites"};
-    bool synthesized = false;
-    for (const char* name : kSynthesized) {
-      if (entry.first == name) {
-        synthesized = true;
-        break;
-      }
-    }
-    if (!synthesized) members.push_back(entry);
-  }
-  return make_object(std::move(members));
-}
-
 // 声明数上限由 validate_document 在阶段 6 判——它需要**替换前**的原始树，本模块第 6 步
 // 已经把那个树传进去，所以这里不再需要"把上限错误从阶段 P 里挑出来延后重抛"这套机制。
 struct ParamPhase {
@@ -267,11 +183,9 @@ struct ParamPhase {
 
 ParamPhase run_param_phase(const JsonValue& root) {
   ParamPhase phase;
-  // 字节数给 0：文档级字节上限是调用方（loader）的判定，不该在这里抢先。
-  // 跳过声明数：探针骨架带着真实 params，但它不是整份文档的校验，上限归第 6 步。
-  ValidateOptions probe_options;
-  probe_options.skip_declaration_counts = true;
-  validate_document(0, param_phase_probe(root), "", probe_options);
+  // 只跑阶段 P：参数阶段必须先于具体文档的结构检查（spec/PXL.md:1443-1448）。
+  // 用整份 validate_document 跑骨架时，骨架上的结构错会抢在"缺少必需参数"之前。
+  validate_param_phase(root);
   phase.declarations = read_declarations(root);
   return phase;
 }
@@ -279,12 +193,9 @@ ParamPhase run_param_phase(const JsonValue& root) {
 // 参引语法与白名单位置（§6.2）跑在**原始树**上：阶段 P 是唯一产生 PXL012 的地方
 // （见 codes.h 的码域），所以这里只接 PXL012。其余错误属于原始树自己的 core 阶段，
 // 而参考实现从不校验原始树——它校验的是替换后的具体文档——因此一律忽略。
-void scan_param_references(const JsonValue& root, std::size_t doc_bytes) {
-  try {
-    validate_document(doc_bytes, root, "");
-  } catch (const PxlException& error) {
-    if (error.error.code == codes::k012) throw;
-  }
+void scan_param_references(const JsonValue& root, std::size_t /*doc_bytes*/) {
+  // 同样只跑阶段 P：原始树的结构错属于"替换后文档"该报的范畴，参考实现也不校验原树。
+  validate_param_phase(root);
 }
 
 // ---------------------------------------------------------------- 字面量与类型

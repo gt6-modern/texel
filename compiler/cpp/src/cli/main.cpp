@@ -14,6 +14,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 #include <map>
@@ -172,14 +173,25 @@ class PublishLock {
     }
     return LockResult::kAcquired;
 #else
-    fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT, 0666);
+    // O_NONBLOCK 必须有：锁路径上若是**没有写端的 FIFO**，O_RDONLY 打开会一直等写端，
+    // 后面的 LOCK_NB 与有限重试根本执行不到（Linux 的 FIFO 打开规则允许这种阻塞）。
+    fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_NONBLOCK, 0666);
     if (fd_ < 0) {
       // 只读共享目录里，锁文件可能已由别人建成 0644：flock 用只读 fd 同样能加独占锁。
-      fd_ = ::open(path_.c_str(), O_RDONLY);
+      fd_ = ::open(path_.c_str(), O_RDONLY | O_NONBLOCK);
       if (fd_ < 0) {
         *why = std::strerror(errno);
         return LockResult::kFailure;
       }
+    }
+    // 非阻塞打开之后还要确认它是**常规文件**：FIFO/设备/目录都能被 open 成功，
+    // 而 flock 对它们的语义不是我们要的互斥。
+    struct stat info {};
+    if (::fstat(fd_, &info) != 0 || !S_ISREG(info.st_mode)) {
+      ::close(fd_);
+      fd_ = -1;
+      *why = "锁路径不是常规文件";
+      return LockResult::kFailure;
     }
     if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
       const int code = errno;

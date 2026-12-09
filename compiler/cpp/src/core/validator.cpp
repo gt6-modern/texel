@@ -1211,6 +1211,13 @@ Doc build(const syntax::Skeleton& doc) {
 
 }  // namespace
 
+void validate_param_phase(const JsonValue& root) {
+  if (!root.is_object()) fail(codes::k001, "顶层必须是 JSON 对象");
+  syntax::Skeleton doc;
+  doc.doc_bytes = 0;
+  phase_params(root, doc);
+}
+
 Doc validate_document(std::size_t doc_bytes, const JsonValue& root,
                       const std::string& document_path,
                       const ValidateOptions& options) {
@@ -1242,10 +1249,8 @@ Doc validate_document(std::size_t doc_bytes, const JsonValue& root,
   // 声明要在**替换前**的树上数：替换后的具体文档已经没有 params 成员，数出来永远是 0。
   // Java 的 Validator 也在阶段 5 之后判（它此前排在阶段 4 与 5 之间，属于偏离阶段表的位置，
   // 已按 §11.2 第 7 行一并修正）。
-  if (!options.skip_declaration_counts) {
-    phase_declaration_counts(options.declaration_source != nullptr ? *options.declaration_source
-                                                                   : root);
-  }
+  phase_declaration_counts(options.declaration_source != nullptr ? *options.declaration_source
+                                                                 : root);
 
   // ---------- 阶段 6：数值域与资源上界 ----------
   phase_numbers(doc, token_width_value);
