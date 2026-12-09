@@ -214,6 +214,13 @@ bool handle_read_all(const FileHandle& file, std::string* out) {
 }
 #endif
 
+// "路径不存在"的判定：ENOENT 与 ENOTDIR。其余错误码（权限、锁、不可读目录）都是宿主
+// I/O 条件，必须交给调用方按 CLI001 报出。
+bool is_missing_error(const std::error_code& failure) {
+  return failure == std::errc::no_such_file_or_directory
+      || failure == std::errc::not_a_directory;
+}
+
 std::string ascii_lower(std::string text) {
   for (char& ch : text) {
     if (ch >= 'A' && ch <= 'Z') {
@@ -361,7 +368,14 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
     std::error_code failure;
     fs::directory_iterator iterator(current, failure);
     if (failure) {
-      return ResolveResult::of(ResolveStatus::kMissing);
+      // 只有"确实不存在"才折成 MISSING；目录可搜索但不可读（权限/锁）是宿主 I/O 条件，
+      // 折算成 MISSING 会被会话转成 PXL009、CLI 以 exit 3 结束，而规范要求单独传播
+      // （spec/PXL.md:1503-1504：权限、锁与读取失败不得折算成 MISSING 或文档超限）。
+      // ENOTDIR 仍算 MISSING：中间段是普通文件时，该路径确实不存在。
+      if (is_missing_error(failure)) {
+        return ResolveResult::of(ResolveStatus::kMissing);
+      }
+      throw_io("枚举目录失败: " + current.string() + ": " + failure.message());
     }
     for (const fs::directory_entry& entry : iterator) {
       const std::string name = entry.path().filename().string();
@@ -385,7 +399,12 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
   }
 
   std::error_code failure;
-  if (!fs::is_regular_file(current, failure) || failure) {
+  const bool regular = fs::is_regular_file(current, failure);
+  if (failure && !is_missing_error(failure)) {
+    // 状态查询本身失败（权限、锁、设备异常）：同样的道理，不能当成"文件不存在"。
+    throw_io("查询文件类型失败: " + current.string() + ": " + failure.message());
+  }
+  if (!regular || failure) {
     // 悬空的外链仍必须报 ESCAPE，与目标存在时相同。
     std::error_code link_failure;
     if (fs::is_symlink(current, link_failure)) {
