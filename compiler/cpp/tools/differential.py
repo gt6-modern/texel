@@ -12,6 +12,7 @@ would silently skip the rest, which is how a "816 compared, 0 mismatches" claim 
 still uninformative.
 """
 import argparse
+import hashlib
 import re
 import subprocess
 import sys
@@ -53,6 +54,10 @@ def main():
                         help="run --java through cmd /c (Windows .bat launcher)")
     parser.add_argument("--conformance-dir", default=None)
     parser.add_argument("--only", default=None)
+    # check 只比诊断，比不了像素：default 是关，开了之后每个 target 多跑两次 compile
+    # 并比解码后的 (宽, 高, RGBA8 sha256)——这是"两个实现真的画出同一张图"的唯一证据。
+    parser.add_argument("--pixels", action="store_true", help="also compare compiled pixels")
+    parser.add_argument("--work-dir", default=None)
     parser.add_argument("--jobs", type=int, default=8)
     args = parser.parse_args()
     if args.conformance_dir:
@@ -61,6 +66,12 @@ def main():
     args.cpp = str(Path(args.cpp).resolve())
     args.java = str(Path(args.java).resolve())
 
+    pixel_mismatches = []
+    pixel_compared = 0
+    # 不用 tempfile：Windows 上 mkdtemp 建出的目录带受保护 DACL（不继承父目录），
+    # 被测 CLI 作为子进程写它会 EACCES，两个实现会一起报 CLI003——那是环境假失败。
+    work_root = Path(args.work_dir) if args.work_dir else (Path(args.cpp).parent / "texel-diff-work")
+    work_root.mkdir(parents=True, exist_ok=True)
     mismatches = []
     compared = 0
     for suite, case_dir, mode in corpus.cases(["base", "v1"]):
@@ -83,14 +94,43 @@ def main():
                     or normalize(ours[2]) != normalize(theirs[2])):
                 mismatches.append((label, ours, theirs))
 
+            if args.pixels:
+                observed = []
+                for tag, command in (("cpp", command_of(args.cpp)), ("java", java_command)):
+                    out_png = work_root / (case_dir.name + "-" + str(target) + "-" + tag + ".png")
+                    if out_png.exists():
+                        out_png.unlink()
+                    argv = ["compile", document, "--asset-root", str(work), "-o", str(out_png)]
+                    code, _, err = run(command, argv + corpus.bind_args(values), work)
+                    if code != 0:
+                        # 失败也要可比：比**归一化后的完整 stderr**，不能截断——两个程序名
+                        # 前缀长度不同，任何定长截断都会在相同诊断上切出不同的尾巴。
+                        observed.append(("exit", code, normalize(err)))
+                        continue
+                    try:
+                        width, height, rgba = corpus.png_ref.decode_rgba8(out_png.read_bytes())
+                        observed.append((width, height, hashlib.sha256(rgba).hexdigest()))
+                    except Exception as exc:  # noqa: BLE001 - 解码失败本身就是要报的差异
+                        observed.append(("decode", str(exc)))
+                pixel_compared += 1
+                if observed[0] != observed[1]:
+                    pixel_mismatches.append((label, observed[0], observed[1]))
+
     for label, ours, theirs in mismatches[:20]:
         print("MISMATCH " + label, flush=True)
         print("  cpp  rc=" + str(ours[0]) + " out=" + preview(ours[1], 120)
               + " err=" + preview(ours[2], 160), flush=True)
         print("  java rc=" + str(theirs[0]) + " out=" + preview(theirs[1], 120)
               + " err=" + preview(theirs[2], 160), flush=True)
+    for label, ours, theirs in pixel_mismatches[:10]:
+        print("PIXEL MISMATCH " + label, flush=True)
+        print("  cpp  " + repr(ours), flush=True)
+        print("  java " + repr(theirs), flush=True)
     print("compared " + str(compared) + ", mismatches " + str(len(mismatches)), flush=True)
-    return 1 if mismatches else 0
+    if args.pixels:
+        print("pixels compared " + str(pixel_compared) + ", mismatches " + str(len(pixel_mismatches)),
+              flush=True)
+    return 1 if (mismatches or pixel_mismatches) else 0
 
 
 if __name__ == "__main__":
