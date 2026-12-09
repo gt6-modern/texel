@@ -348,21 +348,37 @@ class Session {
                   const std::map<std::string, std::string>& bindings,
                   const std::map<std::string, JsonValue>& typed_bindings,
                   const std::map<std::string, std::string>* source_kinds) {
-    std::string raw = read(logical_path, "pxl", entry ? "entry" : "dependency");
-    // 声明 kind=pxl、实际字节却是 PNG：类型不符（PXL009）先于 PXL 文档大小边界，否则一个超大
-    // 的 PNG 会被错误地当成超大 PXL。
-    if (looks_like_png(raw)) {
-      fail_chained(codes::k009, "声明为 pxl 的文档实际是 PNG: " + logical_path);
+    // 同一个逻辑路径在一次会话里会被反复引用（4096 个 asset 名指向同一份 32 MiB 依赖是合法的），
+    // 而节点缓存的键要等解析、绑定之后才算得出来——于是每次引用都要重新读盘并重新解析。
+    // 这里按**逻辑路径**缓存解析结果：读盘与 JSON 解析各一次，绑定/校验仍逐次进行，
+    // 节点缓存（含深度与循环的重判）逻辑完全不动。
+    std::shared_ptr<const JsonValue> parsed;
+    std::size_t doc_bytes = 0;
+    const auto known = parsed_docs_.find(logical_path);
+    if (known != parsed_docs_.end()) {
+      parsed = known->second.first;
+      doc_bytes = known->second.second;
+    } else {
+      std::string raw = read(logical_path, "pxl", entry ? "entry" : "dependency");
+      // 声明 kind=pxl、实际字节却是 PNG：类型不符（PXL009）先于 PXL 文档大小边界，否则一个超大
+      // 的 PNG 会被错误地当成超大 PXL。
+      if (looks_like_png(raw)) {
+        fail_chained(codes::k009, "声明为 pxl 的文档实际是 PNG: " + logical_path);
+      }
+      // 单文档的格式边界（§5.0.2）是 PXL002，不是会话累计的 PXL011；而且必须排在 JSON 解析之前。
+      if (static_cast<std::int64_t>(raw.size()) > kMaxDocBytes) {
+        fail_chained(codes::k002, "文档 UTF-8 字节数 " + std::to_string(raw.size()) + " 超过 "
+                                   + max_doc_bytes_text());
+      }
+      // 字节预算只对**唯一**路径计一次（pxl_counted_ 保证），缓存命中时不再重复计入。
+      if (pxl_counted_.insert(logical_path).second) {
+        byte_budget_.add(static_cast<std::int64_t>(raw.size()), logical_path, chain(logical_path));
+      }
+      doc_bytes = raw.size();
+      parsed = std::make_shared<const JsonValue>(parse_json(raw));
+      parsed_docs_.emplace(logical_path, std::make_pair(parsed, doc_bytes));
     }
-    // 单文档的格式边界（§5.0.2）是 PXL002，不是会话累计的 PXL011；而且必须排在 JSON 解析之前。
-    if (static_cast<std::int64_t>(raw.size()) > kMaxDocBytes) {
-      fail_chained(codes::k002, "文档 UTF-8 字节数 " + std::to_string(raw.size()) + " 超过 "
-                                 + max_doc_bytes_text());
-    }
-    if (pxl_counted_.insert(logical_path).second) {
-      byte_budget_.add(static_cast<std::int64_t>(raw.size()), logical_path, chain(logical_path));
-    }
-    const JsonValue root = parse_json(raw);
+    const JsonValue& root = *parsed;
     if (!root.is_object()) fail_chained(codes::k001, "顶层必须是 JSON 对象");
     require_format(root);
     const std::int64_t version = version_of(root);
@@ -380,9 +396,9 @@ class Session {
     if (source_kinds != nullptr) check_forwarded_origins(root, typed_bindings, *source_kinds);
     const bool typed_entry = entry && typed_entry_;
     Doc doc = typed_entry
-                  ? bind_document_typed(raw.size(), root, typed_bindings, logical_path)
-                  : (entry ? bind_document(raw.size(), root, bindings, logical_path)
-                           : bind_document_typed(raw.size(), root, typed_bindings, logical_path));
+                  ? bind_document_typed(doc_bytes, root, typed_bindings, logical_path)
+                  : (entry ? bind_document(doc_bytes, root, bindings, logical_path)
+                           : bind_document_typed(doc_bytes, root, typed_bindings, logical_path));
     // 渲染节点身份 = 规范化逻辑路径 + 规范 bindings（§9.2）：同一路径不同绑定是**不同**节点。
     const std::string node_key =
         logical_path + "|"
@@ -706,6 +722,8 @@ class Session {
   // 所有创建过的节点都留在这里：AssetRef 持裸 Node*，冷路径重算时要用**新**节点替换
   // nodes_ 里的旧聚合，但旧节点不能死——否则前面解析出的引用就悬垂了。
   // 源位图指针 → 共享副本。一次编译里每个被引用的位图只复制一次。
+  // 逻辑路径 → 已解析的 JSON 树。读盘与解析各一次，绑定与校验仍逐次执行。
+  std::map<std::string, std::pair<std::shared_ptr<const JsonValue>, std::size_t>> parsed_docs_;
   std::map<const void*, std::shared_ptr<const std::vector<std::uint8_t>>> pixel_cache_;
   std::vector<std::unique_ptr<Node>> owned_nodes_;
   std::map<std::string, Node*> nodes_;
