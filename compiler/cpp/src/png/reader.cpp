@@ -357,7 +357,9 @@ PngImage decode_png(const std::string& bytes) {
       saw_idat = true;
       idat.append(bytes, data_start, length);
     } else if (type == "IEND") {
-      if (saw_iend) fail_png("IEND 至多一个");
+      // 不可达：见到 IEND 的分支在下面直接 break。保留这句只为与 Java PngReader.java:263-265
+    // 的判定一一对应（对齐留痕，不是活代码）。
+    if (saw_iend) fail_png("IEND 至多一个");
       if (length != 0) fail_png("IEND 的长度必须为 0");
       saw_iend = true;
       if (data_end + 4 != bytes.size()) fail_png("IEND 之后不得有任何字节");

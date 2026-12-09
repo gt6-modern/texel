@@ -157,7 +157,7 @@ const Huffman& fixed_distance_tree() {
 }
 
 void read_codes(BitReader& in, const Huffman& literal, const Huffman& distance,
-                std::vector<std::uint8_t>& out, std::size_t expected, std::size_t window) {
+                std::vector<std::uint8_t>& out, std::size_t expected) {
   for (;;) {
     int symbol = decode_symbol(in, literal);
     if (symbol < 0) fail_zlib("invalid literal/length code");
@@ -175,10 +175,12 @@ void read_codes(BitReader& in, const Huffman& literal, const Huffman& distance,
     // 名字不能叫 distance：那会遮蔽参数 distance（Huffman 表），MSVC /W4 的 C4457 会报。
     const std::size_t back = static_cast<std::size_t>(kDistanceBase[distance_symbol]) +
                              static_cast<std::size_t>(in.bits(kDistanceExtra[distance_symbol]));
-    // zlib 的约束比「不超过已解压数据」更强：回溯距离还不得超过头部声明的**窗口大小**
-    // （1 << (CINFO + 8)）。只查前者的话，一个小窗口声明 + 大距离的流我们接受、
-    // java.util.zip.Inflater 拒绝，同一份非法 PNG 就会得到两种结论。
-    if (back == 0 || back > out.size() || back > window) fail_zlib("invalid distance too far back");
+    // 只查「回溯距离不超过已解压数据」，**不**用头部的 CINFO 声明当上限。
+    // 参照实现的窗口是固定的 32K（java.util.zip.Inflater 的 wbits=15、importer 的
+    // decompressobj(wbits=15)），与流头部声明无关；若我们按声明（最小 256）设限，只会
+    // 比它们多拒一类合法流——同一份 PNG 于是三种实现三种结论。zlib 自己的距离判据
+    // 也是 whave/wsize，不是 CINFO。
+    if (back == 0 || back > out.size()) fail_zlib("invalid distance too far back");
     if (out.size() + static_cast<std::size_t>(length) > expected) fail_too_long();
     const std::size_t source = out.size() - back;
     for (int copied = 0; copied < length; ++copied) {
@@ -279,8 +281,6 @@ std::vector<std::uint8_t> inflate_zlib_exact(const std::string& compressed, std:
     fail_zlib("header check failed");
   }
   if ((flags & 0x20) != 0) fail_zlib("preset dictionary not supported");
-  const std::size_t window = static_cast<std::size_t>(1) << ((method >> 4) + 8);
-
   BitReader in(compressed, 16);
   std::vector<std::uint8_t> out;
   out.reserve(expected);
@@ -291,12 +291,12 @@ std::vector<std::uint8_t> inflate_zlib_exact(const std::string& compressed, std:
     if (type == 0) {
       read_stored(in, out, expected);
     } else if (type == 1) {
-      read_codes(in, fixed_literal_tree(), fixed_distance_tree(), out, expected, window);
+      read_codes(in, fixed_literal_tree(), fixed_distance_tree(), out, expected);
     } else if (type == 2) {
       Huffman literal;
       Huffman distance;
       read_dynamic(in, literal, distance);
-      read_codes(in, literal, distance, out, expected, window);
+      read_codes(in, literal, distance, out, expected);
     } else {
       fail_zlib("invalid block type");
     }
