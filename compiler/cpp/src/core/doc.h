@@ -52,7 +52,10 @@ struct Op {
   bool flip_x = false, flip_y = false;
   std::string sprite;          // 空串表示未引用
   std::string asset;           // 空串表示未引用
-  std::vector<std::uint8_t> asset_rgba;  // 解析期填入的被引用位图（RGBA8）
+  // 解析期填入的被引用位图（RGBA8）。用 shared_ptr 共享而不是值拷贝：一份文档在同一个
+  // asset 上 stamp N 次，值拷贝就是 N 份整图，而这份内存不在 64 MiB 缓冲预算内。
+  // Doc 仍然是自包含的（引用计数保证数据活着），所以 render(doc) 的前置条件不变。
+  std::shared_ptr<const std::vector<std::uint8_t>> asset_rgba;
   int asset_width = 0, asset_height = 0;
   std::vector<std::string> rows;          // grid 的 token 行
 };

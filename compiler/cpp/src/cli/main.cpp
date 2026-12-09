@@ -1,5 +1,7 @@
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <thread>
 #include <cstdlib>
 #include <filesystem>
 
@@ -8,6 +10,7 @@
 #include <io.h>
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 #include <map>
@@ -111,6 +114,77 @@ bool stage_file(const std::filesystem::path& target, const std::string& bytes, S
 }
 
 // 真实身份：先解析符号链接与 `..`，解析不了就退回词法归一（输出文件常常还不存在）。
+// 整组发布（PNG + 清单）必须跨进程互斥：唯一临时名只能防单个文件写坏，防不住
+// 「PNG 来自 A、清单来自 B」这种混用。用输出旁的锁文件做，不依赖平台原生锁语义。
+class PublishLock {
+ public:
+  PublishLock() = default;
+  PublishLock(const PublishLock&) = delete;
+  PublishLock& operator=(const PublishLock&) = delete;
+  ~PublishLock() { release(); }
+
+  bool acquire(const std::filesystem::path& target, std::string* failure) {
+    path_ = target.string() + ".texel-lock";
+    for (int attempt = 0; attempt < 40; ++attempt) {
+      if (create_exclusive()) {
+        held_ = true;
+        return true;
+      }
+      if (stale()) {
+        // 上一个是崩溃残留：删掉再试一次。超过 10 分钟没动的锁按陈旧处理。
+        std::error_code ignored;
+        std::filesystem::remove(path_, ignored);
+        continue;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    *failure = path_ + ": 输出目标被另一个进程占用（锁等待超时）";
+    return false;
+  }
+
+ private:
+  bool create_exclusive() {
+#ifdef _WIN32
+    HANDLE handle = CreateFileW(std::filesystem::path(path_).wstring().c_str(), GENERIC_WRITE, 0,
+                                nullptr, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+      return false;
+    }
+    CloseHandle(handle);
+    return true;
+#else
+    const int fd = ::open(path_.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) {
+      return false;
+    }
+    ::close(fd);
+    return true;
+#endif
+  }
+
+  bool stale() const {
+    std::error_code code;
+    const auto stamp = std::filesystem::last_write_time(path_, code);
+    if (code) {
+      return false;
+    }
+    const auto age = std::filesystem::file_time_type::clock::now() - stamp;
+    return age > std::chrono::minutes(10);
+  }
+
+  void release() {
+    if (!held_) {
+      return;
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path_, ignored);
+    held_ = false;
+  }
+
+  std::string path_;
+  bool held_ = false;
+};
+
 std::filesystem::path realish(const std::filesystem::path& path) {
   std::error_code code;
   const std::filesystem::path absolute = std::filesystem::absolute(path, code);
@@ -409,6 +483,11 @@ int main(int argc, char** argv) {
   }
   // PNG 与清单**一组提交**：先各自 stage，再一起 commit。分开做的话，清单写失败会在
   // 磁盘上留下「新 PNG + 旧清单」，而调用方只看到一个退出码 4。
+  // 锁必须覆盖"两个目标都提交完"这一段；提前拿、commit 之后自然析构释放。
+  PublishLock publish_lock;
+  if (!publish_lock.acquire(options.out, &failure)) {
+    return io_failure("CLI003", failure);
+  }
   std::vector<Staged> staged;
   staged.resize(writes_manifest ? 2 : 1);
   if (!stage_file(options.out, png, &staged[0], &failure)) {

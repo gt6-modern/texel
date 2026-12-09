@@ -677,7 +677,13 @@ class Session {
           // 只有一种可能：像素预算已超、loadPng 跳过了解码。相位 B 必先失败。
           throw std::logic_error("asset 未解码就进入光栅化: " + op.asset);
         }
-        op.asset_rgba = *pixels;
+        // 同一张位图只拷一次、之后共享：每条 stamp 各拷一份会在 4096 次 stamp 时放大成
+        // 数 GiB，而那块内存不受文档缓冲预算约束。
+        std::shared_ptr<const std::vector<std::uint8_t>>& slot = pixel_cache_[pixels];
+        if (slot == nullptr) {
+          slot = std::make_shared<const std::vector<std::uint8_t>>(*pixels);
+        }
+        op.asset_rgba = slot;
         op.asset_width = ref.width;
         op.asset_height = ref.height;
       }
@@ -691,6 +697,8 @@ class Session {
   // 渲染节点身份 → 节点。既是去重表，也是「内部 op 工作只计一次」的依据（§10.3）。
   // 所有创建过的节点都留在这里：AssetRef 持裸 Node*，冷路径重算时要用**新**节点替换
   // nodes_ 里的旧聚合，但旧节点不能死——否则前面解析出的引用就悬垂了。
+  // 源位图指针 → 共享副本。一次编译里每个被引用的位图只复制一次。
+  std::map<const void*, std::shared_ptr<const std::vector<std::uint8_t>>> pixel_cache_;
   std::vector<std::unique_ptr<Node>> owned_nodes_;
   std::map<std::string, Node*> nodes_;
   std::map<std::string, Dependency> manifest_;

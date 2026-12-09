@@ -211,7 +211,7 @@ void draw_asset_stamp(std::uint8_t* buffer, int width, int height, const Op& op)
                                   * static_cast<std::size_t>(columns)
                                   + static_cast<std::size_t>(column_index))
                                  * static_cast<std::size_t>(kChannels);
-      std::memcpy(buffer + offset_of(width, x, y), op.asset_rgba.data() + source, kChannels);
+      std::memcpy(buffer + offset_of(width, x, y), op.asset_rgba->data() + source, kChannels);
     }
   }
 }
@@ -286,7 +286,7 @@ void apply(std::uint8_t* buffer, int width, int height, const Doc& doc, const Op
   } else if (op.kind == "erase") {
     fill_rect(buffer, width, height, op.x, op.y, op.w, op.h, kTransparent);
   } else if (op.kind == "stamp") {
-    if (!op.asset_rgba.empty()) {
+    if (op.asset_rgba != nullptr && !op.asset_rgba->empty()) {
       draw_asset_stamp(buffer, width, height, op);
     } else {
       draw_sprite_stamp(buffer, width, height, doc, op, cache);

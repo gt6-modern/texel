@@ -508,8 +508,9 @@ void run_sprite_tests() {
     stamp.flip_x = true;
     stamp.asset_width = 2;
     stamp.asset_height = 2;
-    stamp.asset_rgba = {0xAA, 0xBB, 0xCC, 0xFF, 0x11, 0x22, 0x33, 0xFF,
-                        0x44, 0x55, 0x66, 0xFF, 0x77, 0x88, 0x99, 0xFF};
+    stamp.asset_rgba = std::make_shared<const std::vector<std::uint8_t>>(
+        std::vector<std::uint8_t>{0xAA, 0xBB, 0xCC, 0xFF, 0x11, 0x22, 0x33, 0xFF,
+                                  0x44, 0x55, 0x66, 0xFF, 0x77, 0x88, 0x99, 0xFF});
     doc.layers.push_back(make_layer("normal", {stamp}));
     const Raster raster = texel::render(doc);
     check_equal(hex_of(raster),
