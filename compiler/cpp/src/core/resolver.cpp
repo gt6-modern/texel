@@ -44,6 +44,12 @@ namespace {
 // 只校验路径字符串挡不住一件事：检查通过之后，本地参与者把中间目录换成指向根外的
 // 符号链接，我们再按**路径名**打开——读到的就是根外文件（spec/PXL.md:1514-1515）。
 // 所以安全判定必须落在**真正打开的那个对象**上：先打开，再从对象取真实路径，再判包含。
+//
+// 打开失败要分三种：真的不存在、权限/锁/设备这类宿主 I/O 条件、以及成功。折算成 kMissing
+// 会让「没有读权限」变成 PXL009（exit 3），而规范要求宿主读取失败单独传播。
+// 这个枚举必须在平台分支**之外**：两个分支都要用它，写进 #ifdef 里 Linux 侧就编不过。
+enum class OpenOutcome { kOpened, kMissing, kFailure };
+
 #ifdef _WIN32
 struct FileHandle {
   HANDLE handle = INVALID_HANDLE_VALUE;
@@ -55,10 +61,6 @@ struct FileHandle {
   }
   bool valid() const { return handle != INVALID_HANDLE_VALUE; }
 };
-
-// 打开失败要分三种：真的不存在、权限/锁/设备这类宿主 I/O 条件、以及成功。
-// 折算成 kMissing 会让「没有读权限」变成 PXL009（exit 3），而规范要求宿主读取失败单独传播。
-enum class OpenOutcome { kOpened, kMissing, kFailure };
 
 OpenOutcome open_for_read(const fs::path& path, FileHandle* out, std::string* why) {
   out->handle = CreateFileW(path.wstring().c_str(), GENERIC_READ,
