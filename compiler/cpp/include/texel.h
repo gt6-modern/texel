@@ -82,10 +82,11 @@ TEXEL_API const char* texel_capabilities_json(void);
  * 入口逻辑路径 + 显式资产根解析器 + 入口绑定。bindings_json 是 JSON 对象文本
  * （成员名 → 值），NULL 或空串表示没有绑定。
  *
- * 值的解释与 Java CLI 的 --bind name=value 一致：字符串取其文本，数字取**原始词法**
- * （"01"、"1e41" 这类非规范拼写因此仍按 PXL012 拒绝），布尔取 true/false。代价是
- * JSON 字符串 "true" 与布尔 true 在绑定阶段不可区分——两者本来就是同一种 CLI 文本。
- * 需要区分类型时走子文档 params 的强类型路径（Extension §6.3），那里用的是 JSON 值本身。 */
+ * 值按 **JSON 类型**判定（Extension §6.3 的强类型语义）：字符串 "1" 与数字 1 是两种
+ * 不同的绑定，类型不符报 PXL012。数字的**原始词法**保留，所以 "01"、"1e41" 这类非规范
+ * 拼写照样按 PXL012 拒绝。
+ * CLI 的 `--bind name=value` 走的是文本入口，那里无法区分 "true" 与 true——这是 CLI 的
+ * 既有语义（对齐 Java），不是 ABI 的。 */
 TEXEL_API int texel_compile(const char* entry_path,
                   const texel_resolver* resolver,
                   const char* bindings_json,

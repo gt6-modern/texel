@@ -78,12 +78,13 @@ struct UsageError {
   std::string detail;
 };
 
-// 入口绑定：JSON 对象 → CLI 同款的「名字 → 原始文本」。
+// 入口绑定：JSON 对象 → **强类型**值表。
 //
-// 数字必须用**原始词法**（JsonValue::text 就是词法），不能重新格式化：规范要求"01"、
-// "1e41" 这类非规范拼写在绑定阶段原样判成 PXL012，重新格式化会把它们洗白。
-std::map<std::string, std::string> bindings_of(const char* bindings_json) {
-  std::map<std::string, std::string> out;
+// 直接保留 JsonValue，不降成 CLI 文本：字符串 "1" 与数字 1 是两种不同的绑定，
+// 降成文本后二者不可区分。数字的原始词法仍随 JsonValue::text 保留，所以 "01"、
+// "1e41" 这类非规范拼写照样按 PXL012 拒绝。
+std::map<std::string, texel::JsonValue> bindings_of(const char* bindings_json) {
+  std::map<std::string, texel::JsonValue> out;
   if (bindings_json == nullptr || bindings_json[0] == 0) {
     return out;
   }
@@ -100,10 +101,8 @@ std::map<std::string, std::string> bindings_of(const char* bindings_json) {
   }
   for (const auto& entry : root.members) {
     const texel::JsonValue& value = entry.second;
-    if (value.is_string() || value.is_number()) {
-      out[entry.first] = value.text;
-    } else if (value.is_boolean()) {
-      out[entry.first] = value.truth ? "true" : "false";
+    if (value.is_string() || value.is_number() || value.is_boolean()) {
+      out[entry.first] = value;
     } else {
       throw UsageError{"绑定的值只能是字符串、数字或布尔: " + entry.first};
     }
@@ -165,7 +164,7 @@ int compile_like(const char* entry_path, const texel_resolver* resolver,
     }
     const CallbackResolver assets(resolver);
     texel::Compiled compiled =
-        texel::session_compile(entry_path, assets, bindings_of(bindings_json));
+        texel::session_compile_typed(entry_path, assets, bindings_of(bindings_json));
     result.width = compiled.width;
     result.height = compiled.height;
     result.dependencies_tsv = texel::format_manifest(compiled.dependencies);

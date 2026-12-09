@@ -237,6 +237,10 @@ struct Node {
 
 class Session {
  public:
+  // C ABI 传进来的是**强类型** JSON 值（字符串 "1" 与数字 1 不同），入口绑定必须走
+  // bind_document_typed，不能先降成 CLI 文本再还原——那样两种写法就不可区分了。
+  void use_typed_entry_bindings() { typed_entry_ = true; }
+
   explicit Session(const AssetResolver& resolver)
       : resolver_(resolver),
         node_budget_("唯一渲染节点数", kMaxNodes),
@@ -374,13 +378,17 @@ class Session {
     const std::map<std::string, std::map<std::string, std::string>> forwarded =
         source_kind_table(root);
     if (source_kinds != nullptr) check_forwarded_origins(root, typed_bindings, *source_kinds);
-    Doc doc = entry ? bind_document(raw.size(), root, bindings, logical_path)
-                    : bind_document_typed(raw.size(), root, typed_bindings, logical_path);
+    const bool typed_entry = entry && typed_entry_;
+    Doc doc = typed_entry
+                  ? bind_document_typed(raw.size(), root, typed_bindings, logical_path)
+                  : (entry ? bind_document(raw.size(), root, bindings, logical_path)
+                           : bind_document_typed(raw.size(), root, typed_bindings, logical_path));
     // 渲染节点身份 = 规范化逻辑路径 + 规范 bindings（§9.2）：同一路径不同绑定是**不同**节点。
     const std::string node_key =
         logical_path + "|"
-        + canonical_bindings_key(entry ? canonical_of_text(root, bindings)
-                                        : canonical_of(root, typed_bindings));
+        + canonical_bindings_key(typed_entry ? canonical_of(root, typed_bindings)
+                                             : (entry ? canonical_of_text(root, bindings)
+                                                      : canonical_of(root, typed_bindings)));
     Node* cached = find_node(node_key);
     // 缓存子树可能把引用链推过深度上限时**不使用缓存**：聚合量表示不了「哪一次访问」。
     if (cached != nullptr && static_cast<int>(stack_.size()) + cached->height - 1 > kMaxDepth) {
@@ -711,9 +719,40 @@ class Session {
   Budget pixel_budget_;
   Budget raster_budget_;
   int order_seq_ = 0;
+  bool typed_entry_ = false;
 };
 
 }  // namespace
+
+Compiled session_compile_typed(const std::string& entry_logical_path,
+                               const AssetResolver& resolver,
+                               const std::map<std::string, JsonValue>& bindings) {
+  Session session(resolver);
+  session.use_typed_entry_bindings();
+  Node* root = nullptr;
+  std::vector<Dependency> rows;
+  try {
+    root = session.load_graph(entry_logical_path, true, std::map<std::string, std::string>(),
+                              bindings, nullptr);
+    session.check_budgets();
+    session.rasterize(root);
+    rows = session.manifest();
+  } catch (const ChainedError& failure) {
+    PxlError error = failure.error;
+    if (!failure.chain.empty()) {
+      error.detail += "（引用链: " + failure.chain + "）";
+    }
+    throw PxlException{error};
+  }
+  Compiled out;
+  out.width = root->doc.width;
+  out.height = root->doc.height;
+  out.raster.width = root->doc.width;
+  out.raster.height = root->doc.height;
+  out.raster.rgba = std::move(root->rgba);
+  out.dependencies = std::move(rows);
+  return out;
+}
 
 Compiled session_compile(const std::string& entry_logical_path, const AssetResolver& resolver,
                          const std::map<std::string, std::string>& bindings) {

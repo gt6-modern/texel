@@ -31,4 +31,10 @@ struct Compiled {
 Compiled session_compile(const std::string& entry_logical_path, const AssetResolver& resolver,
                          const std::map<std::string, std::string>& bindings);
 
+// 强类型入口绑定（C ABI 用）：值与声明类型的匹配按 JSON 类型判定，字符串 "1" 与数字 1
+// 是两种不同的绑定。CLI 的 --bind name=value 走上面那个文本入口。
+Compiled session_compile_typed(const std::string& entry_logical_path,
+                               const AssetResolver& resolver,
+                               const std::map<std::string, JsonValue>& bindings);
+
 }  // namespace texel
