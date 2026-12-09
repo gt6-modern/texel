@@ -115,10 +115,15 @@ int guarded(texel_result** out_result, Body body) {
   if (out_result == nullptr) {
     return TEXEL_USAGE_ERROR;
   }
+  // 先写空指针：句柄分配失败时没有句柄可交回，但头文件要求"成功与失败都交出句柄"，
+  // 宿主按该合同统一 free，读到未初始化指针就是崩。失败时返回 NULL 并在合同里写明。
+  *out_result = nullptr;
   texel_result* result = nullptr;
   try {
     result = new texel_result();
   } catch (const std::bad_alloc&) {
+    return TEXEL_IO_ERROR;
+  } catch (...) {
     return TEXEL_IO_ERROR;
   }
   int status = TEXEL_OK;
@@ -126,17 +131,33 @@ int guarded(texel_result** out_result, Body body) {
     body(*result);
   } catch (const UsageError& failure) {
     status = TEXEL_USAGE_ERROR;
-    result->status = TEXEL_USAGE_ERROR;
-    result->message = failure.detail;
+    // 填诊断本身要分配：再抛就没人接得住，只能退化成不分配的字面量。
+    try {
+      result->status = TEXEL_USAGE_ERROR;
+      result->message = failure.detail;
+    } catch (...) {
+      result->status = TEXEL_USAGE_ERROR;
+      result->static_message = "用法错误（诊断文本分配失败）";
+    }
   } catch (const texel::PxlException& failure) {
     status = TEXEL_FORMAT_ERROR;
-    result->status = TEXEL_FORMAT_ERROR;
-    result->code = failure.error.code;
-    result->message = failure.error.detail;
+    try {
+      result->status = TEXEL_FORMAT_ERROR;
+      result->code = failure.error.code;
+      result->message = failure.error.detail;
+    } catch (...) {
+      result->status = TEXEL_FORMAT_ERROR;
+      result->static_message = "PXL 语义错误（诊断文本分配失败）";
+    }
   } catch (const texel::IoException& failure) {
     status = TEXEL_IO_ERROR;
-    result->status = TEXEL_IO_ERROR;
-    result->message = failure.detail;
+    try {
+      result->status = TEXEL_IO_ERROR;
+      result->message = failure.detail;
+    } catch (...) {
+      result->status = TEXEL_IO_ERROR;
+      result->static_message = "宿主 I/O 错误（诊断文本分配失败）";
+    }
   } catch (const std::bad_alloc&) {
     // 在 bad_alloc 处理器里给 std::string 赋值本身就要分配：一旦再抛，异常就会穿过
     // extern "C" 边界 —— 那是 terminate，正好违反"没有异常穿越边界"的 ABI 契约。
@@ -181,10 +202,20 @@ int texel_abi_version(void) { return TEXEL_ABI_VERSION; }
 const char* texel_version(void) { return kVersion; }
 
 const char* texel_capabilities_json(void) {
-  // 函数内静态：C++11 起初始化有线程安全保证。原来用全局 std::string 懒填充，
-  // 两个构建回调同时取能力档案就是数据竞争，而 texel.h 明说「没有全局可变状态」。
-  static const std::string kCapabilities = texel::capabilities_json();
-  return kCapabilities.c_str();
+  // 函数内静态 + 线程安全的初始化。用**指针**而不是值：值初始化一旦抛 bad_alloc，
+  // 静态初始化会重试并不断抛出——异常会直接离开这个导出函数。指针版本把失败固定在
+  // 第一次，之后永远走不分配内存的兜底字面量。
+  static const std::string* cache = []() noexcept -> const std::string* {
+    try {
+      return new std::string(texel::capabilities_json());
+    } catch (...) {
+      return nullptr;
+    }
+  }();
+  if (cache == nullptr) {
+    return "{\"capabilities_version\":1,\"error\":\"capabilities unavailable\"}";
+  }
+  return cache->c_str();
 }
 
 int texel_compile(const char* entry_path, const texel_resolver* resolver,
@@ -242,6 +273,10 @@ const char* texel_result_dependencies_tsv(const texel_result* result) {
   // 会无差别地读访问器。让它在失败时给 "" 比让每个宿主各写一次判空更不容易崩。
   if (result == nullptr) {
     return nullptr;
+  }
+  // 失败句柄一律空串：清单可能已经填了一半（填清单之后复制像素仍可能 bad_alloc）。
+  if (result->status != TEXEL_OK) {
+    return "";
   }
   return result->dependencies_tsv.c_str();
 }

@@ -395,22 +395,29 @@ void check_param_default(const std::string& name, ParamType type, const JsonValu
   decl.text_default = fallback.text;
 }
 
-bool declares_member(const JsonValue* group, const std::string& name) {
-  return group != nullptr && group->is_object() && group->member(name) != nullptr;
+// JsonValue::member 是线性扫描：每个默认值都扫一遍全部声明就是 N×M 次键比较，
+// 30 万个声明各引用最后一个名字时需要 9e10 次比较，而这份文档本该直接报 PXL002。
+// 所以先把声明名收进集合，再逐条查集合。
+std::set<std::string> declared_names(const JsonValue* group) {
+  std::set<std::string> out;
+  if (group != nullptr && group->is_object()) {
+    for (const auto& entry : group->members) out.insert(entry.first);
+  }
+  return out;
 }
 
 // 默认值是声明的一部分：引用未声明的 asset / sprite 必须在阶段 P 就报 PXL012，
 // 不能等到用它的时候才发现（那时已经是 PXL005，码不同）。
 void check_symbol_defaults(const JsonValue& root, const std::vector<syntax::RawParam>& params) {
-  const JsonValue* assets = member_of(root, "assets");
-  const JsonValue* sprites = member_of(root, "sprites");
+  const std::set<std::string> assets = declared_names(member_of(root, "assets"));
+  const std::set<std::string> sprites = declared_names(member_of(root, "sprites"));
   for (const syntax::RawParam& param : params) {
     if (!param.decl.has_default) continue;
-    if (param.decl.type == ParamType::kAsset && !declares_member(assets, param.decl.text_default)) {
+    if (param.decl.type == ParamType::kAsset && assets.count(param.decl.text_default) == 0) {
       fail(codes::k012, "参数 \"" + param.name + "\" 的 default 引用了未声明的 asset: "
            + param.decl.text_default);
     }
-    if (param.decl.type == ParamType::kSprite && !declares_member(sprites, param.decl.text_default)) {
+    if (param.decl.type == ParamType::kSprite && sprites.count(param.decl.text_default) == 0) {
       fail(codes::k012, "参数 \"" + param.name + "\" 的 default 引用了未声明的 sprite: "
            + param.decl.text_default);
     }

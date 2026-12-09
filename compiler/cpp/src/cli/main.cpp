@@ -314,27 +314,45 @@ bool commit_staged(std::vector<Staged>& staged, std::string* failure) {
     }
     code.clear();
   }
+  // 备份路径**先全部算好**再动任何目标：拼接这些字符串要分配内存，若在第一个目标已经
+  // 被移走之后才抛 bad_alloc，就再没有任何代码能把它们恢复原位（旧实现正是如此）。
   for (Staged& item : staged) {
-    const auto status = std::filesystem::symlink_status(item.target, code);
-    if (code && status.type() != std::filesystem::file_type::not_found) {
-      return rollback(item.target, "无法检查旧目标");
-    }
-    if (std::filesystem::exists(status)) {
-      item.backup = item.target.string() + ".texel-bak." + unique_suffix();
-      std::filesystem::rename(item.target, item.backup, code);
-      if (code) {
-        return rollback(item.target, "无法备份旧目标");
-      }
-      item.had_target = true;
-    }
-    code.clear();
+    item.backup = item.target.string() + ".texel-bak." + unique_suffix();
   }
-  for (Staged& item : staged) {
-    std::filesystem::rename(item.temp, item.target, code);
-    if (code) {
-      return rollback(item.target, "无法替换目标");
+  const std::filesystem::path* current = nullptr;
+  try {
+    for (Staged& item : staged) {
+      current = &item.target;
+      const auto status = std::filesystem::symlink_status(item.target, code);
+      if (code && status.type() != std::filesystem::file_type::not_found) {
+        return rollback(item.target, "无法检查旧目标");
+      }
+      if (std::filesystem::exists(status)) {
+        std::filesystem::rename(item.target, item.backup, code);
+        if (code) {
+          return rollback(item.target, "无法备份旧目标");
+        }
+        item.had_target = true;
+      }
+      code.clear();
     }
-    item.committed = true;
+    for (Staged& item : staged) {
+      current = &item.target;
+      std::filesystem::rename(item.temp, item.target, code);
+      if (code) {
+        return rollback(item.target, "无法替换目标");
+      }
+      item.committed = true;
+    }
+  } catch (const std::bad_alloc&) {
+    // 尽力回滚：回滚本身也可能再抛（它要拼失败文本），那种情况交给 main 的兜底报告。
+    try {
+      if (current != nullptr) {
+        rollback(*current, "提交阶段内存不足");
+      }
+    } catch (...) {
+    }
+    throw;
   }
   for (Staged& item : staged) {
     if (item.had_target) {
@@ -385,14 +403,7 @@ struct Options {
 
 }  // namespace
 
-int main(int argc, char** argv) {
-#ifdef _WIN32
-  // stdout/stderr 必须是**二进制**模式：Windows 文本模式会把 '\n' 翻成 CRLF，而 Java CLI
-  // 与 texel_capabilities_json() 都只写 '\n'。翻了之后 `--deps -` 与 capabilities 的字节
-  // 就不一致，与 Java CLI 的逐字节差分也会在 Windows 上假红。
-  _setmode(_fileno(stdout), _O_BINARY);
-  _setmode(_fileno(stderr), _O_BINARY);
-#endif
+int run_main(int argc, char** argv) {
   std::vector<std::string> args(argv + 1, argv + argc);
   if (!args.empty() && args[0] == "capabilities") {
     if (args.size() == 2 && args[1] == "--json") {
@@ -481,10 +492,18 @@ int main(int argc, char** argv) {
   // check 也要走完整编码（Main.java:1173）：只渲染不编码时，编码器的失败对 check 不可见。
   // 清单在编码**之后**才发布：先写清单再编码，编码阶段失败会留下「命令失败、清单却是新的」。
   std::string failure;
-  const std::string png = texel::encode_png(compiled.raster.width, compiled.raster.height,
-                                            compiled.raster.rgba.data());
-  const std::string manifest =
-      options.deps.empty() ? std::string() : texel::format_manifest(compiled.dependencies);
+  // 编码与清单都要分配内存，而它们发生在任何写盘之前：这里失败必须当场以 CLI001 报出，
+  // 不能让 std::bad_alloc 穿过 main。规范 Extension §10.2.1 要求「以受控方式报告」。
+  std::string png;
+  std::string manifest;
+  try {
+    png = texel::encode_png(compiled.raster.width, compiled.raster.height,
+                            compiled.raster.rgba.data());
+    manifest =
+        options.deps.empty() ? std::string() : texel::format_manifest(compiled.dependencies);
+  } catch (const std::bad_alloc&) {
+    return io_failure("CLI001", "内存不足：PNG 编码或清单格式化失败");
+  }
 
   // 三个输出冲突必须在**写任何文件之前**判掉（Java Main.java:1130-1162 的同一条判据）：
   // 覆盖入口或依赖会把源文件顶掉却仍报成功；输出与清单同路径会互相覆盖。
@@ -556,4 +575,25 @@ int main(int argc, char** argv) {
     return io_failure("CLI003", failure);
   }
   return options.deps == "-" ? publish_manifest(options.deps, manifest, &failure) : 0;
+}
+
+int main(int argc, char** argv) {
+#ifdef _WIN32
+  // stdout/stderr 必须是**二进制**模式：Windows 文本模式会把 '\n' 翻成 CRLF，而 Java CLI
+  // 与 texel_capabilities_json() 都只写 '\n'。翻了之后 `--deps -` 与 capabilities 的字节
+  // 就不一致，与 Java CLI 的逐字节差分也会在 Windows 上假红。
+  _setmode(_fileno(stdout), _O_BINARY);
+  _setmode(_fileno(stderr), _O_BINARY);
+#endif
+  // 最外层兜底：发布阶段的 bad_alloc（备份路径、暂存表、清单缓冲）不该让进程异常终止。
+  // 规范 Extension §10.2.1 要求以受控方式报告内存不足，所以这里只写静态文本、不分配。
+  try {
+    return run_main(argc, argv);
+  } catch (const std::bad_alloc&) {
+    std::fputs("texel-compiler-cpp: CLI001: 内存不足\n", stderr);
+    return 4;
+  } catch (...) {
+    std::fputs("texel-compiler-cpp: CLI001: 未预期的内部失败\n", stderr);
+    return 4;
+  }
 }

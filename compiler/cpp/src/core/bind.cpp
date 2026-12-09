@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <utility>
@@ -136,8 +137,14 @@ bool contains(const std::vector<std::string>& names, const std::string& value) {
   return false;
 }
 
-bool declares_member(const JsonValue* group, const std::string& name) {
-  return group != nullptr && group->is_object() && group->member(name) != nullptr;
+// 与 validator.cpp 的 declared_names 同理：member() 是线性扫描，逐条绑定都扫一遍全部
+// 声明是 N×M 次比较。收成集合再查。
+std::set<std::string> declared_names(const JsonValue* group) {
+  std::set<std::string> out;
+  if (group != nullptr && group->is_object()) {
+    for (const auto& entry : group->members) out.insert(entry.first);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- 声明的模型
@@ -250,17 +257,17 @@ void check_kind(const std::string& name, ParamType type, const JsonValue& value)
 // 绑定得到的 asset/sprite 值也必须已声明：只查 default 会让未使用的非法绑定溜过去。
 void validate_symbol_values(const Canonical& bound, const Declarations& declarations,
                             const JsonValue& root) {
-  const JsonValue* assets = root.member("assets");
-  const JsonValue* sprites = root.member("sprites");
+  const std::set<std::string> assets = declared_names(root.member("assets"));
+  const std::set<std::string> sprites = declared_names(root.member("sprites"));
   for (const auto& entry : bound) {
     const auto declaration = declarations.find(entry.first);
     if (declaration == declarations.end()) continue;
     if (!entry.second.is_string()) continue;
     const std::string& value = entry.second.text;
-    if (declaration->second.type == ParamType::kAsset && !declares_member(assets, value)) {
+    if (declaration->second.type == ParamType::kAsset && assets.count(value) == 0) {
       fail(codes::k012, "参数 \"" + entry.first + "\" 的绑定引用了未声明的 asset: " + value);
     }
-    if (declaration->second.type == ParamType::kSprite && !declares_member(sprites, value)) {
+    if (declaration->second.type == ParamType::kSprite && sprites.count(value) == 0) {
       fail(codes::k012, "参数 \"" + entry.first + "\" 的绑定引用了未声明的 sprite: " + value);
     }
   }
