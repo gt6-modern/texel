@@ -70,7 +70,9 @@ def main():
     pixel_compared = 0
     # 不用 tempfile：Windows 上 mkdtemp 建出的目录带受保护 DACL（不继承父目录），
     # 被测 CLI 作为子进程写它会 EACCES，两个实现会一起报 CLI003——那是环境假失败。
-    work_root = Path(args.work_dir) if args.work_dir else (Path(args.cpp).parent / "texel-diff-work")
+    # 必须绝对化：每个用例都在 cwd=case_dir 下启动，相对路径会被解析成用例目录里的那一份。
+    work_root = (Path(args.work_dir) if args.work_dir
+                 else (Path(args.cpp).parent / "texel-diff-work")).resolve()
     work_root.mkdir(parents=True, exist_ok=True)
     mismatches = []
     compared = 0

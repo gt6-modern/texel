@@ -11,6 +11,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 #include <map>
@@ -125,16 +126,14 @@ class PublishLock {
 
   bool acquire(const std::filesystem::path& target, std::string* failure) {
     path_ = target.string() + ".texel-lock";
+    // 用**操作系统级建议锁**而不是"建文件 + 删文件"：后者有一个真实的 TOCTOU——
+    // A、B 同时判定旧锁陈旧，A 删掉并重新加锁，B 随后按路径删掉的其实是 A 的新锁，
+    // 互斥就没了。句柄锁由内核在进程退出时释放，不存在"陈旧锁"这个概念，也就不需要
+    // 回收；代价是输出目录里会留一个 0 字节的锁文件（不删正是为了避免再引入竞态）。
     for (int attempt = 0; attempt < 40; ++attempt) {
-      if (create_exclusive()) {
+      if (try_lock()) {
         held_ = true;
         return true;
-      }
-      if (stale()) {
-        // 上一个是崩溃残留：删掉再试一次。超过 10 分钟没动的锁按陈旧处理。
-        std::error_code ignored;
-        std::filesystem::remove(path_, ignored);
-        continue;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
@@ -143,46 +142,54 @@ class PublishLock {
   }
 
  private:
-  bool create_exclusive() {
+  // 非阻塞申请独占锁；拿不到就说明别的进程持有。
+  bool try_lock() {
 #ifdef _WIN32
-    HANDLE handle = CreateFileW(std::filesystem::path(path_).wstring().c_str(), GENERIC_WRITE, 0,
-                                nullptr, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) {
+    // dwShareMode=0：别人已经打开它时打开失败（ERROR_SHARING_VIOLATION）。
+    handle_ = CreateFileW(std::filesystem::path(path_).wstring().c_str(),
+                          GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                          FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (handle_ == INVALID_HANDLE_VALUE) {
       return false;
     }
-    CloseHandle(handle);
     return true;
 #else
-    const int fd = ::open(path_.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
-    if (fd < 0) {
+    fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT, 0666);
+    if (fd_ < 0) {
       return false;
     }
-    ::close(fd);
+    if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+      ::close(fd_);
+      fd_ = -1;
+      return false;
+    }
     return true;
 #endif
-  }
-
-  bool stale() const {
-    std::error_code code;
-    const auto stamp = std::filesystem::last_write_time(path_, code);
-    if (code) {
-      return false;
-    }
-    const auto age = std::filesystem::file_time_type::clock::now() - stamp;
-    return age > std::chrono::minutes(10);
   }
 
   void release() {
     if (!held_) {
       return;
     }
-    std::error_code ignored;
-    std::filesystem::remove(path_, ignored);
+#ifdef _WIN32
+    // 关句柄即释放内核锁；锁文件本身留着（删它会重新引入竞态）。
+    CloseHandle(handle_);
+    handle_ = INVALID_HANDLE_VALUE;
+#else
+    ::flock(fd_, LOCK_UN);
+    ::close(fd_);
+    fd_ = -1;
+#endif
     held_ = false;
   }
 
   std::string path_;
   bool held_ = false;
+#ifdef _WIN32
+  HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+  int fd_ = -1;
+#endif
 };
 
 std::filesystem::path realish(const std::filesystem::path& path) {
@@ -475,6 +482,11 @@ int main(int argc, char** argv) {
     }
     if (writes_manifest && same_target(options.out, options.deps)) {
       return usage("CLI002: 输出与清单指向同一路径: " + options.out);
+    }
+    // 清单路径不能落在**内部锁文件**上：那会把锁当清单发布出去，而锁一旦被内容覆盖，
+    // 下一个进程的独占打开就不再是"新建"，互斥随之失效。
+    if (writes_manifest && comparable(options.deps) == comparable(options.out + ".texel-lock")) {
+      return usage("CLI002: 清单路径与内部锁文件相同: " + options.deps);
     }
   }
   if (options.mode == "check") {

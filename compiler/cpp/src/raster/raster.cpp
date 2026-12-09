@@ -195,21 +195,21 @@ void draw_sprite_stamp(std::uint8_t* buffer, int width, int height, const Doc& d
 void draw_asset_stamp(std::uint8_t* buffer, int width, int height, const Op& op) {
   const int rows = op.asset_height;
   const int columns = op.asset_width;
-  for (int row_index = 0; row_index < rows; ++row_index) {
-    const int destination_row = op.flip_y ? (rows - 1 - row_index) : row_index;
-    const long y = static_cast<long>(op.y) + static_cast<long>(destination_row);
-    if (y < 0 || y >= static_cast<long>(height)) {
-      continue;
-    }
-    for (int column_index = 0; column_index < columns; ++column_index) {
-      const int destination_column = op.flip_x ? (columns - 1 - column_index) : column_index;
-      const long x = static_cast<long>(op.x) + static_cast<long>(destination_column);
-      if (x < 0 || x >= static_cast<long>(width)) {
-        continue;
-      }
-      const std::size_t source = (static_cast<std::size_t>(row_index)
+  // 先把目标矩形和画布求交，再遍历：不裁剪的话，一个 1×1 文档可以引用 65536×1 的 PNG、
+  // 在 32 层里各放 32768 条 x=-65536 的 stamp，循环次数按素材尺寸而不是可见像素走。
+  const long x_begin = std::max(0L, static_cast<long>(op.x));
+  const long y_begin = std::max(0L, static_cast<long>(op.y));
+  const long x_end = std::min(static_cast<long>(width), static_cast<long>(op.x) + columns);
+  const long y_end = std::min(static_cast<long>(height), static_cast<long>(op.y) + rows);
+  for (long y = y_begin; y < y_end; ++y) {
+    const long row_index = y - static_cast<long>(op.y);
+    const long source_row = op.flip_y ? (rows - 1 - row_index) : row_index;
+    for (long x = x_begin; x < x_end; ++x) {
+      const long column_index = x - static_cast<long>(op.x);
+      const long source_column = op.flip_x ? (columns - 1 - column_index) : column_index;
+      const std::size_t source = (static_cast<std::size_t>(source_row)
                                   * static_cast<std::size_t>(columns)
-                                  + static_cast<std::size_t>(column_index))
+                                  + static_cast<std::size_t>(source_column))
                                  * static_cast<std::size_t>(kChannels);
       std::memcpy(buffer + offset_of(width, x, y), op.asset_rgba->data() + source, kChannels);
     }
