@@ -1,6 +1,7 @@
 // C ABI v1 的实现：把 texel.h 的契约折到 session_compile 上。
 //
 // 边界纪律（见 texel.h）：不抛异常、不接管宿主内存、失败也返回句柄。
+#include <atomic>
 #include <cstddef>
 #include <map>
 #include <new>
@@ -205,17 +206,19 @@ const char* texel_capabilities_json(void) {
   // 函数内静态 + 线程安全的初始化。用**指针**而不是值：值初始化一旦抛 bad_alloc，
   // 静态初始化会重试并不断抛出——异常会直接离开这个导出函数。指针版本把失败固定在
   // 第一次，之后永远走不分配内存的兜底字面量。
-  static const std::string* cache = []() noexcept -> const std::string* {
+  // 用原子指针而不是一次性的函数内静态值：首次分配失败不该**永久**关掉能力查询。
+  // 失败时下次调用重试，成功一次后就固定住。
+  static std::atomic<const std::string*> cache{nullptr};
+  const std::string* captured = cache.load(std::memory_order_acquire);
+  if (captured == nullptr) {
     try {
-      return new std::string(texel::capabilities_json());
+      captured = new std::string(texel::capabilities_json());
+      cache.store(captured, std::memory_order_release);
     } catch (...) {
-      return nullptr;
+      return "{\"capabilities_version\":1,\"error\":\"capabilities unavailable\"}";
     }
-  }();
-  if (cache == nullptr) {
-    return "{\"capabilities_version\":1,\"error\":\"capabilities unavailable\"}";
   }
-  return cache->c_str();
+  return captured->c_str();
 }
 
 int texel_compile(const char* entry_path, const texel_resolver* resolver,

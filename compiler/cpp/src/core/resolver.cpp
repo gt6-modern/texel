@@ -11,6 +11,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -54,11 +56,22 @@ struct FileHandle {
   bool valid() const { return handle != INVALID_HANDLE_VALUE; }
 };
 
-bool open_for_read(const fs::path& path, FileHandle* out) {
+// 打开失败要分三种：真的不存在、权限/锁/设备这类宿主 I/O 条件、以及成功。
+// 折算成 kMissing 会让「没有读权限」变成 PXL009（exit 3），而规范要求宿主读取失败单独传播。
+enum class OpenOutcome { kOpened, kMissing, kFailure };
+
+OpenOutcome open_for_read(const fs::path& path, FileHandle* out, std::string* why) {
   out->handle = CreateFileW(path.wstring().c_str(), GENERIC_READ,
                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  return out->valid();
+  if (out->valid()) return OpenOutcome::kOpened;
+  const DWORD code = GetLastError();
+  if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND
+      || code == ERROR_BAD_NETPATH || code == ERROR_INVALID_NAME) {
+    return OpenOutcome::kMissing;
+  }
+  *why = "打开文件失败: GetLastError=" + std::to_string(static_cast<unsigned long>(code));
+  return OpenOutcome::kFailure;
 }
 
 bool handle_real_path(const FileHandle& file, fs::path* out, std::string* why) {
@@ -70,10 +83,17 @@ bool handle_real_path(const FileHandle& file, fs::path* out, std::string* why) {
     return false;
   }
   std::wstring text(buffer, length);
-  // GetFinalPathNameByHandleW 返回 \?\ 前缀（长路径形式），比较前要剥掉。
-  // 长路径形式的前缀是 4 个字符：反斜杠、反斜杠、问号、反斜杠。用字符数组比较，避免转义歧义。
+  // GetFinalPathNameByHandleW 的两种长路径前缀都要处理：
+  //   \?\E:\...        → E:\...
+  //   \?\UNC\server\share → \\server\share   （UNC 根：只剥 4 个字符会把 "UNC" 留成首段，
+  //                                          于是根内的文件被误判越界）
   static const wchar_t kLongPrefix[] = {L'\\', L'\\', L'?', L'\\', 0};
-  if (text.compare(0, 4, kLongPrefix) == 0) text.erase(0, 4);
+  static const wchar_t kUncPrefix[] = {L'\\', L'\\', L'?', L'\\', L'U', L'N', L'C', L'\\', 0};
+  if (text.compare(0, 8, kUncPrefix) == 0) {
+    text = std::wstring(2, L'\\') + text.substr(8);
+  } else if (text.compare(0, 4, kLongPrefix) == 0) {
+    text.erase(0, 4);
+  }
   *out = fs::path(text);
   return true;
 }
@@ -93,17 +113,27 @@ bool handle_head(const FileHandle& file, std::string* out, std::size_t want) {
   DWORD got = 0;
   if (!ReadFile(file.handle, buffer, static_cast<DWORD>(want), &got, nullptr)) return false;
   out->assign(buffer, static_cast<std::size_t>(got));
-  return true;
+  // 嗅探读动了文件偏移，必须复位：否则随后的整块读取从第 9 字节开始，PNG 签名不在，
+  // 会话会把一份超 64 MiB 的合法 PNG 当成 PXL009（POSIX 分支本来就复位）。
+  LARGE_INTEGER zero{};
+  return SetFilePointerEx(file.handle, zero, nullptr, FILE_BEGIN) != 0;
 }
 
 bool handle_read_all(const FileHandle& file, std::string* out) {
   char chunk[65536];
   DWORD got = 0;
   out->clear();
-  while (ReadFile(file.handle, chunk, sizeof(chunk), &got, nullptr) && got != 0) {
+  for (;;) {
+    if (!ReadFile(file.handle, chunk, sizeof(chunk), &got, nullptr)) {
+      // 正常 EOF（ERROR_HANDLE_EOF）与真失败要分开：混在一起会把宿主的读取失败
+      // 当成一份被截断的文档，进而报成格式错误（PXL001/PXL006）而不是 I/O 错误。
+      const DWORD code = GetLastError();
+      if (code == ERROR_HANDLE_EOF || code == ERROR_BROKEN_PIPE) return true;
+      return false;
+    }
+    if (got == 0) return true;
     out->append(chunk, static_cast<std::size_t>(got));
   }
-  return true;
 }
 #else
 struct FileHandle {
@@ -117,10 +147,24 @@ struct FileHandle {
   bool valid() const { return fd >= 0; }
 };
 
-bool open_for_read(const fs::path& path, FileHandle* out) {
+OpenOutcome open_for_read(const fs::path& path, FileHandle* out, std::string* why) {
   // O_NOFOLLOW：最后一段本身是符号链接就直接失败（中间段由下面的句柄真实路径兜住）。
-  out->fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-  return out->valid();
+  // O_NONBLOCK：若此刻该路径已是**没有写端的 FIFO**，阻塞式 open 会一直等写端，后面的
+  // 句柄校验根本执行不到（Linux 的 FIFO 打开规则允许这种阻塞）。
+  out->fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (out->valid()) {
+    struct stat info {};
+    if (::fstat(out->fd, &info) != 0 || !S_ISREG(info.st_mode)) {
+      *why = "打开的不是常规文件";
+      ::close(out->fd);
+      out->fd = -1;
+      return OpenOutcome::kFailure;
+    }
+    return OpenOutcome::kOpened;
+  }
+  if (errno == ENOENT || errno == ENOTDIR) return OpenOutcome::kMissing;
+  *why = std::string("打开文件失败: ") + std::strerror(errno);
+  return OpenOutcome::kFailure;
 }
 
 bool handle_real_path(const FileHandle& file, fs::path* out, std::string* why) {
@@ -358,10 +402,16 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
   // 从"检查通过"到"按路径打开"之间存在窗口（中间目录被换成指向根外的符号链接）。
   // 先打开，再从句柄取真实路径，再判包含——此后读的也是同一个句柄，窗口消失。
   FileHandle file;
-  if (!open_for_read(current, &file)) {
-    return ResolveResult::of(ResolveStatus::kMissing);
-  }
   std::string handle_why;
+  switch (open_for_read(current, &file, &handle_why)) {
+    case OpenOutcome::kOpened:
+      break;
+    case OpenOutcome::kMissing:
+      return ResolveResult::of(ResolveStatus::kMissing);
+    case OpenOutcome::kFailure:
+      // 权限、锁、非常规文件：宿主 I/O 条件，按 CLI001/exit 4 传播，不折成 PXL009。
+      throw_io(handle_why + ": " + current.string());
+  }
   fs::path real;
   if (!handle_real_path(file, &real, &handle_why)) {
     throw_io(handle_why + ": " + current.string());

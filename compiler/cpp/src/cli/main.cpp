@@ -11,6 +11,7 @@
 #include <windows.h>
 #else
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -365,13 +366,42 @@ bool commit_staged(std::vector<Staged>& staged, std::string* failure) {
 
 }  // namespace
 
+// 单文件发布用**一次**原子替换，而不是"把旧的挪走再装新的"：后者两次 rename 之间
+// 目标路径是不存在的，读侧会看到文件消失，进程若在中间退出则旧文件只剩备份路径。
+#ifdef _WIN32
+bool replace_file(const std::filesystem::path& from, const std::filesystem::path& to,
+                  std::string* why) {
+  if (MoveFileExW(from.wstring().c_str(), to.wstring().c_str(),
+                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    return true;
+  }
+  *why = "替换失败: GetLastError=" + std::to_string(static_cast<unsigned long>(GetLastError()));
+  return false;
+}
+#else
+bool replace_file(const std::filesystem::path& from, const std::filesystem::path& to,
+                  std::string* why) {
+  if (::rename(from.c_str(), to.c_str()) == 0) {
+    return true;
+  }
+  *why = std::string("替换失败: ") + std::strerror(errno);
+  return false;
+}
+#endif
+
 bool write_file_atomically(const std::filesystem::path& path, const std::string& bytes,
                            std::string* failure) {
-  std::vector<Staged> staged(1);
-  if (!stage_file(path, bytes, &staged[0], failure)) {
+  Staged staged;
+  if (!stage_file(path, bytes, &staged, failure)) {
     return false;
   }
-  return commit_staged(staged, failure);
+  std::string why;
+  if (!replace_file(staged.temp, path, &why)) {
+    *failure = path.string() + ": " + why;
+    discard_staged(staged);
+    return false;
+  }
+  return true;
 }
 
 // 清单的两条出口：写文件，或 '-' 打到 stdout（Main.java:1186-1192 的同一分支）。
@@ -563,17 +593,28 @@ int run_main(int argc, char** argv) {
     return io_failure("CLI003", failure);
   }
   std::vector<Staged> staged;
+  // 兜底清理：暂存文件一旦写盘，任何抛出（例如给备份路径分配内存时 bad_alloc）都会跳过
+  // 下面逐个 return 的清理。作用域守卫在"未全部提交"时删掉所有暂存文件。
+  bool all_committed = false;
+  struct StagedCleanup {
+    std::vector<Staged>& items;
+    bool& committed;
+    ~StagedCleanup() {
+      if (committed) return;
+      for (const Staged& item : items) discard_staged(item);
+    }
+  } cleanup{staged, all_committed};
   staged.resize(writes_manifest ? 2 : 1);
   if (!stage_file(options.out, png, &staged[0], &failure)) {
     return io_failure("CLI003", failure);
   }
   if (writes_manifest && !stage_file(options.deps, manifest, &staged[1], &failure)) {
-    discard_staged(staged[0]);
     return io_failure("CLI003", failure);
   }
   if (!commit_staged(staged, &failure)) {
     return io_failure("CLI003", failure);
   }
+  all_committed = true;
   return options.deps == "-" ? publish_manifest(options.deps, manifest, &failure) : 0;
 }
 
