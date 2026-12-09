@@ -140,3 +140,15 @@ negative/neg-valid-reference-plus-explicit-null-assets-control	negative	params	e
 negative/neg-version-in-domain-unsupported	negative	version	entry.pxl,error	version 2 is inside the dispatch domain 0..65535 but unsupported: version dispatch must reject it before any field validation.	PXL007:v1§2 dispatch domain - out-of-domain is PXL001, in-domain-unsupported is PXL007.
 negative/neg-declaration-count-vs-bad-encoding	negative	params	entry.pxl,error	257 个 params 声明 + encoding=zzz：阶段 4 的 PXL003 先于阶段 6 的声明数上限，锁住「encoding 让路」规则。	PXL003:Extension §10.1 声明数上限属阶段 6;阶段 4 先报
 negative/neg-declaration-count-vs-undefined-member	negative	params	entry.pxl,error	257 个 params 声明 + 未定义顶层成员：阶段 3 的结构错先于阶段 6 的声明数上限。	PXL001:Extension §10.1 声明数上限属阶段 6;阶段 3 先报(issue #37)`n
+negative/neg-declaration-count-vs-op-member
+negative
+params
+entry.pxl,error
+257 个 params 声明 + fill op 的多余成员：阶段 3 的结构错应当先于阶段 6 的声明数上限。
+PXL001:Extension §10.1 声明数上限属于阶段 6;阶段 3 先报(issue #37)
+negative/neg-declaration-count-vs-token
+negative
+params
+entry.pxl,error
+257 个 params 声明 + grid 行里的非法 token：阶段 5 的 token 检查应当先于阶段 6 的声明数上限。
+PXL001:Extension §10.1 声明数上限属于阶段 6;阶段 5 先报(issue #37)
