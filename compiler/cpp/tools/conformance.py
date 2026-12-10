@@ -17,6 +17,7 @@ import hashlib
 import concurrent.futures
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -135,6 +136,15 @@ def classify(case_dir):
         return "compile"
     if has_pixels:
         return "single"
+    # importer 侧的 PNG 负例（只有 input.png + expected.error）此前被整个跳过——那意味着
+    # 规范要求的 PNG 拒绝路径在 C++ 侧没有任何门禁。这类用例可以用一份**合成文档**喂给
+    # 编译器：声明一个 kind=png 的资产并引用它，PNG 解码失败就会以 PXL006 报出来。
+    if (case_dir / "input.png").exists() and has_error:
+        # 只把**解码类**负例（期望 PXL006）当成可映射的资产用例。palette-overflow 这类
+        # 期望 PXL005 的用例说的是 importer 的调色板派生规则，与"作为资产解码"无关，
+        # 强行映射会得到 exit 0 的假失败。
+        if expected_code(case_dir / "expected.error") == "PXL006":
+            return "png"
     return "importer"
 
 
@@ -185,6 +195,50 @@ def run(binary, argv, workdir):
     completed = subprocess.run([binary] + argv, capture_output=True, text=True, cwd=workdir,
                                encoding="utf-8", errors="replace")
     return completed.returncode, completed.stdout, completed.stderr
+
+
+# 喂给编译器的合成文档：唯一的用途是让 PNG 解码路径被走到。图层里必须真的引用那个资产，
+# 否则它不会被解析（会话只在引用时加载资产）。
+PNG_PROBE_DOCUMENT = (
+    '{"format":"PXL","version":1,"width":1,"height":1,"encoding":"char",'
+    '"palette":["FF0000FF"],'
+    '"assets":{"img":{"kind":"png","path":"input.png"}},'
+    '"layers":[{"name":"a","blend":"normal","ops":[{"op":"stamp","asset":"img","x":0,"y":0}]}]}'
+)
+
+
+# importer 的期望码与"作为 PXL 资产引用"时的判定不总是同一个：字节不是 PNG 时，importer 报
+# PXL006（它就是在解 PNG），而文档里声明 kind=png 却拿到非 PNG 字节按规范是 PXL009（类型不符
+# 先于解码）。这类用例在资产语境下无法用同一个码表达，显式豁免并写明理由，而不是静默跳过。
+PNG_ASSET_TYPE_MISMATCH = {"neg-png-bad-signature"}
+
+
+def check_png_case(binary, suite, case_dir, report, tmpdir):
+    """用合成文档跑 importer 侧的 PNG 负例，断言编译器报出与用例相同的码。"""
+    name = suite + "/" + case_dir.name
+    want = expected_code(case_dir / "expected.error")
+    if want is None:
+        report.skip(name, "no expected.error code")
+        return
+    if case_dir.name in PNG_ASSET_TYPE_MISMATCH:
+        report.skip(name, "声明 kind=png 但字节不是 PNG 时按 PXL009 判定（类型不符先于解码）")
+        return
+    work = Path(tmpdir) / ("png-" + suite + "-" + case_dir.name)
+    if work.exists():
+        shutil.rmtree(str(work), ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    shutil.copy(str(case_dir / "input.png"), str(work / "input.png"))
+    (work / "entry.pxl").write_text(PNG_PROBE_DOCUMENT, encoding="utf-8")
+    code, _, err = run(binary, ["check", "entry.pxl", "--asset-root", str(work)], str(work))
+    if code != 3:
+        report.fail(name, "check exit " + str(code) + ", want 3 (" + want + ")")
+        return
+    seen = CODE_PATTERN.search(err)
+    if seen is None or seen.group(0) != want:
+        report.fail(name, "stderr code " + (seen.group(0) if seen else "none") + ", want " + want
+                     + ": " + err.strip()[:120])
+        return
+    report.pass_()
 
 
 def check_case(binary, suite, case_dir, mode, report, tmpdir):
@@ -310,7 +364,10 @@ def main():
         def one(item):
             suite, case_dir, mode = item
             local = Report()
-            check_case(args.binary, suite, case_dir, mode, local, tmpdir)
+            if mode == "png":
+                check_png_case(args.binary, suite, case_dir, local, tmpdir)
+            else:
+                check_case(args.binary, suite, case_dir, mode, local, tmpdir)
             return local
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
