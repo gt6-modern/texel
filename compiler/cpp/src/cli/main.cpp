@@ -1,5 +1,6 @@
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <cstdio>
 #include <thread>
 #include <cstdlib>
@@ -389,6 +390,21 @@ bool replace_file(const std::filesystem::path& from, const std::filesystem::path
 }
 #endif
 
+// 内部后缀：PublishLock 的 `<目标>.texel-lock`、暂存的 `.texel-tmp.<pid>-<n>`、
+// 备份的 `.texel-bak.<n>`。业务输出命中任何一个都会与内部文件互踩（见调用处的注释）。
+bool uses_internal_namespace(const std::string& path) {
+  // 锁文件是**追加**在目标后面（<目标>.texel-lock），暂存与备份则是夹在中间的
+  // （<目标>.texel-tmp.<pid>-<n>、<目标>.texel-bak.<n>）——后者后面还有编号，按"结尾匹配"
+  // 永远不命中，所以统一按**子串**判定：这些标记只由本工具产生。
+  static const char* const kReserved[] = {".texel-lock", ".texel-tmp.", ".texel-bak."};
+  for (const char* marker : kReserved) {
+    if (path.find(marker) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool write_file_atomically(const std::filesystem::path& path, const std::string& bytes,
                            std::string* failure) {
   Staged staged;
@@ -539,6 +555,17 @@ int run_main(int argc, char** argv) {
   // 覆盖入口或依赖会把源文件顶掉却仍报成功；输出与清单同路径会互相覆盖。
   const std::filesystem::path root(options.asset_root);
   const bool writes_manifest = !options.deps.empty() && options.deps != "-";
+  // 内部命名空间（锁、暂存、备份）不能被业务输出占用：B 用 -o out.png.texel-lock 就能把
+  // A 正在持有的锁文件替换掉——POSIX 上 A 的锁绑在旧 inode，C 随后锁住新 inode，两个发布
+  // 同时进行，留下「C 的 PNG + A 的清单」。所以业务目标一律禁止落在这些后缀上。
+  if (options.mode != "check") {
+    if (uses_internal_namespace(options.out)) {
+      return usage("输出路径占用了内部文件的命名空间: " + options.out);
+    }
+    if (writes_manifest && uses_internal_namespace(options.deps)) {
+      return usage("--deps 路径占用了内部文件的命名空间: " + options.deps);
+    }
+  }
   // 目标已存在且是目录：Java 在 Main.java:182-186 就按用法错误（exit 2）拒掉，
   // 不能等到 commit 阶段——那时目录会被改名成备份，用户看到的是 I/O 失败。
   // 不存在的目标可以新建；其他查询失败必须在暂存前报告，不能当作「不是目录」。

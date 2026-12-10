@@ -444,6 +444,36 @@ JsonValue substitute_assets(const JsonValue& assets, const Canonical& values) {
 }
 
 // 按白名单位置替换，并去掉 params 成员：结果是**具体文档**，不含任何参引。
+// 参引在具体文档里展开成的字面量总量。只统计**能解析到规范值**的引用；解析不到的
+// 引用留给替换阶段按 PXL012 报（这里不抢那个判定）。
+void accumulate_reference_bytes(const JsonValue& node, const Canonical& values,
+                                std::size_t* total) {
+  if (node.is_string()) {
+    if (!is_reference(node.text)) return;
+    const std::string name = node.text.substr(1);
+    const auto found = values.find(name);
+    if (found == values.end()) return;
+    *total += found->second.text.size();
+    return;
+  }
+  if (node.is_object()) {
+    for (const auto& entry : node.members) accumulate_reference_bytes(entry.second, values, total);
+    return;
+  }
+  if (node.is_array()) {
+    for (const JsonValue& item : node.items) accumulate_reference_bytes(item, values, total);
+  }
+}
+
+void check_substitution_size(const JsonValue& root, const Canonical& values) {
+  std::size_t total = 0;
+  accumulate_reference_bytes(root, values, &total);
+  if (total > static_cast<std::size_t>(kMaxDocBytes)) {
+    fail(codes::k002, "替换后字面量总字节数 " + syntax::number_text(static_cast<std::int64_t>(total))
+                         + " 超过 " + max_doc_bytes_text());
+  }
+}
+
 JsonValue substitute(const JsonValue& root, const Canonical& values,
                      const Declarations& declarations) {
   std::vector<std::pair<std::string, JsonValue>> members;
@@ -510,6 +540,12 @@ Doc bind_and_substitute(std::size_t doc_bytes, const JsonValue& root, const Give
     canonical.emplace(name, *declaration.fallback);
   }
   validate_symbol_values(canonical, phase.declarations, root);
+
+  // 替换会把每个参引展开成**完整字面量**：一个 1 MiB 的整数默认值被 4096 条 op 引用时，
+  // 具体文档里的字面量总量约 4 GiB，而源文档只有 1.1 MiB——尚未报出任何诊断就会出现
+  // 内存放大。先算展开量，超过文档字节预算就以 PXL002 拒绝（未使用的大默认值仍合法：
+  // 只计它被引用的次数 × 字面量长度，与"文档太大"是同一口径）。
+  check_substitution_size(root, canonical);
 
   // 4：替换。声明数上限（§10.1）不在这里判——它属于阶段 6 的文档级数值域，
   // 必须在阶段 3/4/5 之后；交给第 6 步的 validate_document（带上替换前的树）。
