@@ -205,6 +205,32 @@ class Parser {
     }
   }
 
+  // 从给定字节位置解出一个 UTF-8 码点；序列不完整或后续字节不是续接字节时退回首字节。
+  std::uint32_t code_point_after_backslash(std::size_t start) const {
+    const unsigned char lead = static_cast<unsigned char>(source_[start]);
+    std::size_t length = 1;
+    std::uint32_t value = lead;
+    if (lead >= 0xF0 && lead <= 0xF7) {
+      length = 4;
+      value = lead & 0x07u;
+    } else if (lead >= 0xE0 && lead <= 0xEF) {
+      length = 3;
+      value = lead & 0x0Fu;
+    } else if (lead >= 0xC0 && lead <= 0xDF) {
+      length = 2;
+      value = lead & 0x1Fu;
+    } else {
+      return value;
+    }
+    if (start + length > source_.size()) return lead;
+    for (std::size_t index = 1; index < length; ++index) {
+      const unsigned char next = static_cast<unsigned char>(source_[start + index]);
+      if ((next & 0xC0u) != 0x80u) return lead;
+      value = (value << 6) | (next & 0x3Fu);
+    }
+    return value;
+  }
+
   std::string parse_string() {
     expect('"');
     std::string out;
@@ -234,7 +260,10 @@ class Parser {
       case 'r': out.push_back('\r'); return;
       case 't': out.push_back('\t'); return;
       case 'u': parse_unicode_escape(out); return;
-      default: error("非法转义 \\" + describe_code_point(static_cast<unsigned char>(ch)));
+      default:
+        // 反斜杠后面可能是一个多字节 UTF-8 码点的首字节。只解码首字节会把 'é'（C3 A9）
+        // 显示成 'Ã'，诊断与输入对不上；所以先拼出完整码点再描述。
+        error("非法转义 \\" + describe_code_point(code_point_after_backslash(position_ - 1)));
     }
   }
 

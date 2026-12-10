@@ -303,17 +303,19 @@ void scan_references(const JsonValue& node, std::string& where, const std::strin
     return;
   }
   if (node.is_object()) {
-    std::string kind = op_kind;
+    // 指针而不是值：每进入一个后代对象都复制一次 op 名，遇到 1 MiB 的 op 字符串 + 10 万个
+    // 后代对象时这一句就是近百 GiB 的内存拷贝（远在"未知 op"报错之前）。
+    const std::string* kind = &op_kind;
     if (is_op_object(where)) {
       const JsonValue* op = member_of(node, "op");
-      if (op != nullptr && op->is_string()) kind = op->text;
+      if (op != nullptr && op->is_string()) kind = &op->text;
     }
     for (const auto& entry : node.members) {
       // 一律以 '/' 开头拼：根自己也是空段，空键才能保留成独立一层。
       const std::size_t mark = where.size();
       where += '/';
       where += escape_path_key(entry.first);
-      scan_references(entry.second, where, kind);
+      scan_references(entry.second, where, *kind);
       where.resize(mark);
     }
     return;
@@ -1110,11 +1112,13 @@ void check_row_slots(const std::vector<std::string>& rows, int token_width_value
   }
 }
 
-bool declares_asset(const syntax::Skeleton& doc, const std::string& name) {
-  for (const syntax::RawAsset& asset : doc.assets) {
-    if (asset.name == name) return true;
-  }
-  return false;
+// 每次 stamp 都线性扫一遍全部 asset 声明：4096 个 asset × 8 层 × 32768 条 stamp 全指向
+// 最后一个声明时是约 1e9 次比较（文档才 27 MB，声明数/层数/op 数都在上限内）。
+// 所以在遍历 op 之前先把名字收进集合，查一次 O(log n)。
+std::set<std::string> asset_names(const syntax::Skeleton& doc) {
+  std::set<std::string> out;
+  for (const syntax::RawAsset& asset : doc.assets) out.insert(asset.name);
+  return out;
 }
 
 void phase_references(syntax::Skeleton& doc, int token_width_value) {
@@ -1136,6 +1140,7 @@ void phase_references(syntax::Skeleton& doc, int token_width_value) {
   }
 
   const std::int64_t max_slot = std::min<std::int64_t>(tier_capacity(doc.encoding), palette_size);
+  const std::set<std::string> assets = asset_names(doc);
   for (syntax::RawLayer& layer : doc.layers) {
     for (syntax::RawOp& op : layer.ops) {
       if (op.kind == "grid") {
@@ -1145,7 +1150,7 @@ void phase_references(syntax::Skeleton& doc, int token_width_value) {
         // erase 没有 slot 参数，隐含写 slot 0（§5.7）。
       } else if (op.kind == "stamp") {
         if (!op.asset.empty()) {
-          if (!is_reference_text(op.asset) && !declares_asset(doc, op.asset)) {
+          if (!is_reference_text(op.asset) && assets.count(op.asset) == 0) {
             fail(codes::k005, "stamp 引用了未声明的 asset: \"" + op.asset + "\"");
           }
         } else if (!is_reference_text(op.sprite)
