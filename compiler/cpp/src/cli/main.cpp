@@ -670,7 +670,9 @@ int run_main(int argc, char** argv) {
       return io_failure("CLI003", options.out + ": " + why);
     }
     all_committed = true;
-    return 0;
+    // 单文件路径不等于没有清单：--deps - 要把清单写到 stdout（writes_manifest 为 false
+    // 只表示「不写清单文件」）。漏掉这一句会让命令返回 0 却什么都不输出。
+    return publish_manifest(options.deps, manifest, &failure);
   }
   if (!commit_staged(staged, &failure)) {
     return io_failure("CLI003", failure);

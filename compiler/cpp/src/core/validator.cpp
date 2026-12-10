@@ -204,21 +204,6 @@ std::string escape_path_key(const std::string& key) {
   return out;
 }
 
-std::vector<std::string> split_path(const std::string& text) {
-  std::vector<std::string> parts;
-  std::string current;
-  for (const char ch : text) {
-    if (ch == '/') {
-      parts.push_back(current);
-      current.clear();
-    } else {
-      current.push_back(ch);
-    }
-  }
-  parts.push_back(current);
-  return parts;
-}
-
 // 只有 [数字] 才是数组下标：对象键 "[0]" 之类的字符串不能冒充（W13/W14）。
 bool is_array_index(const std::string& part) {
   if (part.size() < 3 || part[0] != '[' || part.back() != ']') return false;

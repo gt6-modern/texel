@@ -223,7 +223,9 @@ def check_png_case(binary, suite, case_dir, report, tmpdir):
     if case_dir.name in PNG_ASSET_TYPE_MISMATCH:
         report.skip(name, "声明 kind=png 但字节不是 PNG 时按 PXL009 判定（类型不符先于解码）")
         return
-    work = Path(tmpdir) / ("png-" + suite + "-" + case_dir.name)
+    # 必须绝对化：同一个相对路径既做 cwd 又做 --asset-root，子进程切到该目录后会把资产根
+    # 解析成「目录/目录」，resolver 拒绝它，这类用例就被报成 CLI001 的假失败。
+    work = (Path(tmpdir) / ("png-" + suite + "-" + case_dir.name)).resolve()
     if work.exists():
         shutil.rmtree(str(work), ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)

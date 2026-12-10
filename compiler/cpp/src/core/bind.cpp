@@ -385,6 +385,7 @@ JsonValue substitute_op(const JsonValue& op, const Canonical& values,
         fail(codes::k012, "参数 \"" + bound_name + "\" 声明为 "
              + type_name(declared->second.type) + "，不能出现在需要 " + name + " 的位置");
       }
+      charge_expansion(budget, bound->second);
       members.emplace_back(name, bound->second);
     } else if (name == "from" || name == "to") {
       members.emplace_back(name, substitute_point(value, values, declarations, budget));
@@ -425,7 +426,8 @@ JsonValue substitute_layers(const JsonValue& layers, const Canonical& values,
 
 // asset 声明里的父参引（§5.2）：值直接换成**已定型的 JSON 值**，强类型因此得以保留。
 // 来源参数类型的转发（参考实现里的 forwarded 表）属于 resolver 的职责，本模块不产生。
-JsonValue substitute_assets(const JsonValue& assets, const Canonical& values) {
+JsonValue substitute_assets(const JsonValue& assets, const Canonical& values,
+                            ExpansionBudget& budget) {
   std::vector<std::pair<std::string, JsonValue>> out;
   for (const auto& entry : assets.members) {
     const JsonValue& declaration = entry.second;
@@ -446,6 +448,9 @@ JsonValue substitute_assets(const JsonValue& assets, const Canonical& values) {
               fail(codes::k012, "asset \"" + entry.first + "\" 的参数 \"" + bound.first
                    + "\" 引用了未声明的参数: \"" + bound_value.text + "\"");
             }
+            // asset params 里的父参引同样会把字面量复制进具体文档：1 MiB 的数字被 4096 个
+            // asset 各自引用时同样要计费，否则这条路径就成了绕过预算的后门。
+            charge_expansion(budget, resolved->second);
             mapped.emplace_back(bound.first, resolved->second);
           } else {
             mapped.emplace_back(bound.first, bound_value);
@@ -487,7 +492,7 @@ JsonValue substitute(const JsonValue& root, const Canonical& values,
       }
       members.emplace_back(name, make_array(std::move(items)));
     } else if (name == "assets" && value.is_object()) {
-      members.emplace_back(name, substitute_assets(value, values));
+      members.emplace_back(name, substitute_assets(value, values, budget));
     } else if (name == "layers" && value.is_array()) {
       members.emplace_back(name, substitute_layers(value, values, declarations, budget));
     } else {
