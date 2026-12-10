@@ -150,10 +150,12 @@ struct FileHandle {
 };
 
 OpenOutcome open_for_read(const fs::path& path, FileHandle* out, std::string* why) {
-  // O_NOFOLLOW：最后一段本身是符号链接就直接失败（中间段由下面的句柄真实路径兜住）。
   // O_NONBLOCK：若此刻该路径已是**没有写端的 FIFO**，阻塞式 open 会一直等写端，后面的
   // 句柄校验根本执行不到（Linux 的 FIFO 打开规则允许这种阻塞）。
-  out->fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  // **不加** O_NOFOLLOW：指向根内的普通符号链接是合法的（Java 与 Windows 分支都会跟随），
+  // 加了会把「root/link.pxl → root/real.pxl」判成 ELOOP/IoException。逃逸由下面的句柄真实
+  // 路径包含检查兜住——跟随之后取到的仍是对**目标对象**的路径。
+  out->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   if (out->valid()) {
     struct stat info {};
     if (::fstat(out->fd, &info) != 0 || !S_ISREG(info.st_mode)) {

@@ -287,8 +287,26 @@ std::vector<std::string> integer_members(const std::string& kind) {
 
 // 取一条绑定并按**位置需要的类型**判定：缺失、声明类型不符、JSON 形状不符都是 PXL012。
 // 声明类型也是判据——sprite 与 asset 都是字符串，只看 JSON 形状分不开。
+// 替换会把参引展开成完整字面量：1 MiB 的整数默认值被 4096 条 op 引用时，具体文档里的
+// 字面量总量约 4 GiB，而源文档只有 1.1 MiB。所以在**类型检查通过之后**累计展开量，
+// 超过文档字节预算就报 PXL002——先验类型再计量，否则 palette 里引用 integer 参数这种
+// 「本该 PXL012」的输入会被 PXL002 抢答。
+struct ExpansionBudget {
+  std::size_t total = 0;
+};
+
+void charge_expansion(ExpansionBudget& budget, const JsonValue& value) {
+  budget.total += value.text.size();
+  if (budget.total > static_cast<std::size_t>(kMaxDocBytes)) {
+    fail(codes::k002, "替换后字面量总字节数 "
+                          + syntax::number_text(static_cast<std::int64_t>(budget.total)) + " 超过 "
+                          + max_doc_bytes_text());
+  }
+}
+
 const JsonValue& require_reference(const Canonical& values, const Declarations& declarations,
-                                   const std::string& reference, ParamType type) {
+                                   const std::string& reference, ParamType type,
+                                   ExpansionBudget& budget) {
   const std::string name = reference.substr(1);
   const auto bound = values.find(name);
   if (bound == values.end()) fail(codes::k012, "引用了未声明的参数: \"" + name + "\"");
@@ -307,6 +325,7 @@ const JsonValue& require_reference(const Canonical& values, const Declarations& 
   if (!ok) {
     fail(codes::k012, "参数 \"" + name + "\" 的类型与该位置不符（需要 " + type_name(type) + "）");
   }
+  charge_expansion(budget, value);
   return value;
 }
 
@@ -317,7 +336,7 @@ void reject_reference(const JsonValue& value, const std::string& where) {
 }
 
 JsonValue substitute_point(const JsonValue& point, const Canonical& values,
-                           const Declarations& declarations) {
+                           const Declarations& declarations, ExpansionBudget& budget) {
   if (!point.is_object()) return point;
   std::vector<std::pair<std::string, JsonValue>> members;
   for (const auto& entry : point.members) {
@@ -326,7 +345,7 @@ JsonValue substitute_point(const JsonValue& point, const Canonical& values,
     if ((name == "x" || name == "y" || name == "w" || name == "h") && value.is_string()
         && is_reference(value.text)) {
       members.emplace_back(name, require_reference(values, declarations, value.text,
-                                                  ParamType::kInteger));
+                                                  ParamType::kInteger, budget));
     } else {
       reject_reference(value, name);
       members.emplace_back(name, value);
@@ -336,7 +355,7 @@ JsonValue substitute_point(const JsonValue& point, const Canonical& values,
 }
 
 JsonValue substitute_op(const JsonValue& op, const Canonical& values,
-                        const Declarations& declarations) {
+                        const Declarations& declarations, ExpansionBudget& budget) {
   if (!op.is_object()) return op;
   const JsonValue* kind_value = op.member("op");
   const std::string kind =
@@ -350,10 +369,10 @@ JsonValue substitute_op(const JsonValue& op, const Canonical& values,
     const bool deferred = value.is_string() && is_reference(value.text);
     if (contains(integers, name) && deferred) {
       members.emplace_back(name, require_reference(values, declarations, value.text,
-                                                  ParamType::kInteger));
+                                                  ParamType::kInteger, budget));
     } else if (is_stamp && (name == "flipX" || name == "flipY") && deferred) {
       members.emplace_back(name, require_reference(values, declarations, value.text,
-                                                  ParamType::kBoolean));
+                                                  ParamType::kBoolean, budget));
     } else if (is_stamp && (name == "asset" || name == "sprite") && deferred) {
       const std::string bound_name = value.text.substr(1);
       const auto bound = values.find(bound_name);
@@ -368,7 +387,7 @@ JsonValue substitute_op(const JsonValue& op, const Canonical& values,
       }
       members.emplace_back(name, bound->second);
     } else if (name == "from" || name == "to") {
-      members.emplace_back(name, substitute_point(value, values, declarations));
+      members.emplace_back(name, substitute_point(value, values, declarations, budget));
     } else {
       reject_reference(value, name);
       members.emplace_back(name, value);
@@ -378,7 +397,7 @@ JsonValue substitute_op(const JsonValue& op, const Canonical& values,
 }
 
 JsonValue substitute_layers(const JsonValue& layers, const Canonical& values,
-                            const Declarations& declarations) {
+                            const Declarations& declarations, ExpansionBudget& budget) {
   std::vector<JsonValue> out;
   for (const JsonValue& layer : layers.items) {
     if (!layer.is_object()) {
@@ -391,7 +410,7 @@ JsonValue substitute_layers(const JsonValue& layers, const Canonical& values,
         std::vector<JsonValue> ops;
         ops.reserve(item.second.items.size());
         for (const JsonValue& op : item.second.items) {
-          ops.push_back(substitute_op(op, values, declarations));
+          ops.push_back(substitute_op(op, values, declarations, budget));
         }
         members.emplace_back(item.first, make_array(std::move(ops)));
       } else {
@@ -446,36 +465,11 @@ JsonValue substitute_assets(const JsonValue& assets, const Canonical& values) {
 // 按白名单位置替换，并去掉 params 成员：结果是**具体文档**，不含任何参引。
 // 参引在具体文档里展开成的字面量总量。只统计**能解析到规范值**的引用；解析不到的
 // 引用留给替换阶段按 PXL012 报（这里不抢那个判定）。
-void accumulate_reference_bytes(const JsonValue& node, const Canonical& values,
-                                std::size_t* total) {
-  if (node.is_string()) {
-    if (!is_reference(node.text)) return;
-    const std::string name = node.text.substr(1);
-    const auto found = values.find(name);
-    if (found == values.end()) return;
-    *total += found->second.text.size();
-    return;
-  }
-  if (node.is_object()) {
-    for (const auto& entry : node.members) accumulate_reference_bytes(entry.second, values, total);
-    return;
-  }
-  if (node.is_array()) {
-    for (const JsonValue& item : node.items) accumulate_reference_bytes(item, values, total);
-  }
-}
 
-void check_substitution_size(const JsonValue& root, const Canonical& values) {
-  std::size_t total = 0;
-  accumulate_reference_bytes(root, values, &total);
-  if (total > static_cast<std::size_t>(kMaxDocBytes)) {
-    fail(codes::k002, "替换后字面量总字节数 " + syntax::number_text(static_cast<std::int64_t>(total))
-                         + " 超过 " + max_doc_bytes_text());
-  }
-}
 
 JsonValue substitute(const JsonValue& root, const Canonical& values,
                      const Declarations& declarations) {
+  ExpansionBudget budget;
   std::vector<std::pair<std::string, JsonValue>> members;
   for (const auto& entry : root.members) {
     if (entry.first == "params") continue;  // 参数声明本身不进具体文档
@@ -486,7 +480,7 @@ JsonValue substitute(const JsonValue& root, const Canonical& values,
       items.reserve(value.items.size());
       for (const JsonValue& item : value.items) {
         if (item.is_string() && is_reference(item.text)) {
-          items.push_back(require_reference(values, declarations, item.text, ParamType::kColor));
+          items.push_back(require_reference(values, declarations, item.text, ParamType::kColor, budget));
         } else {
           items.push_back(item);
         }
@@ -495,7 +489,7 @@ JsonValue substitute(const JsonValue& root, const Canonical& values,
     } else if (name == "assets" && value.is_object()) {
       members.emplace_back(name, substitute_assets(value, values));
     } else if (name == "layers" && value.is_array()) {
-      members.emplace_back(name, substitute_layers(value, values, declarations));
+      members.emplace_back(name, substitute_layers(value, values, declarations, budget));
     } else {
       reject_reference(value, name);
       members.emplace_back(name, value);
@@ -545,7 +539,6 @@ Doc bind_and_substitute(std::size_t doc_bytes, const JsonValue& root, const Give
   // 具体文档里的字面量总量约 4 GiB，而源文档只有 1.1 MiB——尚未报出任何诊断就会出现
   // 内存放大。先算展开量，超过文档字节预算就以 PXL002 拒绝（未使用的大默认值仍合法：
   // 只计它被引用的次数 × 字面量长度，与"文档太大"是同一口径）。
-  check_substitution_size(root, canonical);
 
   // 4：替换。声明数上限（§10.1）不在这里判——它属于阶段 6 的文档级数值域，
   // 必须在阶段 3/4/5 之后；交给第 6 步的 validate_document（带上替换前的树）。

@@ -570,15 +570,39 @@ int run_main(int argc, char** argv) {
   // 不能等到 commit 阶段——那时目录会被改名成备份，用户看到的是 I/O 失败。
   // 不存在的目标可以新建；其他查询失败必须在暂存前报告，不能当作「不是目录」。
   std::error_code probe_code;
-  if (options.mode != "check" && std::filesystem::is_directory(options.out, probe_code)) {
-    return usage("输出路径是一个目录: " + options.out);
+  if (options.mode != "check") {
+    const auto status = std::filesystem::symlink_status(options.out, probe_code);
+    if (!probe_code && std::filesystem::exists(status)) {
+      const auto kind = std::filesystem::status(options.out, probe_code).type();
+      if (!probe_code && kind == std::filesystem::file_type::directory) {
+        // 目录保留专门的消息：那是早期就有的判据，测试与文档都按它写。
+        return usage("输出路径是一个目录: " + options.out);
+      }
+      if (!probe_code && kind != std::filesystem::file_type::regular) {
+        // 其余变动目标（FIFO、设备、套接字）：Java 同样拒绝（Main.java:426-429）。
+        // 放行的话提交阶段会把它改名成备份、装上 PNG、再删备份——原 FIFO 就此消失。
+        return usage("输出路径是已存在的非常规文件: " + options.out);
+      }
+    }
+    if (probe_code && probe_code != std::errc::no_such_file_or_directory) {
+      return io_failure("CLI003", options.out + ": 无法查询目标");
+    }
   }
   if (probe_code && probe_code != std::errc::no_such_file_or_directory) {
     return io_failure("CLI003", options.out + ": 无法查询目标");
   }
   probe_code.clear();
-  if (writes_manifest && std::filesystem::is_directory(options.deps, probe_code)) {
-    return usage("--deps 路径是一个目录: " + options.deps);
+  if (writes_manifest) {
+    const auto status = std::filesystem::symlink_status(options.deps, probe_code);
+    if (!probe_code && std::filesystem::exists(status)) {
+      const auto kind = std::filesystem::status(options.deps, probe_code).type();
+      if (!probe_code && kind == std::filesystem::file_type::directory) {
+        return usage("--deps 路径是一个目录: " + options.deps);
+      }
+      if (!probe_code && kind != std::filesystem::file_type::regular) {
+        return usage("--deps 路径是已存在的非常规文件: " + options.deps);
+      }
+    }
   }
   if (probe_code && probe_code != std::errc::no_such_file_or_directory) {
     return io_failure("CLI003", options.deps + ": 无法查询目标");
@@ -637,6 +661,16 @@ int run_main(int argc, char** argv) {
   }
   if (writes_manifest && !stage_file(options.deps, manifest, &staged[1], &failure)) {
     return io_failure("CLI003", failure);
+  }
+  if (!writes_manifest) {
+    // 只有一个 PNG：一次原子替换即可。双阶段提交会先把旧 PNG 挪到备份再装新的，
+    // 两步之间读侧看不到文件，进程此时退出还会把旧 PNG 留在备份路径。
+    std::string why;
+    if (!replace_file(staged[0].temp, options.out, &why)) {
+      return io_failure("CLI003", options.out + ": " + why);
+    }
+    all_committed = true;
+    return 0;
   }
   if (!commit_staged(staged, &failure)) {
     return io_failure("CLI003", failure);
