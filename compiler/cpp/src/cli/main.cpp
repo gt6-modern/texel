@@ -98,13 +98,50 @@ struct Staged {
   bool committed = false;
 };
 
+// 暂存文件必须**独占创建**：输出目录可能对他人可写，攻击者可以预置一个
+// `out.png.texel-tmp.<pid>-<n>` 符号链接指向编译器有写权限的源文件；fopen"wb" 会跟随
+// 链接并把目标截断。独占创建对已存在路径直接失败（不跟随、不截断）。
+bool create_exclusive(const std::string& path, std::FILE** out) {
+#ifdef _WIN32
+  const HANDLE handle = CreateFileW(std::filesystem::path(path).wstring().c_str(), GENERIC_WRITE, 0,
+                                    nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return false;
+  const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_WRONLY | _O_BINARY);
+  if (fd < 0) {
+    CloseHandle(handle);
+    return false;
+  }
+  *out = _fdopen(fd, "wb");
+  if (*out == nullptr) {
+    _close(fd);
+    return false;
+  }
+  return true;
+#else
+  *out = std::fopen(path.c_str(), "wbx");
+  return *out != nullptr;
+#endif
+}
+
 bool stage_file(const std::filesystem::path& target, const std::string& bytes, Staged* out,
                 std::string* failure) {
   out->target = target;
   out->temp = target.string() + ".texel-tmp." + unique_suffix();
-  std::FILE* handle = std::fopen(out->temp.string().c_str(), "wb");
+  // 名字被占用时不覆盖：可能是别人预置的链接（跟随就会截断源文件），也可能是并发进程
+  // 的正常暂存。换名字重试，仍冲突就受控失败。
+  std::FILE* handle = nullptr;
+  for (int attempt = 0; attempt < 8 && handle == nullptr; ++attempt) {
+    out->temp = target.string() + ".texel-tmp." + unique_suffix();
+    if (create_exclusive(out->temp.string(), &handle)) break;
+    std::error_code probe;
+    const auto status = std::filesystem::symlink_status(out->temp, probe);
+    if (probe || !std::filesystem::exists(status)) {
+      *failure = out->temp.string() + ": 无法创建";
+      return false;
+    }
+  }
   if (handle == nullptr) {
-    *failure = out->temp.string() + ": 无法创建";
+    *failure = target.string() + ": 暂存文件名连续冲突";
     return false;
   }
   const std::size_t written = bytes.empty() ? 0 : std::fwrite(bytes.data(), 1, bytes.size(), handle);
@@ -290,22 +327,37 @@ void discard_staged(const Staged& staged) {
 bool commit_staged(std::vector<Staged>& staged, std::string* failure) {
   std::error_code code;
   auto rollback = [&staged, failure](const std::filesystem::path& target, const char* detail) {
-    *failure = target.string() + ": " + detail;
-    for (const Staged& item : staged) {
+    // **先恢复、再拼诊断**：拼字符串要分配内存，若在这里抛 bad_alloc，恢复循环一次都不会
+    // 执行——旧产物就永远留在备份路径上，而命令只报一个"内存不足"。恢复阶段只用索引记录
+    // 失败位置（不分配），消息在最后一次性构造，构造失败就退化成静态文本。
+    std::size_t first_restore_failure = staged.size();
+    std::size_t first_remove_failure = staged.size();
+    for (std::size_t index = 0; index < staged.size(); ++index) {
+      const Staged& item = staged[index];
       std::error_code cleanup;
       if (item.had_target) {
         std::filesystem::rename(item.backup, item.target, cleanup);
-        if (cleanup) {
-          *failure += "；无法恢复 " + item.target.string() + "，备份保留在 " + item.backup.string();
-        }
+        if (cleanup && first_restore_failure == staged.size()) first_restore_failure = index;
       } else if (item.committed) {
         std::filesystem::remove(item.target, cleanup);
-        if (cleanup) {
-          *failure += "；无法移除新目标 " + item.target.string();
-        }
+        if (cleanup && first_remove_failure == staged.size()) first_remove_failure = index;
       }
       discard_staged(item);
     }
+    std::string message;
+    try {
+      message = target.string() + ": " + detail;
+      if (first_restore_failure < staged.size()) {
+        message += "；无法恢复 " + staged[first_restore_failure].target.string() + "，备份保留在 "
+            + staged[first_restore_failure].backup.string();
+      }
+      if (first_remove_failure < staged.size()) {
+        message += "；无法移除新目标 " + staged[first_remove_failure].target.string();
+      }
+    } catch (...) {
+      message = target.string() + ": " + detail + "；回滚已完成，但诊断文本分配失败";
+    }
+    *failure = std::move(message);  // 移动赋值不分配，不会再抛
     return false;
   };
   // 目标已存在且是**目录**时必须在动任何东西之前拒绝：exists() 对目录也为真，
