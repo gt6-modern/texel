@@ -229,12 +229,11 @@ bool is_array_index(const std::string& part) {
 }
 
 // 只有真正的 layers[i].ops[j] 对象才提供 op selector（别处的 "op" 键不能覆盖它）。
-bool is_op_object(const std::string& where) {
-  const std::vector<std::string> parts = split_path(where);
-  if (parts.size() < 2) return false;
-  const std::size_t count = parts.size() - 1;
-  return count == 4 && parts[1] == "layers" && parts[3] == "ops" && is_array_index(parts[2])
-      && is_array_index(parts[4]);
+// 参数是**递归时维护下来的段表**（不含根的空段），不是从字符串里现切的：每个对象都
+// split_path 一次的话，一个 1 MiB 的键配十万个后代就是近 98 GiB 的扫描量。
+bool is_op_object(const std::vector<std::string>& parts) {
+  return parts.size() == 4 && parts[0] == "layers" && parts[2] == "ops"
+      && is_array_index(parts[1]) && is_array_index(parts[3]);
 }
 
 // **扫描表**，逐条对齐 Java Params.allowedIntegerMembers（Params.java:253-279）：
@@ -260,10 +259,7 @@ bool nested_member(const std::string& container, const std::string& member) {
 }
 
 // Extension §6.2 的白名单：参引只允许出现在这些位置上，其它位置一律 PXL012。
-bool reference_allowed(const std::string& path, const std::string& op_kind) {
-  const std::vector<std::string> raw = split_path(path);
-  // 首段恒为空（根标记），丢掉它之后才是真正的路径分量。
-  const std::vector<std::string> parts(raw.begin() + 1, raw.end());
+bool reference_allowed(const std::vector<std::string>& parts, const std::string& op_kind) {
   if (parts.size() < 2) return false;
   const std::string& member = parts.back();
   const std::string& container = parts[parts.size() - 2];
@@ -292,12 +288,13 @@ bool reference_allowed(const std::string& path, const std::string& op_kind) {
 // where 用**可复用的缓冲**而不是逐层拼接：递归时 push 当前段、返回时 resize 回原位。
 // 原来每下降一层都构造一个新字符串（"祖先路径 + 段"），一棵 10 万成员的文档就是 10 万次
 // 分配加拷贝，而绝大多数字符串根本不是参引候选。字符串内容与逐层拼接完全一致。
-void scan_references(const JsonValue& node, std::string& where, const std::string& op_kind) {
+void scan_references(const JsonValue& node, std::string& where, std::vector<std::string>& parts,
+                     const std::string& op_kind) {
   if (node.is_string()) {
     if (!is_reference_candidate(node.text)) return;
     // 以 '$' 开头的候选即使名字不合法也算参引：白名单位置上必须报 PXL012，不能落到阶段 3。
     if (!is_reference_text(node.text)) fail(codes::k012, "参引不合法: " + node.text);
-    if (!reference_allowed(where, op_kind)) {
+    if (!reference_allowed(parts, op_kind)) {
       fail(codes::k012, "参引 " + node.text + " 出现在不允许的位置: " + where);
     }
     return;
@@ -306,7 +303,7 @@ void scan_references(const JsonValue& node, std::string& where, const std::strin
     // 指针而不是值：每进入一个后代对象都复制一次 op 名，遇到 1 MiB 的 op 字符串 + 10 万个
     // 后代对象时这一句就是近百 GiB 的内存拷贝（远在"未知 op"报错之前）。
     const std::string* kind = &op_kind;
-    if (is_op_object(where)) {
+    if (is_op_object(parts)) {
       const JsonValue* op = member_of(node, "op");
       if (op != nullptr && op->is_string()) kind = &op->text;
     }
@@ -315,7 +312,9 @@ void scan_references(const JsonValue& node, std::string& where, const std::strin
       const std::size_t mark = where.size();
       where += '/';
       where += escape_path_key(entry.first);
-      scan_references(entry.second, where, *kind);
+      parts.push_back(escape_path_key(entry.first));
+      scan_references(entry.second, where, parts, *kind);
+      parts.pop_back();
       where.resize(mark);
     }
     return;
@@ -324,10 +323,12 @@ void scan_references(const JsonValue& node, std::string& where, const std::strin
     for (std::size_t index = 0; index < node.items.size(); ++index) {
       // 数组下标用 [i] 编码：对象键与下标不能混为一谈（W11）。
       const std::size_t mark = where.size();
-      where += "/[";
-      where += number_text(static_cast<std::int64_t>(index));
-      where += ']';
-      scan_references(node.items[index], where, op_kind);
+      const std::string segment = "[" + number_text(static_cast<std::int64_t>(index)) + "]";
+      where += '/';
+      where += segment;
+      parts.push_back(segment);
+      scan_references(node.items[index], where, parts, op_kind);
+      parts.pop_back();
       where.resize(mark);
     }
   }
@@ -467,7 +468,8 @@ void phase_params(const JsonValue& root, syntax::Skeleton& doc) {
   }
   check_symbol_defaults(root, doc.params);
   std::string where;
-  scan_references(root, where, "");
+  std::vector<std::string> parts;
+  scan_references(root, where, parts, "");
 }
 
 // Extension §10.1 的每文档声明数上限。doc.h 只公开了它们未覆盖的那批硬上限，
