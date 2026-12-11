@@ -375,8 +375,25 @@ bool commit_staged(std::vector<Staged>& staged, std::string* failure) {
   }
   // 备份路径**先全部算好**再动任何目标：拼接这些字符串要分配内存，若在第一个目标已经
   // 被移走之后才抛 bad_alloc，就再没有任何代码能把它们恢复原位（旧实现正是如此）。
+  // 名字还要**独占预留**：上次运行留下的同名备份（操作系统复用 PID 后 unique_suffix 会
+  // 撞上）不能被随后的 rename 覆盖掉——那是唯一一份还能恢复的文件。预留成功后立刻删掉
+  // 占位，紧接着 rename 进来；名字在预留时已被证明空闲，且含 pid+计数器，窗口极小。
   for (Staged& item : staged) {
-    item.backup = item.target.string() + ".texel-bak." + unique_suffix();
+    bool reserved = false;
+    for (int attempt = 0; attempt < 8 && !reserved; ++attempt) {
+      item.backup = item.target.string() + ".texel-bak." + unique_suffix();
+      std::FILE* probe = nullptr;
+      if (!create_exclusive(item.backup.string(), &probe)) {
+        continue;
+      }
+      std::fclose(probe);
+      std::error_code ignore;
+      std::filesystem::remove(item.backup, ignore);
+      reserved = true;
+    }
+    if (!reserved) {
+      return rollback(item.target, "无法预留备份文件名");
+    }
   }
   const std::filesystem::path* current = nullptr;
   try {

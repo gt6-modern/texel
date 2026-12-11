@@ -15,6 +15,7 @@
 
 #include "core/bind.h"
 #include "core/error.h"
+#include "core/text.h"
 #include "core/json.h"
 #include "core/syntax.h"
 
@@ -184,7 +185,9 @@ int probe(int argc, char** argv) {
     const texel::JsonValue root = json(bytes);
     texel::bind_document(bytes.size(), root, bindings, "");
   } catch (const texel::PxlException& failure) {
-    const std::string line = texel::format_error(failure.error);
+    // 诊断必须单行：detail 里可能含用户输入带来的换行或 U+2028/2029，
+    // 不转义会让结果变成两行，破坏本探针「一行结果」的输出约定。
+    const std::string line = texel::escape_line(texel::format_error(failure.error));
     std::fwrite(line.data(), 1, line.size(), stdout);
     std::fputc(10, stdout);
     return 3;
