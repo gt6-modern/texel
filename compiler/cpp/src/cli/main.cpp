@@ -1,0 +1,855 @@
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <cstdio>
+#include <thread>
+#include <cstdlib>
+#include <filesystem>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#else
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+#include <map>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#include "cli/capabilities.h"
+#include "core/doc.h"
+#include "core/error.h"
+#include "core/manifest.h"
+#include "core/resolver.h"
+#include "core/session.h"
+#include "core/text.h"
+#include "png/writer.h"
+#include "raster/raster.h"
+
+namespace {
+
+const char* const kProgram = "texel-compiler-cpp";
+
+std::string usage_text() {
+  return std::string("usage: texel-compiler-cpp capabilities --json\n")
+      + "       texel-compiler-cpp compile ENTRY --asset-root ROOT -o OUT\n"
+      + "       texel-compiler-cpp check ENTRY --asset-root ROOT\n"
+      + "\n"
+      + "  ENTRY              入口逻辑路径(相对 --asset-root),compile/check 用\n"
+      + "  --asset-root ROOT  资产根目录,compile/check 用\n"
+      + "  --bind name=value  给入口参数绑一个值,可重复\n"
+      + "  --deps FILE        写出依赖清单,FILE 为 - 时写到标准输出\n"
+      + "  -o, --out OUT      输出路径\n"
+      + "  --json             只与 capabilities 合用:打印能力档案\n"
+      + "\n"
+      + "一次调用只编译一个入口;批量请由构建脚本(UE 的 UAT 前置步骤、Unity 的\n"
+      + "IPreprocessBuildWithReport)逐个驱动,这样每个资产的失败也不会拖垮整批。\n"
+      + "compile 必须显式给 -o;check 不接受输出路径。\n";
+}
+
+// 退出码取自 Main.java：2 用法(CLI002/CLI004)、3 PXL 语义错、4 宿主 I/O(CLI001/CLI003)。
+// 用法错误的文本里可能混入用户输入（未知子命令、未知选项、--bind 的取值），I/O 细节来自
+// 宿主，两者都可能带换行或 U+2028/2029。诊断按行消费，所以这两个边界同样要转义。
+int usage(const std::string& message) {
+  const std::string line = message.rfind("CLI00", 0) == 0 ? message : "CLI004: " + message;
+  std::fprintf(stderr, "%s: %s\n", kProgram, texel::escape_line(line).c_str());
+  return 2;
+}
+
+int io_failure(const std::string& code, const std::string& detail) {
+  std::fprintf(stderr, "%s: %s: I/O 失败: %s\n", kProgram, code.c_str(),
+               texel::escape_line(detail).c_str());
+  return 4;
+}
+
+int format_failure(const texel::PxlError& error) {
+  // 诊断是**按行**消费的：细节里若混进用户输入带来的换行（例如 encoding 写成 "zz\nqq"），
+  // 一行诊断就会变成两行，调用方会收到一条没有错误码的伪记录。转义用 core 里的共享实现
+  // （它同时处理 NUL 与 U+2028/U+2029，局部副本漏掉的那几个码点正是问题所在）。
+  std::fprintf(stderr, "%s: %s: %s\n", kProgram, error.code.c_str(),
+               texel::escape_line(error.detail).c_str());
+  return 3;
+}
+
+
+namespace {
+
+// 临时文件名必须**每个进程各自唯一**：固定名 two builds writing the same target
+// would interleave into one file and both exit 0. 名字不进产物，所以用 pid + 计数器即可，
+// 不需要随机数，也不违反「输出确定性」（契约 2 约束的是产物内容）。
+std::string unique_suffix() {
+#ifdef _WIN32
+  const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+  const unsigned long pid = static_cast<unsigned long>(getpid());
+#endif
+  static std::atomic<unsigned long> counter{0};
+  return std::to_string(pid) + "-" + std::to_string(counter.fetch_add(1));
+}
+
+// 一次写盘 = 先 stage（写临时文件），再 commit（rename）。两个目标一起提交时，
+// 任何一个失败都要把已经换上的旧文件换回去，否则「清单写失败但 PNG 是新的」就是
+// 一份自相矛盾的产物。
+struct Staged {
+  std::filesystem::path target;
+  std::filesystem::path temp;
+  std::filesystem::path backup;
+  bool had_target = false;
+  bool committed = false;
+};
+
+// 暂存文件必须**独占创建**：输出目录可能对他人可写，攻击者可以预置一个
+// `out.png.texel-tmp.<pid>-<n>` 符号链接指向编译器有写权限的源文件；fopen"wb" 会跟随
+// 链接并把目标截断。独占创建对已存在路径直接失败（不跟随、不截断）。
+bool create_exclusive(const std::string& path, std::FILE** out) {
+#ifdef _WIN32
+  const HANDLE handle = CreateFileW(std::filesystem::path(path).wstring().c_str(), GENERIC_WRITE, 0,
+                                    nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return false;
+  const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_WRONLY | _O_BINARY);
+  if (fd < 0) {
+    CloseHandle(handle);
+    return false;
+  }
+  *out = _fdopen(fd, "wb");
+  if (*out == nullptr) {
+    _close(fd);
+    return false;
+  }
+  return true;
+#else
+  *out = std::fopen(path.c_str(), "wbx");
+  return *out != nullptr;
+#endif
+}
+
+bool stage_file(const std::filesystem::path& target, const std::string& bytes, Staged* out,
+                std::string* failure) {
+  out->target = target;
+  out->temp = target.string() + ".texel-tmp." + unique_suffix();
+  // 名字被占用时不覆盖：可能是别人预置的链接（跟随就会截断源文件），也可能是并发进程
+  // 的正常暂存。换名字重试，仍冲突就受控失败。
+  std::FILE* handle = nullptr;
+  for (int attempt = 0; attempt < 8 && handle == nullptr; ++attempt) {
+    out->temp = target.string() + ".texel-tmp." + unique_suffix();
+    if (create_exclusive(out->temp.string(), &handle)) break;
+    std::error_code probe;
+    const auto status = std::filesystem::symlink_status(out->temp, probe);
+    if (probe || !std::filesystem::exists(status)) {
+      *failure = out->temp.string() + ": 无法创建";
+      return false;
+    }
+  }
+  if (handle == nullptr) {
+    *failure = target.string() + ": 暂存文件名连续冲突";
+    return false;
+  }
+  const std::size_t written = bytes.empty() ? 0 : std::fwrite(bytes.data(), 1, bytes.size(), handle);
+  const bool flushed = std::fflush(handle) == 0;
+  const bool closed = std::fclose(handle) == 0;
+  if (written != bytes.size() || !flushed || !closed) {
+    std::error_code ignored;
+    std::filesystem::remove(out->temp, ignored);
+    *failure = out->temp.string() + ": 写入不完整";
+    return false;
+  }
+  return true;
+}
+
+// 真实身份：先解析符号链接与 `..`，解析不了就退回词法归一（输出文件常常还不存在）。
+// 整组发布（PNG + 清单）必须跨进程互斥：唯一临时名只能防单个文件写坏，防不住
+// 「PNG 来自 A、清单来自 B」这种混用。用输出旁的锁文件做，不依赖平台原生锁语义。
+class PublishLock {
+ public:
+  enum class LockResult { kAcquired, kBusy, kFailure };
+
+  PublishLock() = default;
+  PublishLock(const PublishLock&) = delete;
+  PublishLock& operator=(const PublishLock&) = delete;
+  ~PublishLock() { release(); }
+
+  bool acquire(const std::filesystem::path& target, std::string* failure) {
+    path_ = target.string() + ".texel-lock";
+    // 用**操作系统级建议锁**而不是"建文件 + 删文件"：后者有一个真实的 TOCTOU——
+    // A、B 同时判定旧锁陈旧，A 删掉并重新加锁，B 随后按路径删掉的其实是 A 的新锁，
+    // 互斥就没了。句柄锁由内核在进程退出时释放，不存在"陈旧锁"这个概念，也就不需要
+    // 回收；代价是输出目录里会留一个 0 字节的锁文件（不删正是为了避免再引入竞态）。
+    for (int attempt = 0; attempt < 40; ++attempt) {
+      std::string why;
+      const LockResult result = try_lock(&why);
+      if (result == LockResult::kAcquired) {
+        held_ = true;
+        return true;
+      }
+      if (result == LockResult::kFailure) {
+        // 打不开锁文件（只读目录、路径上是目录、权限不足）与"被别人持有"是两件事：
+        // 混成一句"被另一个进程占用"会把可修复的配置错误报成并发冲突。
+        *failure = path_ + ": 无法打开锁文件: " + why;
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    *failure = path_ + ": 输出目标被另一个进程占用（锁等待超时）";
+    return false;
+  }
+
+ private:
+  // 非阻塞申请独占锁，并把"被别人持有"与"根本打不开"分开：
+  // 只有前者才值得重试，后者（只读目录、路径上是目录、权限不足）重试 40 次也不会变好。
+  LockResult try_lock(std::string* why) {
+#ifdef _WIN32
+    // dwShareMode=0：别人已经打开它时打开失败（ERROR_SHARING_VIOLATION）。
+    handle_ = CreateFileW(std::filesystem::path(path_).wstring().c_str(),
+                          GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                          FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle_ == INVALID_HANDLE_VALUE) {
+      const DWORD code = GetLastError();
+      if (code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION) {
+        return LockResult::kBusy;
+      }
+      *why = "GetLastError=" + std::to_string(static_cast<unsigned long>(code));
+      return LockResult::kFailure;
+    }
+    return LockResult::kAcquired;
+#else
+    // O_NONBLOCK 必须有：锁路径上若是**没有写端的 FIFO**，O_RDONLY 打开会一直等写端，
+    // 后面的 LOCK_NB 与有限重试根本执行不到（Linux 的 FIFO 打开规则允许这种阻塞）。
+    fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_NONBLOCK, 0666);
+    if (fd_ < 0) {
+      // 只读共享目录里，锁文件可能已由别人建成 0644：flock 用只读 fd 同样能加独占锁。
+      fd_ = ::open(path_.c_str(), O_RDONLY | O_NONBLOCK);
+      if (fd_ < 0) {
+        *why = std::strerror(errno);
+        return LockResult::kFailure;
+      }
+    }
+    // 非阻塞打开之后还要确认它是**常规文件**：FIFO/设备/目录都能被 open 成功，
+    // 而 flock 对它们的语义不是我们要的互斥。
+    struct stat info {};
+    if (::fstat(fd_, &info) != 0 || !S_ISREG(info.st_mode)) {
+      ::close(fd_);
+      fd_ = -1;
+      *why = "锁路径不是常规文件";
+      return LockResult::kFailure;
+    }
+    if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+      const int code = errno;
+      ::close(fd_);
+      fd_ = -1;
+      if (code == EWOULDBLOCK || code == EAGAIN) {
+        return LockResult::kBusy;
+      }
+      *why = std::strerror(code);
+      return LockResult::kFailure;
+    }
+    return LockResult::kAcquired;
+#endif
+  }
+
+  void release() {
+    if (!held_) {
+      return;
+    }
+#ifdef _WIN32
+    // 关句柄即释放内核锁；锁文件本身留着（删它会重新引入竞态）。
+    CloseHandle(handle_);
+    handle_ = INVALID_HANDLE_VALUE;
+#else
+    ::flock(fd_, LOCK_UN);
+    ::close(fd_);
+    fd_ = -1;
+#endif
+    held_ = false;
+  }
+
+  std::string path_;
+  bool held_ = false;
+#ifdef _WIN32
+  HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+  int fd_ = -1;
+#endif
+};
+
+std::filesystem::path realish(const std::filesystem::path& path) {
+  std::error_code code;
+  const std::filesystem::path absolute = std::filesystem::absolute(path, code);
+  const std::filesystem::path base = code ? path : absolute;
+  const std::filesystem::path real = std::filesystem::weakly_canonical(base, code);
+  return code ? base.lexically_normal() : real;
+}
+
+#ifdef _WIN32
+// 简单 Unicode 大小写折叠：只处理有对偶的常见区段（Latin-1 补充、希腊、西里尔、全角）。
+// 其余码点原样返回——比它更精细的等价关系交给文件系统，这里只需要"不比实际更宽松"。
+std::string fold_case(const std::string& unit) {
+  if (unit.size() == 2) {
+    const unsigned char first = static_cast<unsigned char>(unit[0]);
+    const unsigned char second = static_cast<unsigned char>(unit[1]);
+    // U+00C0..U+00DE（除 U+00D7）→ +0x20
+    if (first == 0xC3 && second >= 0x80 && second <= 0x9E && second != 0x97) {
+      std::string out = unit;
+      out[1] = static_cast<char>(second + 0x20);
+      return out;
+    }
+    // U+0391..U+03AB → +0x20
+    if (first == 0xCE && second >= 0x91 && second <= 0xAB) {
+      std::string out = unit;
+      out[1] = static_cast<char>(second + 0x20);
+      return out;
+    }
+    // U+0410..U+042F → +0x20
+    if (first == 0xD0 && second >= 0x90 && second <= 0xAF) {
+      std::string out = unit;
+      out[1] = static_cast<char>(second + 0x20);
+      return out;
+    }
+  }
+  return unit;
+}
+#endif
+
+std::string comparable(const std::filesystem::path& path) {
+  std::string text = realish(path).generic_string();
+#ifdef _WIN32
+  // Windows 上两个路径是否指向同一文件由**文件系统命名规则**决定，而不是字节相等：
+  // 大小写不敏感（含非 ASCII 的 Unicode 折叠），且文件名末尾的点与空格会被 Win32 去掉
+  // （"out.png." 与 "out.png" 是同一个文件）。只折叠 A-Z 会漏掉两点，导致两个输出路径
+  // 绕过 CLI002，随后清单把 PNG 顶掉而命令仍返回 0。
+  //
+  // 这里不依赖 std::filesystem::equivalent：两个目标都还不存在时它判不了身份。
+  std::string folded;
+  folded.reserve(text.size());
+  for (std::size_t index = 0; index < text.size(); ++index) {
+    const unsigned char lead = static_cast<unsigned char>(text[index]);
+    std::size_t length = 1;
+    if (lead >= 0xF0) {
+      length = 4;
+    } else if (lead >= 0xE0) {
+      length = 3;
+    } else if (lead >= 0xC0) {
+      length = 2;
+    }
+    if (length == 1) {
+      folded.push_back(static_cast<char>(std::tolower(lead)));
+      ++index;
+      continue;
+    }
+    // 非 ASCII：按简单 Unicode 折叠（只处理有大小写对偶的常见区段）。
+    std::string unit = text.substr(index, length);
+    index += length;
+    folded += fold_case(unit);
+  }
+  // Win32 会去掉每个路径分量末尾的点与空格。
+  std::string trimmed;
+  trimmed.reserve(folded.size());
+  std::size_t segment = 0;
+  for (std::size_t index = 0; index <= folded.size(); ++index) {
+    if (index == folded.size() || folded[index] == '/') {
+      std::size_t stop = index;
+      while (stop > segment && (folded[stop - 1] == '.' || folded[stop - 1] == ' ')) {
+        --stop;
+      }
+      trimmed.append(folded, segment, stop - segment);
+      if (index < folded.size()) trimmed.push_back('/');
+      segment = index + 1;
+    }
+  }
+  return trimmed;
+#else
+  return text;
+#endif
+}
+
+bool same_target(const std::filesystem::path& first, const std::filesystem::path& second) {
+  std::error_code code;
+  return comparable(first) == comparable(second)
+      || std::filesystem::equivalent(first, second, code);
+}
+
+// 输出/清单不得覆盖任何**源文件**（入口或依赖）：写完 PNG 就把 .pxl 顶掉，命令还报成功。
+// 判据与 Java PxlCompiler.conflictingSource 一致，顺序也一致：先入口，再依赖。
+std::string conflicting_source(const std::filesystem::path& target,
+                               const std::filesystem::path& root,
+                               const std::vector<texel::Dependency>& dependencies,
+                               const std::string& entry_logical_path) {
+  const std::string wanted = comparable(target);
+  std::vector<std::string> sources;
+  sources.push_back(entry_logical_path);
+  for (const texel::Dependency& dependency : dependencies) {
+    sources.push_back(dependency.logical_path);
+  }
+  for (const std::string& logical : sources) {
+    if (comparable(root / logical) == wanted) {
+      return logical;
+    }
+  }
+  return std::string();
+}
+
+void discard_staged(const Staged& staged) {
+  std::error_code ignored;
+  std::filesystem::remove(staged.temp, ignored);
+}
+
+// 提交一组 staged 文件：先把已有目标挪到备份，再逐个换上；中途失败全部回滚。
+bool commit_staged(std::vector<Staged>& staged, std::string* failure) {
+  std::error_code code;
+  auto rollback = [&staged, failure](const std::filesystem::path& target, const char* detail) {
+    // **先恢复、再拼诊断**：拼字符串要分配内存，若在这里抛 bad_alloc，恢复循环一次都不会
+    // 执行——旧产物就永远留在备份路径上，而命令只报一个"内存不足"。恢复阶段只用索引记录
+    // 失败位置（不分配），消息在最后一次性构造，构造失败就退化成静态文本。
+    std::size_t first_restore_failure = staged.size();
+    std::size_t first_remove_failure = staged.size();
+    for (std::size_t index = 0; index < staged.size(); ++index) {
+      const Staged& item = staged[index];
+      std::error_code cleanup;
+      if (item.had_target) {
+        std::filesystem::rename(item.backup, item.target, cleanup);
+        if (cleanup && first_restore_failure == staged.size()) first_restore_failure = index;
+      } else if (item.committed) {
+        std::filesystem::remove(item.target, cleanup);
+        if (cleanup && first_remove_failure == staged.size()) first_remove_failure = index;
+      }
+      discard_staged(item);
+    }
+    std::string message;
+    try {
+      message = target.string() + ": " + detail;
+      if (first_restore_failure < staged.size()) {
+        message += "；无法恢复 " + staged[first_restore_failure].target.string() + "，备份保留在 "
+            + staged[first_restore_failure].backup.string();
+      }
+      if (first_remove_failure < staged.size()) {
+        message += "；无法移除新目标 " + staged[first_remove_failure].target.string();
+      }
+    } catch (...) {
+      message = target.string() + ": " + detail + "；回滚已完成，但诊断文本分配失败";
+    }
+    *failure = std::move(message);  // 移动赋值不分配，不会再抛
+    return false;
+  };
+  // 目标已存在且是**目录**时必须在动任何东西之前拒绝：exists() 对目录也为真，
+  // 否则下一步会把目录改名成备份，再在原路径写一个文件——把用户的目录换成 PNG。
+  for (const Staged& item : staged) {
+    if (std::filesystem::is_directory(item.target, code) && !code) {
+      return rollback(item.target, "目标是一个目录");
+    }
+    code.clear();
+  }
+  // 备份路径**先全部算好**再动任何目标：拼接这些字符串要分配内存，若在第一个目标已经
+  // 被移走之后才抛 bad_alloc，就再没有任何代码能把它们恢复原位（旧实现正是如此）。
+  // 名字还要**独占预留**：上次运行留下的同名备份（操作系统复用 PID 后 unique_suffix 会
+  // 撞上）不能被随后的 rename 覆盖掉——那是唯一一份还能恢复的文件。预留成功后立刻删掉
+  // 占位，紧接着 rename 进来；名字在预留时已被证明空闲，且含 pid+计数器，窗口极小。
+  for (Staged& item : staged) {
+    bool reserved = false;
+    for (int attempt = 0; attempt < 8 && !reserved; ++attempt) {
+      item.backup = item.target.string() + ".texel-bak." + unique_suffix();
+      std::FILE* probe = nullptr;
+      if (!create_exclusive(item.backup.string(), &probe)) {
+        continue;
+      }
+      std::fclose(probe);
+      std::error_code ignore;
+      std::filesystem::remove(item.backup, ignore);
+      reserved = true;
+    }
+    if (!reserved) {
+      return rollback(item.target, "无法预留备份文件名");
+    }
+  }
+  const std::filesystem::path* current = nullptr;
+  try {
+    for (Staged& item : staged) {
+      current = &item.target;
+      const auto status = std::filesystem::symlink_status(item.target, code);
+      if (code && status.type() != std::filesystem::file_type::not_found) {
+        return rollback(item.target, "无法检查旧目标");
+      }
+      if (std::filesystem::exists(status)) {
+        std::filesystem::rename(item.target, item.backup, code);
+        if (code) {
+          return rollback(item.target, "无法备份旧目标");
+        }
+        item.had_target = true;
+      }
+      code.clear();
+    }
+    for (Staged& item : staged) {
+      current = &item.target;
+      std::filesystem::rename(item.temp, item.target, code);
+      if (code) {
+        return rollback(item.target, "无法替换目标");
+      }
+      item.committed = true;
+    }
+  } catch (const std::bad_alloc&) {
+    // 尽力回滚：回滚本身也可能再抛（它要拼失败文本），那种情况交给 main 的兜底报告。
+    try {
+      if (current != nullptr) {
+        rollback(*current, "提交阶段内存不足");
+      }
+    } catch (...) {
+    }
+    throw;
+  }
+  for (Staged& item : staged) {
+    if (item.had_target) {
+      std::error_code ignored;
+      std::filesystem::remove(item.backup, ignored);
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+// 单文件发布用**一次**原子替换，而不是"把旧的挪走再装新的"：后者两次 rename 之间
+// 目标路径是不存在的，读侧会看到文件消失，进程若在中间退出则旧文件只剩备份路径。
+#ifdef _WIN32
+bool replace_file(const std::filesystem::path& from, const std::filesystem::path& to,
+                  std::string* why) {
+  if (MoveFileExW(from.wstring().c_str(), to.wstring().c_str(),
+                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    return true;
+  }
+  *why = "替换失败: GetLastError=" + std::to_string(static_cast<unsigned long>(GetLastError()));
+  return false;
+}
+#else
+bool replace_file(const std::filesystem::path& from, const std::filesystem::path& to,
+                  std::string* why) {
+  if (::rename(from.c_str(), to.c_str()) == 0) {
+    return true;
+  }
+  *why = std::string("替换失败: ") + std::strerror(errno);
+  return false;
+}
+#endif
+
+// 内部后缀：PublishLock 的 `<目标>.texel-lock`、暂存的 `.texel-tmp.<pid>-<n>`、
+// 备份的 `.texel-bak.<n>`。业务输出命中任何一个都会与内部文件互踩（见调用处的注释）。
+bool uses_internal_namespace(const std::string& path) {
+  // 锁文件是**追加**在目标后面（<目标>.texel-lock），暂存与备份则是夹在中间的
+  // （<目标>.texel-tmp.<pid>-<n>、<目标>.texel-bak.<n>）——后者后面还有编号，按"结尾匹配"
+  // 永远不命中，所以统一按**子串**判定：这些标记只由本工具产生。
+  static const char* const kReserved[] = {".texel-lock", ".texel-tmp.", ".texel-bak."};
+  for (const char* marker : kReserved) {
+    if (path.find(marker) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool write_file_atomically(const std::filesystem::path& path, const std::string& bytes,
+                           std::string* failure) {
+  Staged staged;
+  if (!stage_file(path, bytes, &staged, failure)) {
+    return false;
+  }
+  std::string why;
+  if (!replace_file(staged.temp, path, &why)) {
+    *failure = path.string() + ": " + why;
+    discard_staged(staged);
+    return false;
+  }
+  return true;
+}
+
+// 清单的两条出口：写文件，或 '-' 打到 stdout（Main.java:1186-1192 的同一分支）。
+// 空 deps 表示调用方没要清单，直接成功。
+int publish_manifest(const std::string& deps, const std::string& manifest, std::string* failure) {
+  if (deps.empty()) {
+    return 0;
+  }
+  if (deps == "-") {
+    const std::size_t written = std::fwrite(manifest.data(), 1, manifest.size(), stdout);
+    const bool flushed = std::fflush(stdout) == 0;
+    if (written != manifest.size() || !flushed) {
+      return io_failure("CLI003", "stdout: 清单写入不完整");
+    }
+    return 0;
+  }
+  if (!write_file_atomically(deps, manifest, failure)) {
+    return io_failure("CLI003", *failure);
+  }
+  return 0;
+}
+struct Options {
+  std::string mode;
+  std::string entry;
+  std::string asset_root;
+  std::string out;
+  std::string deps;
+};
+
+}  // namespace
+
+int run_main(int argc, char** argv) {
+  std::vector<std::string> args(argv + 1, argv + argc);
+  if (!args.empty() && args[0] == "capabilities") {
+    if (args.size() == 2 && args[1] == "--json") {
+      const std::string json = texel::capabilities_json();
+      std::fwrite(json.data(), 1, json.size(), stdout);
+      return 0;
+    }
+    return usage("capabilities 只接受 --json");
+  }
+  if (!args.empty() && (args[0] == "--help" || args[0] == "-h")) {
+    const std::string text = usage_text();
+    const std::size_t written = std::fwrite(text.data(), 1, text.size(), stdout);
+    const bool flushed = std::fflush(stdout) == 0;
+    if (written != text.size() || !flushed) {
+      return io_failure("CLI003", "stdout: 帮助文本写入不完整");
+    }
+    return 0;
+  }
+  if (args.empty()) {
+    return usage("缺少子命令");
+  }
+
+  Options options;
+  options.mode = args[0];
+  if (options.mode != "compile" && options.mode != "check") {
+    return usage("未知子命令 " + options.mode);
+  }
+  std::map<std::string, std::string> binds;
+  for (std::size_t i = 1; i < args.size(); ++i) {
+    const std::string& argument = args[i];
+    const bool has_value = i + 1 < args.size();
+    if (argument == "--asset-root" || argument == "--deps" || argument == "-o" || argument == "--out"
+        || argument == "--bind") {
+      if (!has_value) {
+        return usage(argument + " 缺少参数");
+      }
+      const std::string value = args[++i];
+      if (argument == "--asset-root") {
+        options.asset_root = value;
+      } else if (argument == "--deps") {
+        options.deps = value;
+      } else if (argument == "-o" || argument == "--out") {
+        if (!options.out.empty()) {
+          return usage("只能给出一个输出参数（-o / --out）");
+        }
+        options.out = value;
+      }
+      if (argument == "--bind") {
+        const std::size_t equals = value.find('=');
+        // 与 Main.java:1058-1063 一致：缺 '=' 或 '=' 在首位都是用法错误，不能把空名塞进绑定表
+        //（那样它会被当成"未声明参数"，报出与用法无关的 PXL012）。
+        if (equals == std::string::npos || equals == 0) {
+          return usage("--bind 需要 name=value，收到 " + value);
+        }
+        // 与 Main.java:1063 一致：裸文本入 map，同名后者覆盖前者。
+        binds[value.substr(0, equals)] = value.substr(equals + 1);
+      }
+      continue;
+    }
+    if (!argument.empty() && argument[0] == '-') {
+      return usage("未知选项 " + argument);
+    }
+    if (!options.entry.empty()) {
+      return usage("一次调用只接受一个入口（PRD §17.1）");
+    }
+    options.entry = argument;
+  }
+  if (options.entry.empty()) {
+    return usage(options.mode + " 需要入口的逻辑路径");
+  }
+  if (options.asset_root.empty()) {
+    return usage(options.mode + " 需要 --asset-root");
+  }
+  if (options.mode == "check" && !options.out.empty()) {
+    return usage("check 不接受输出路径");
+  }
+  if (options.mode == "compile" && options.out.empty()) {
+    return usage("compile 需要一个显式 -o 输出路径");
+  }
+
+  // 三相位编译（Extension §9/§10）：依赖图、会话预算与光栅化都在 core/session 里，入口也由它
+  // 经 resolver 读入——这样「声明 pxl、实际是 PNG」这类类型不符才能先于 JSON 解析报出。
+  texel::Compiled compiled;
+  try {
+    const texel::FileResolver resolver = texel::FileResolver::rooted_at(options.asset_root);
+    compiled = texel::session_compile(options.entry, resolver, binds);
+  } catch (const texel::PxlException& error) {
+    return format_failure(error.error);
+  } catch (const texel::IoException& error) {
+    return io_failure("CLI001", error.detail);
+  }
+  // check 也要走完整编码（Main.java:1173）：只渲染不编码时，编码器的失败对 check 不可见。
+  // 清单在编码**之后**才发布：先写清单再编码，编码阶段失败会留下「命令失败、清单却是新的」。
+  std::string failure;
+  // 编码与清单都要分配内存，而它们发生在任何写盘之前：这里失败必须当场以 CLI001 报出，
+  // 不能让 std::bad_alloc 穿过 main。规范 Extension §10.2.1 要求「以受控方式报告」。
+  std::string png;
+  std::string manifest;
+  try {
+    png = texel::encode_png(compiled.raster.width, compiled.raster.height,
+                            compiled.raster.rgba.data());
+    manifest =
+        options.deps.empty() ? std::string() : texel::format_manifest(compiled.dependencies);
+  } catch (const std::bad_alloc&) {
+    return io_failure("CLI001", "内存不足：PNG 编码或清单格式化失败");
+  }
+
+  // 三个输出冲突必须在**写任何文件之前**判掉（Java Main.java:1130-1162 的同一条判据）：
+  // 覆盖入口或依赖会把源文件顶掉却仍报成功；输出与清单同路径会互相覆盖。
+  const std::filesystem::path root(options.asset_root);
+  const bool writes_manifest = !options.deps.empty() && options.deps != "-";
+  // 内部命名空间（锁、暂存、备份）不能被业务输出占用：B 用 -o out.png.texel-lock 就能把
+  // A 正在持有的锁文件替换掉——POSIX 上 A 的锁绑在旧 inode，C 随后锁住新 inode，两个发布
+  // 同时进行，留下「C 的 PNG + A 的清单」。所以业务目标一律禁止落在这些后缀上。
+  if (options.mode != "check") {
+    if (uses_internal_namespace(options.out)) {
+      return usage("输出路径占用了内部文件的命名空间: " + options.out);
+    }
+    if (writes_manifest && uses_internal_namespace(options.deps)) {
+      return usage("--deps 路径占用了内部文件的命名空间: " + options.deps);
+    }
+  }
+  // 目标已存在且是目录：Java 在 Main.java:182-186 就按用法错误（exit 2）拒掉，
+  // 不能等到 commit 阶段——那时目录会被改名成备份，用户看到的是 I/O 失败。
+  // 不存在的目标可以新建；其他查询失败必须在暂存前报告，不能当作「不是目录」。
+  std::error_code probe_code;
+  if (options.mode != "check") {
+    const auto status = std::filesystem::symlink_status(options.out, probe_code);
+    if (!probe_code && std::filesystem::exists(status)) {
+      const auto kind = std::filesystem::status(options.out, probe_code).type();
+      if (!probe_code && kind == std::filesystem::file_type::directory) {
+        // 目录保留专门的消息：那是早期就有的判据，测试与文档都按它写。
+        return usage("输出路径是一个目录: " + options.out);
+      }
+      if (!probe_code && kind != std::filesystem::file_type::regular) {
+        // 其余变动目标（FIFO、设备、套接字）：Java 同样拒绝（Main.java:426-429）。
+        // 放行的话提交阶段会把它改名成备份、装上 PNG、再删备份——原 FIFO 就此消失。
+        return usage("输出路径是已存在的非常规文件: " + options.out);
+      }
+    }
+    if (probe_code && probe_code != std::errc::no_such_file_or_directory) {
+      return io_failure("CLI003", options.out + ": 无法查询目标");
+    }
+  }
+  if (probe_code && probe_code != std::errc::no_such_file_or_directory) {
+    return io_failure("CLI003", options.out + ": 无法查询目标");
+  }
+  probe_code.clear();
+  if (writes_manifest) {
+    const auto status = std::filesystem::symlink_status(options.deps, probe_code);
+    if (!probe_code && std::filesystem::exists(status)) {
+      const auto kind = std::filesystem::status(options.deps, probe_code).type();
+      if (!probe_code && kind == std::filesystem::file_type::directory) {
+        return usage("--deps 路径是一个目录: " + options.deps);
+      }
+      if (!probe_code && kind != std::filesystem::file_type::regular) {
+        return usage("--deps 路径是已存在的非常规文件: " + options.deps);
+      }
+    }
+  }
+  if (probe_code && probe_code != std::errc::no_such_file_or_directory) {
+    return io_failure("CLI003", options.deps + ": 无法查询目标");
+  }
+  if (writes_manifest) {
+    const std::string clash =
+        conflicting_source(options.deps, root, compiled.dependencies, options.entry);
+    if (!clash.empty()) {
+      return usage("CLI002: --deps 路径与源文件相同: " + options.deps + "（" + clash + "）");
+    }
+  }
+  if (options.mode != "check") {
+    const std::string clash =
+        conflicting_source(options.out, root, compiled.dependencies, options.entry);
+    if (!clash.empty()) {
+      return usage("CLI002: 输出路径与源文件相同: " + options.out + "（" + clash + "）");
+    }
+    if (writes_manifest && same_target(options.out, options.deps)) {
+      return usage("CLI002: 输出与清单指向同一路径: " + options.out);
+    }
+    // 清单路径不能落在**内部锁文件**上，理由是路径本身，不是内容：
+    //   Windows —— 句柄以 dwShareMode=0 打开，而 commit 阶段要把清单 rename 到该路径，
+    //              共享模式禁止这种替换，rename 必然失败；
+    //   POSIX   —— rename 会**替换 inode**，我们持有的 fd 指向旧 inode，之后另一个进程
+    //              加锁落在新 inode 上，互斥从那一刻起真的失效。
+    if (writes_manifest && comparable(options.deps) == comparable(options.out + ".texel-lock")) {
+      return usage("CLI002: 清单路径与内部锁文件相同: " + options.deps);
+    }
+  }
+  if (options.mode == "check") {
+    // check 不产出 PNG，清单就是它唯一的产物（集成层靠 check --deps 收集依赖）。
+    return publish_manifest(options.deps, manifest, &failure);
+  }
+  // PNG 与清单**一组提交**：先各自 stage，再一起 commit。分开做的话，清单写失败会在
+  // 磁盘上留下「新 PNG + 旧清单」，而调用方只看到一个退出码 4。
+  // 锁必须覆盖"两个目标都提交完"这一段；提前拿、commit 之后自然析构释放。
+  PublishLock publish_lock;
+  if (!publish_lock.acquire(options.out, &failure)) {
+    return io_failure("CLI003", failure);
+  }
+  std::vector<Staged> staged;
+  // 兜底清理：暂存文件一旦写盘，任何抛出（例如给备份路径分配内存时 bad_alloc）都会跳过
+  // 下面逐个 return 的清理。作用域守卫在"未全部提交"时删掉所有暂存文件。
+  bool all_committed = false;
+  struct StagedCleanup {
+    std::vector<Staged>& items;
+    bool& committed;
+    ~StagedCleanup() {
+      if (committed) return;
+      for (const Staged& item : items) discard_staged(item);
+    }
+  } cleanup{staged, all_committed};
+  staged.resize(writes_manifest ? 2 : 1);
+  if (!stage_file(options.out, png, &staged[0], &failure)) {
+    return io_failure("CLI003", failure);
+  }
+  if (writes_manifest && !stage_file(options.deps, manifest, &staged[1], &failure)) {
+    return io_failure("CLI003", failure);
+  }
+  if (!writes_manifest) {
+    // 只有一个 PNG：一次原子替换即可。双阶段提交会先把旧 PNG 挪到备份再装新的，
+    // 两步之间读侧看不到文件，进程此时退出还会把旧 PNG 留在备份路径。
+    std::string why;
+    if (!replace_file(staged[0].temp, options.out, &why)) {
+      return io_failure("CLI003", options.out + ": " + why);
+    }
+    all_committed = true;
+    // 单文件路径不等于没有清单：--deps - 要把清单写到 stdout（writes_manifest 为 false
+    // 只表示「不写清单文件」）。漏掉这一句会让命令返回 0 却什么都不输出。
+    return publish_manifest(options.deps, manifest, &failure);
+  }
+  if (!commit_staged(staged, &failure)) {
+    return io_failure("CLI003", failure);
+  }
+  all_committed = true;
+  return options.deps == "-" ? publish_manifest(options.deps, manifest, &failure) : 0;
+}
+
+int main(int argc, char** argv) {
+#ifdef _WIN32
+  // stdout/stderr 必须是**二进制**模式：Windows 文本模式会把 '\n' 翻成 CRLF，而 Java CLI
+  // 与 texel_capabilities_json() 都只写 '\n'。翻了之后 `--deps -` 与 capabilities 的字节
+  // 就不一致，与 Java CLI 的逐字节差分也会在 Windows 上假红。
+  _setmode(_fileno(stdout), _O_BINARY);
+  _setmode(_fileno(stderr), _O_BINARY);
+#endif
+  // 最外层兜底：发布阶段的 bad_alloc（备份路径、暂存表、清单缓冲）不该让进程异常终止。
+  // 规范 Extension §10.2.1 要求以受控方式报告内存不足，所以这里只写静态文本、不分配。
+  try {
+    return run_main(argc, argv);
+  } catch (const std::bad_alloc&) {
+    std::fputs("texel-compiler-cpp: CLI001: 内存不足\n", stderr);
+    return 4;
+  } catch (...) {
+    std::fputs("texel-compiler-cpp: CLI001: 未预期的内部失败\n", stderr);
+    return 4;
+  }
+}

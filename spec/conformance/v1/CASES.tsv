@@ -11,6 +11,7 @@ negative/neg-path-escape-root	negative	path	entry.pxl,error	asset 未被 stamp �
 negative/neg-path-uppercase	negative	path	entry.pxl,error	磁盘上确有 parts/Blade.pxl,故缺陷不可能是 MISSING	PXL008:v1§7 大写非法且不自动转小写;阶段 R1
 negative/neg-path-case-mismatch	negative	path	entry.pxl,error	spelling.tsv 声明实际拼写;asset 被 stamp 选中才会解析	PXL008:v1§8.2 CASE_MISMATCH + v1§13.3.2 拼写载体;阶段 R2
 negative/neg-dependency-missing-png	negative	dependency	entry.pxl,error	asset 必须被 stamp 选中,否则 PXL009 不会发生	PXL009:v1§8.2 MISSING;v1§9.1 读取按选择;阶段 R2
+negative/neg-png-asset-crc	negative	png	entry.pxl,error	引用的 PNG 资产 IDAT CRC 被破坏：逐块校验失败应按 PXL006 拒绝整份资产。	PXL006:契约 6 要求每个 chunk 的 CRC 都校验;C++ 侧门禁覆盖
 negative/neg-png-asset-not-png	negative	png	entry.pxl,error	素材字节不是 PNG(无签名);必须被 stamp 选中才会读	PXL009:v1§11.1 声明 kind 与实际字节不符;v1§8.3 边界;阶段 R2
 negative/neg-png-asset-structure-invalid	negative	png	entry.pxl,error	素材=签名+IHDR(33 字节),无 IDAT/IEND;读头部合法、解码缺 IEND	PXL006:v1§11.1 有签名但结构非法;v0 §8.5 缺 IEND;阶段 R2
 negative/neg-cycle-self	negative	cycle	entry.pxl,error	自引用同时使深度无限;本条钉 R3 先于 R4	PXL010:v1§9.2 循环检测;阶段 R3 先于 R4
@@ -138,3 +139,7 @@ negative/neg-literal-mirror-flip-plus-malformed-assets-control	negative	params	e
 negative/neg-undeclared-reference-before-explicit-null-assets	negative	params	entry.pxl,error	Undeclared reference before explicit null assets	PXL012:Stage P must complete before structure validation, including the early explicit-
 negative/neg-valid-reference-plus-explicit-null-assets-control	negative	params	entry.pxl,error	Valid reference plus explicit null assets control	PXL001:A successful parameter phase leaves null assets as a structural error.
 negative/neg-version-in-domain-unsupported	negative	version	entry.pxl,error	version 2 is inside the dispatch domain 0..65535 but unsupported: version dispatch must reject it before any field validation.	PXL007:v1§2 dispatch domain - out-of-domain is PXL001, in-domain-unsupported is PXL007.
+negative/neg-declaration-count-vs-bad-encoding	negative	params	entry.pxl,error	257 个 params 声明 + encoding=zzz：阶段 4 的 PXL003 先于阶段 6 的声明数上限，锁住「encoding 让路」规则。	PXL003:Extension §10.1 声明数上限属阶段 6;阶段 4 先报
+negative/neg-declaration-count-vs-undefined-member	negative	params	entry.pxl,error	257 个 params 声明 + 未定义顶层成员：阶段 3 的结构错先于阶段 6 的声明数上限。	PXL001:Extension §10.1 声明数上限属阶段 6;阶段 3 先报(issue #37)`n
+negative/neg-declaration-count-vs-op-member	negative	params	entry.pxl,error	257 个 params 声明 + fill op 的多余成员：阶段 3 的结构错应当先于阶段 6 的声明数上限。	PXL001:Extension §10.1 声明数上限属于阶段 6;阶段 3 先报(issue #37)
+negative/neg-declaration-count-vs-token	negative	params	entry.pxl,error	257 个 params 声明 + grid 行里的非法 token：阶段 5 的 token 检查应当先于阶段 6 的声明数上限。	PXL001:Extension §10.1 声明数上限属于阶段 6;阶段 5 先报(issue #37)

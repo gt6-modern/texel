@@ -1,0 +1,147 @@
+#include <cstdint>
+#include <cstdio>
+#include <string>
+
+#include "cli/capabilities.h"
+#include "core/error.h"
+#include "core/json.h"
+#include "core/num.h"
+#include "core/text.h"
+#include "texel.h"
+
+namespace {
+
+int failures = 0;
+
+void check(bool condition, const std::string& name) {
+  if (!condition) {
+    std::fprintf(stderr, "FAIL %s\n", name.c_str());
+    ++failures;
+  }
+}
+
+void check_equal(const std::string& actual, const std::string& want, const std::string& name) {
+  if (actual != want) {
+    std::fprintf(stderr, "FAIL %s\n  want: %s\n  got : %s\n", name.c_str(), want.c_str(),
+                 actual.c_str());
+    ++failures;
+  }
+}
+
+// 返回 "CODE|detail"；没有抛出时返回 "<none>"。
+std::string json_failure(const std::string& document) {
+  try {
+    texel::parse_json(document);
+  } catch (const texel::PxlException& failure) {
+    return failure.error.code + "|" + failure.error.detail;
+  }
+  return "<none>";
+}
+
+bool contains(const std::string& haystack, const std::string& needle) {
+  return haystack.find(needle) != std::string::npos;
+}
+}  // namespace
+
+int main() {
+  using texel::JsonKind;
+
+  // --- JSON 接受集 ---
+  check(texel::parse_json("{}").is_object(), "json: empty object");
+  check(texel::parse_json("{\r\n\t\"a\" : 1 \r\n}").is_object(), "json: CRLF and tabs");
+  check(texel::parse_json("\xEF\xBB\xBF{\"a\":1}").is_object(), "json: BOM stripped");
+  check(texel::parse_json("[]").is_array(), "json: empty array");
+  check(texel::parse_json("null").kind == JsonKind::kNull, "json: null");
+  check(texel::parse_json("true").truth, "json: true");
+  check_equal(texel::parse_json("6.5536e4").text, "6.5536e4", "json: number keeps lexeme");
+  check(texel::parse_json("\"\\uD83D\\uDE00\"").text == std::string("\xF0\x9F\x98\x80"),
+        "json: surrogate pair is one code point");
+  check(texel::parse_json("\"-0\"").text == "-0", "json: negative zero string");
+  check(texel::parse_json("{\"a\":1,\"b\":2}").members.size() == 2, "json: member count");
+  check(texel::parse_json("{\"a\":1}").member("a")->text == "1", "json: member lookup");
+
+  // --- JSON 拒绝 ---
+  check(contains(json_failure("{\"a\":1,\"a\":2}"), "同一对象内成员名重复"),
+        "json: duplicate member");
+  check(contains(json_failure("{}{}"), "JSON 之后还有多余内容"), "json: trailing content");
+  check(contains(json_failure("\"\\uDC00\""), "孤立的低代理项"), "json: lone low surrogate");
+  check(contains(json_failure("\"\\uD83D\\u0041\""), "代理对不完整"), "json: broken pair");
+  check(contains(json_failure("\"\\uD83D\""), "高代理项之后缺少低代理项"),
+        "json: high without low");
+  check(contains(json_failure("\"a\x01b\""), "字符串里出现未转义的控制字符"),
+        "json: raw control character");
+  check(contains(json_failure("\"\\x\""), "非法转义"), "json: illegal escape");
+  check(contains(json_failure("\xFF\xFE"), "文本不是合法 UTF-8"), "json: invalid utf-8");
+  check(contains(json_failure("{\"a\" 1}"), "JSON 语法错(偏移 5)"), "json: offset in utf-16 units");
+  check(contains(json_failure("\"\xE4\xBD\xA0\" x"), "JSON 之后还有多余内容"),
+        "json: non-BMP free text tail");
+  {
+    std::string deep(130, '[');
+    deep.append(130, ']');
+    check(contains(json_failure(deep), "JSON 嵌套过深"), "json: depth limit");
+    std::string ok(129, '[');
+    ok.append(129, ']');
+    check(json_failure(ok) == "<none>", "json: depth 129 accepted");
+  }
+
+  // --- 数字域 ---
+  check(texel::analyze_number("1").value == 1, "num: 1");
+  check(texel::analyze_number("-12").value == -12, "num: -12");
+  check(texel::analyze_number("4.0").value == 4, "num: 4.0 integral");
+  check(texel::analyze_number("6.5536e4").value == 65536, "num: 6.5536e4");
+  check(texel::analyze_number("0.000").value == 0, "num: zero with fraction");
+  check(texel::analyze_number("-0").value == 0, "num: negative zero");
+  check(!texel::analyze_number("2.5").integral, "num: 2.5 not integral");
+  check(!texel::analyze_number("1e-1").integral, "num: 0.1 not integral");
+  check(!texel::analyze_number("1.0000000000000001").integral, "num: 1.0000000000000001");
+  check(!texel::analyze_number("65536.0000000000001").integral, "num: 65536.0000000000001");
+  {
+    const texel::NumInfo big = texel::analyze_number("9223372036854775808");
+    check(big.integral && !big.in_range, "num: INT64_MAX+1 out of range");
+  }
+  check(texel::analyze_number("-9223372036854775808").value == INT64_MIN,
+        "num: INT64_MIN representable");
+  check(!texel::analyze_number("1e19").in_range, "num: 1e19 out of range");
+  check(texel::analyze_number("1e18").value == 1000000000000000000LL, "num: 1e18");
+  check(texel::analyze_number("1e999999").integral && !texel::analyze_number("1e999999").in_range,
+        "num: saturating exponent");
+
+  // --- 单行转义 ---
+  check_equal(texel::escape_line("a\x01" "b"), "a\\u0001b", "text: control char escaped");
+  check_equal(texel::escape_line("\x7F"), "\\u007F", "text: DEL escaped");
+  check_equal(texel::escape_line("\xC2\x85"), "\\u0085", "text: NEL escaped");
+  check_equal(texel::escape_line("\xE2\x80\xA8"), "\\u2028", "text: LINE SEPARATOR escaped");
+  check_equal(texel::escape_line("\xE4\xBD\xA0\xE5\xA5\xBD"), "\xE4\xBD\xA0\xE5\xA5\xBD",
+              "text: CJK passthrough");
+
+  // --- 能力档案 ---
+  {
+    const std::string json = texel::capabilities_json();
+    const std::string want =
+        "{\n"
+        "  \"capabilities_version\": 1,\n"
+        "  \"compiler_id\": \"io.github.texel.compiler\",\n"
+        "  \"compiler_version\": \"" TEXEL_VERSION_STRING "\",\n"
+        "  \"conformance_profile\": \"pxl-v1\",\n"
+        "  \"language_versions\": [\n"
+        "    1\n"
+        "  ],\n"
+        "  \"error_code_ranges\": {\n"
+        "    \"1\": {\n"
+        "      \"min\": \"PXL001\",\n"
+        "      \"max\": \"PXL012\"\n"
+        "    }\n"
+        "  },\n"
+        "  \"png_input_profile\": \"pxl-png\"\n"
+        "}\n";
+    check_equal(json, want, "capabilities: exact bytes");
+    check(texel::parse_json(json).is_object(), "capabilities: valid json");
+  }
+
+  if (failures != 0) {
+    std::fprintf(stderr, "%d failure(s)\n", failures);
+    return 1;
+  }
+  std::printf("all checks passed\n");
+  return 0;
+}

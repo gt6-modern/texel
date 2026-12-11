@@ -1,0 +1,107 @@
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
+#include "core/resolver.h"
+
+namespace fs = std::filesystem;
+// 每次运行独占的临时目录名：两个构建目录并行跑同一测试时，一个进程不能删掉
+// 另一个进程正在读取的夹具。
+std::string unique_temp_name(const char* stem) {
+#ifdef _WIN32
+  return std::string(stem) + "." + std::to_string(_getpid());
+#else
+  return std::string(stem) + "." + std::to_string(getpid());
+#endif
+}
+
+
+namespace {
+int g_failures = 0;
+int g_checks = 0;
+void check(bool condition, const std::string& name) {
+  ++g_checks;
+  if (!condition) {
+    std::printf("FAIL %s\n", name.c_str());
+    ++g_failures;
+  }
+}
+void write_file(const fs::path& path, const std::string& bytes) {
+  fs::create_directories(path.parent_path());
+  std::ofstream out(path, std::ios::binary);
+  out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+}  // namespace
+
+int main() {
+  fs::path sandbox = fs::temp_directory_path() / unique_temp_name("texel_resolver_tests");
+  fs::remove_all(sandbox);
+  fs::create_directories(sandbox / "root" / "parts");
+  fs::create_directories(sandbox / "outside");
+  write_file(sandbox / "root" / "parts" / "blade.pxl", "hello");
+  write_file(sandbox / "outside" / "secret.pxl", "secret");
+  // 符号链接在 Windows 上要区分文件/目录（std::filesystem 的 create_symlink 只建文件链接），
+  // 而且没有开发者模式或权限时会抛 filesystem_error——测试不能因此整个 abort（0xC0000409
+  // 什么信息都不给）。跳过时返回 77，由 CMake 的 SKIP_RETURN_CODE 报成 Skipped。
+  bool symlinks = true;
+  try {
+    fs::create_symlink(sandbox / "outside" / "secret.pxl", sandbox / "root" / "link.pxl");
+    fs::create_directory_symlink(sandbox / "outside", sandbox / "root" / "outdir");
+  } catch (const fs::filesystem_error& failure) {
+    symlinks = false;
+    std::printf("SKIP symlink assertions: %s\n", failure.what());
+  }
+
+  texel::FileResolver resolver = texel::FileResolver::rooted_at((sandbox / "root").string());
+
+  auto ok = resolver.resolve("parts/blade.pxl", "");
+  check(ok.status == texel::ResolveStatus::kOk && ok.bytes == "hello", "resolver: exact spelling");
+  check(resolver.resolve("Parts/blade.pxl", "").status == texel::ResolveStatus::kCaseMismatch,
+        "resolver: case mismatch is distinct from missing");
+  check(resolver.resolve("parts/missing.pxl", "").status == texel::ResolveStatus::kMissing,
+        "resolver: missing");
+  check(resolver.resolve("../outside/secret.pxl", "").status == texel::ResolveStatus::kEscape,
+        "resolver: dotdot segment is escape");
+  if (symlinks) {
+    check(resolver.resolve("link.pxl", "").status == texel::ResolveStatus::kEscape,
+          "resolver: symlink out of root is escape");
+    check(resolver.resolve("outdir/secret.pxl", "").status == texel::ResolveStatus::kEscape,
+          "resolver: symlinked directory out of root is escape");
+  }
+
+  // 段级包含：Windows 上大小写不敏感、POSIX 上敏感。真机 Windows 门禁之外，
+  // 这条双断言是唯一能证明「平台差异被表达出来」的地方。
+  check(texel::path_within("/root/a/b", "/root", false), "path_within: posix segment prefix");
+  check(!texel::path_within("/root/bc", "/root/a", false), "path_within: no string prefix confusion");
+  check(!texel::path_within("/ROOT/a", "/root", false), "path_within: posix is case sensitive");
+  check(texel::path_within("/ROOT/a", "/root", true), "path_within: windows is case insensitive");
+  check(!texel::path_within("/root", "/ROOT/a", true), "path_within: a shorter candidate is not contained");
+  check(!texel::path_within("/other/a", "/root", true), "path_within: outside stays outside");
+  check(texel::path_within("/root", "/root", true), "path_within: root contains itself");
+
+  bool threw = false;
+  try {
+    texel::FileResolver::rooted_at((sandbox / "not-a-root").string());
+  } catch (const texel::IoException&) {
+    threw = true;
+  }
+  check(threw, "resolver: non-directory root is host io failure");
+
+  fs::remove_all(sandbox);
+  if (g_failures != 0) {
+    std::printf("%d resolver checks failed\n", g_failures);
+    return 1;
+  }
+  if (!symlinks) {
+    std::printf("resolver_tests: %d checks OK, symlink assertions SKIPPED (需要符号链接权限)\n", g_checks);
+    return 77;
+  }
+  std::printf("resolver_tests: OK\n");
+  return 0;
+}

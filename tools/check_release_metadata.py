@@ -48,6 +48,12 @@ SURFACES = (
      r'^COMPILER_VERSION = "([^"]+)"$'),
     ("java capability", "compiler/java/cli/src/main/java/io/github/texel/cli/Capabilities.java",
      r'compiler_version\\": \\"([^\\]+)\\"'),
+    ("cpp cmake project", "compiler/cpp/CMakeLists.txt",
+     r'^project\(texel_cpp VERSION ([0-9.]+) LANGUAGES CXX C\)$'),
+    ("cpp capability", "compiler/cpp/src/cli/capabilities.cpp",
+     r'compiler_version\\": \\"([^\\]+)\\"'),
+    ("cpp abi version", "compiler/cpp/include/texel.h",
+     r'^#define TEXEL_VERSION_STRING "([^"]+)"$'),
 )
 
 

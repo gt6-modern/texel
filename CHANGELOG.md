@@ -6,6 +6,17 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 ## [Unreleased]
 
 ### Added
+- `compiler/cpp/`: a third independent implementation — a C++17 compiler, an `extern "C"` ABI
+  (`compiler/cpp/include/texel.h`) and a CLI — written entirely in-tree with no third-party
+  source: the PNG codec (inflate, fixed-Huffman deflate, CRC), the JSON reader and SHA-256 are
+  hand-written. It exists so an Unreal or Unity build machine needs neither a JVM nor a Python
+  interpreter: the CLI serves each engine's pre-build step and the library serves in-process
+  callers through the C ABI. Two gates back it: `compiler/cpp/tools/conformance.py` classifies
+  every corpus directory by its artifacts (902 compile targets; the 50 importer-only
+  directories are skipped explicitly; only directories holding an `expected.*` oracle count as
+  targets, which is what keeps a silently un-run case from reading as a pass) and
+  `compiler/cpp/tools/determinism.py` proves two runs
+  produce byte-identical output. `AGENTS.md` contract 7 now covers C++ as well.
 - `expected.error_detail`: an optional negative-case file (Core §13.1, §13.2c; Extension §13.3.4)
   holding one substring per line. When present, a failing implementation must match at least one
   line, so "rejected with the right code for the wrong reason" no longer passes. Applied to the

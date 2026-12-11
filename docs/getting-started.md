@@ -5,4 +5,27 @@ Install the two Python tools with `python -m pip install texel-importer texel-co
 
 The Java CLI is distributed in GitHub Releases. Extract it and run `bin/texel-compiler capabilities --json` to inspect its supported profile. Libraries may depend on `io.github.gt6-modern:texel-core:0.1.0`; the command-line application is `io.github.gt6-modern:texel-cli:0.1.0`.
 
-PXL paths are logical, slash-separated paths below an explicit asset root. Use `--deps dependencies.tsv` to write the deterministic dependency manifest used by incremental builds. See [architecture](architecture.md) and the [normative specification](../spec/PXL.md).
+## Engine build chains (Unreal, Unity)
+
+`compiler/cpp/` builds a CLI, a static library and a C ABI shared library (`texel_c.dll` / `libtexel_c.so`). An engine build machine needs neither a JVM nor a Python interpreter; on Windows the MSVC build still links the MSVC/UCRT runtime, which every UE and Unity installation already has.
+
+Verified on Linux (gcc) and Windows (MSVC 19.x). macOS is untested — treat it as unsupported until someone runs the gates there.
+
+```console
+cmake -S compiler/cpp -B build/cpp && cmake --build build/cpp
+build/cpp/texel-compiler-cpp capabilities --json
+build/cpp/texel-compiler-cpp compile ui/panel.pxl --asset-root assets -o build/panel.png --deps build/panel.deps.tsv
+```
+
+With the Visual Studio generator (the MSVC default) every artifact lands in a per-configuration
+subdirectory and `ctest` needs `-C`: use `build/cpp/Release/texel-compiler-cpp.exe` and
+`ctest --test-dir build/cpp -C Release`.
+
+The command surface and exit codes match the Java CLI: `0` success, `2` usage, `3` PXL error, `4` host I/O failure. Feed the manifest to your build graph so an unchanged `.pxl` and its dependencies skip recompilation.
+
+**Unreal.** Run the CLI from a pre-build step (UAT/premake `Target.cs` hook or your own commandlet) and let the editor import the generated PNG from `Content/`. The library links statically if you would rather compile in-process: `texel_compile` returns RGBA8 plus the manifest, and `texel_result_free` releases it.
+
+**Unity.** Run the CLI from `IPreprocessBuildWithReport` or an `AssetPostprocessor`, and let the importer treat the generated PNG as any other sprite. For in-process use, P/Invoke the C ABI in `include/texel.h`: supply a `texel_read_asset_fn` that maps logical paths under your `Assets/` root, and keep the returned buffer alive until the call returns. Report `TEXEL_ASSET_CASE_MISMATCH` separately from `TEXEL_ASSET_MISSING` — the first is a spelling bug (`PXL008`), the second a missing dependency (`PXL009`).
+
+Neither engine gets a second PXL implementation: the adapter maps targets, paths and outputs, and the compiler owns every pixel rule. See [`integrations/README.md`](../integrations/README.md).
+PXL paths are logical, slash-separated paths below an explicit asset root. Use `--deps dependencies.tsv` to write the deterministic dependency manifest used for incremental builds. See [architecture](architecture.md) and the [normative specification](../spec/PXL.md).

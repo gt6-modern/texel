@@ -57,7 +57,7 @@ The canvas is row-major RGBA8. Layers render in listed order. Each layer has a u
 
 The eight operations are `fill`, `rect`, `pixel`, `line`, `grid`, `mirror`, `erase`, and `stamp`. Operations write whole pixels only and never anti-alias. `rect` uses half-open bounds. `line` is the specified inclusive integer Bresenham walk. Drawing is clipped to the canvas; clipping must not overflow. `mirror` reads a snapshot of already rendered content so overlapping source and destination are deterministic. `erase` writes transparent RGBA. `stamp` copies an internal sprite or an Extension asset, with the declared flips and clipping.
 
-Unknown operations are `PXL004`. Invalid tokens or palette slots are `PXL005`. Structural errors are `PXL001`; numeric/resource bounds use `PXL002` or `PXL003` according to the normative phase table.
+Unknown operations are `PXL004`. Invalid tokens or palette slots are `PXL005`. Structural errors are `PXL001`; numeric/resource bounds use `PXL002` or `PXL003` according to the normative phase table. The per-document declaration counts of Extension §10.1 are document-level numeric bounds and are therefore phase 6, after structure (phase 3) and the `encoding` value (phase 4).
 
 ## Core §4 Integer blending and transparency
 
@@ -107,7 +107,7 @@ Logical paths are relative, slash-separated, lowercase portable paths. Empty seg
 
 ## Extension §8 Asset root and resolver
 
-Compilation receives one entry logical path, one explicit asset resolver/root, and entry bindings. Resolver results distinguish `OK`, `MISSING`, `CASE_MISMATCH`, and `ESCAPE`. Host I/O failures are not language-format errors and are mapped to stable CLI errors. The filesystem resolver must prevent symlink, junction, hardlink, case-folding, and canonical-path escapes without relying on directory traversal order.
+Compilation receives one entry logical path, one explicit asset resolver/root, and entry bindings. Resolver results distinguish `OK`, `MISSING`, `CASE_MISMATCH`, and `ESCAPE`. Host I/O failures are not language-format errors and are mapped to stable CLI errors. The filesystem resolver must prevent symlink, junction, and other reparse-point escapes, and must still spell-check every logical path segment on a case-insensitive filesystem, without relying on directory traversal order. Hardlinks are deliberately outside this rule: they do not create a path divergence, so a containment test cannot see them (see the normative text for the same statement).
 
 ## Extension §9 Dependency graph and manifest
 

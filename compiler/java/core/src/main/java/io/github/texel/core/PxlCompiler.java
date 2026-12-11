@@ -471,14 +471,12 @@ public final class PxlCompiler {
                     : Params.bind(declarations, bindings);
                 Params.validateSymbolValues(canonical, declarations,
                         root.members.get("assets"), root.members.get("sprites"));
-                // 声明数上限属于文档级数值域（阶段表第 7 行）：要在 encoding（第 5 行）之后、
-                // op 名（第 9 行）之前报。encoding 非法时交给 Validator 报 PXL003；否则这里先报
-                // PXL002，避免被阶段 9 的 PXL004 抢先（发布态复核 F2）。
-                if (validEncoding(root)) {
-                    Params.validateDeclarationCounts(root);
-                }
                 Json.Value concrete = Params.substitute(root, canonical, declarations, forwarded);
-                doc = Validator.validate(raw, concrete, true, logicalPath);
+                // 声明数上限属于阶段 6，必须排在阶段 3（结构）与阶段 4（encoding 取值）之后：
+                // 在这里提前判会让「257 个 params + 未定义顶层字段」报 PXL002 而不是 PXL001。
+                // 所以把它交给 Validator 在正确阶段执行，并把**替换前**的 root 传进去——
+                // concrete 里已经没有 params 成员，Validator 数不出来。
+                doc = Validator.validate(raw, concrete, true, logicalPath, root);
             } else {
                 throw fail(Codes.PXL007, "不支持的文档版本 " + version + ": " + logicalPath);
             }
