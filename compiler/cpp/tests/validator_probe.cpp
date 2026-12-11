@@ -5,6 +5,7 @@
 
 #include "core/bind.h"
 #include "core/doc.h"
+#include "core/json.h"
 #include "core/error.h"
 #include "core/text.h"
 
@@ -34,11 +35,11 @@ int main(int argc, char** argv) {
     return 2;
   }
   try {
-    // 结构检查（尺寸、format、版本、阶段 P/3…）只允许**占位值**通过：参引保留原样、
-    // slot 暂记 0。因此还要跑一次**完整校验**，否则「没有 params 却用 $n」这种文档会被
-    // 报成 OK——真实编译路径是 PXL012。无参引的合法文档仍然成功。
-    texel::Doc structured = texel::parse_document(bytes);
-    texel::bind_document(bytes.size(), *structured.tree, {}, "");
+    // 直接走**完整绑定**路径（声明 → 绑定 → 替换 → 重校验），不再先单独跑一遍结构校验：
+    // 结构校验允许占位值通过，会把「没有 params 却用 $n」报成 OK；而且它会抢在缺参数的
+    // PXL012 之前报未知成员的 PXL001，首错顺序与编译器不一致。
+    const texel::JsonValue root = texel::parse_json(bytes);
+    texel::bind_document(bytes.size(), root, {}, "");
   } catch (const texel::PxlException& failure) {
     // 诊断必须单行：detail 里可能含用户输入带来的换行或 U+2028/2029，
     // 不转义会让结果变成两行，破坏本探针「一行结果」的输出约定。

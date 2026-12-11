@@ -2,10 +2,25 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "core/resolver.h"
 
 namespace fs = std::filesystem;
+// 每次运行独占的临时目录名：两个构建目录并行跑同一测试时，一个进程不能删掉
+// 另一个进程正在读取的夹具。
+std::string unique_temp_name(const char* stem) {
+#ifdef _WIN32
+  return std::string(stem) + "." + std::to_string(_getpid());
+#else
+  return std::string(stem) + "." + std::to_string(getpid());
+#endif
+}
+
 
 namespace {
 int g_failures = 0;
@@ -25,7 +40,7 @@ void write_file(const fs::path& path, const std::string& bytes) {
 }  // namespace
 
 int main() {
-  fs::path sandbox = fs::temp_directory_path() / "texel_resolver_tests";
+  fs::path sandbox = fs::temp_directory_path() / unique_temp_name("texel_resolver_tests");
   fs::remove_all(sandbox);
   fs::create_directories(sandbox / "root" / "parts");
   fs::create_directories(sandbox / "outside");

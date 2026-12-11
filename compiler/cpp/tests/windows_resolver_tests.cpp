@@ -4,6 +4,7 @@
 // SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE，即使开了开发者模式也会 EPERM；
 // junction 与硬链接在 std::filesystem 里根本没有对应入口。三者都必须走 Win32。
 #include <windows.h>
+#include <process.h>
 
 #include <cstdio>
 #include <filesystem>
@@ -13,6 +14,16 @@
 #include "core/resolver.h"
 
 namespace fs = std::filesystem;
+// 每次运行独占的临时目录名：两个构建目录并行跑同一测试时，一个进程不能删掉
+// 另一个进程正在读取的夹具。
+std::string unique_temp_name(const char* stem) {
+#ifdef _WIN32
+  return std::string(stem) + "." + std::to_string(_getpid());
+#else
+  return std::string(stem) + "." + std::to_string(getpid());
+#endif
+}
+
 
 namespace {
 
@@ -60,7 +71,7 @@ bool make_hardlink(const fs::path& target, const fs::path& link) {
 }  // namespace
 
 int main() {
-  const fs::path sandbox = fs::temp_directory_path() / "texel_windows_resolver_tests";
+  const fs::path sandbox = fs::temp_directory_path() / unique_temp_name("texel_windows_resolver_tests");
   std::error_code ignored;
   fs::remove_all(sandbox, ignored);
   fs::create_directories(sandbox / "root" / "Parts");

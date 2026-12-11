@@ -129,11 +129,20 @@ void test_single_pxl_stamp() {
       {"parts/blade.pxl", child}};
   const Outcome out = run(files);
   check(out.ok, "stamp: 单 pxl 依赖应编译成功");
+  // 失败时 compiled 是空对象：继续读 RGBA 缓冲与清单行只会读到越界内存，断言便失去意义。
+  // 结构合法之前不再求值后续断言。
+  if (!out.ok) {
+    check(false, "stamp: 编译失败时后续断言不再求值");
+    return;
+  }
   check(out.compiled.width == 4 && out.compiled.height == 4, "stamp: 画布尺寸取自入口");
   check(channel(out.compiled.raster, 0, 0, 1) == 0xFF, "stamp: (0,0) 被写入素材颜色");
   check(channel(out.compiled.raster, 2, 2, 3) == 0, "stamp: 素材矩形之外保持透明");
   const std::vector<texel::Dependency>& rows = out.compiled.dependencies;
   check(rows.size() == 2, "manifest: 两行（入口 + 一个依赖）");
+  if (rows.size() < 2) {
+    return;
+  }
   check(rows[0].role == "entry" && rows[0].logical_path == "entry.pxl", "manifest: 入口行在首行");
   check(rows[1].role == "dependency" && rows[1].kind == "pxl"
         && rows[1].logical_path == "parts/blade.pxl", "manifest: 依赖行按逻辑路径");

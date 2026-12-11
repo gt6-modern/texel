@@ -67,7 +67,8 @@ int main() {
         "logical: non-ascii detail");
   check(code_of(std::string(256, 'a'), true) == "PXL008", "logical: segment too long");
   check(code_of(std::string(255, 'a'), true).empty(), "logical: segment at limit");
-  check(code_of("a/../..", true) == "PXL008", "logical: normalized empty is escape");
+  // 用 a/.. 而不是 a/../..：后者会先触发根越界，归一化后为空的拒绝分支就没被覆盖。
+  check(code_of("a/..", true) == "PXL008", "logical: normalized empty is escape");
 
   // syntax_only 不做根逃逸判定：规范 §11.2 的 R1 只查形状。
   check(texel::logical_path_syntax_only("../x.png") == "../x.png", "logical: syntax_only allows dotdot");

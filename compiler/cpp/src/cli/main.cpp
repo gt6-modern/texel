@@ -56,14 +56,17 @@ std::string usage_text() {
 }
 
 // 退出码取自 Main.java：2 用法(CLI002/CLI004)、3 PXL 语义错、4 宿主 I/O(CLI001/CLI003)。
+// 用法错误的文本里可能混入用户输入（未知子命令、未知选项、--bind 的取值），I/O 细节来自
+// 宿主，两者都可能带换行或 U+2028/2029。诊断按行消费，所以这两个边界同样要转义。
 int usage(const std::string& message) {
   const std::string line = message.rfind("CLI00", 0) == 0 ? message : "CLI004: " + message;
-  std::fprintf(stderr, "%s: %s\n", kProgram, line.c_str());
+  std::fprintf(stderr, "%s: %s\n", kProgram, texel::escape_line(line).c_str());
   return 2;
 }
 
 int io_failure(const std::string& code, const std::string& detail) {
-  std::fprintf(stderr, "%s: %s: I/O 失败: %s\n", kProgram, code.c_str(), detail.c_str());
+  std::fprintf(stderr, "%s: %s: I/O 失败: %s\n", kProgram, code.c_str(),
+               texel::escape_line(detail).c_str());
   return 4;
 }
 
