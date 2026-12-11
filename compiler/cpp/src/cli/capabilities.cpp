@@ -5,7 +5,7 @@ namespace texel {
 std::string capabilities_json() {
   return std::string("{\n")
       + "  \"capabilities_version\": 1,\n"
-      + "  \"compiler_id\": \"io.github.texel.compiler.cpp\",\n"
+      + "  \"compiler_id\": \"io.github.texel.compiler\",\n"
       + "  \"compiler_version\": \"0.1.0\",\n"
       + "  \"conformance_profile\": \"pxl-v1\",\n"
       + "  \"language_versions\": [\n"

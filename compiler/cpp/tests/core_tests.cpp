@@ -120,7 +120,7 @@ int main() {
     const std::string want =
         "{\n"
         "  \"capabilities_version\": 1,\n"
-        "  \"compiler_id\": \"io.github.texel.compiler.cpp\",\n"
+        "  \"compiler_id\": \"io.github.texel.compiler\",\n"
         "  \"compiler_version\": \"" TEXEL_VERSION_STRING "\",\n"
         "  \"conformance_profile\": \"pxl-v1\",\n"
         "  \"language_versions\": [\n"

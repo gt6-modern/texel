@@ -287,6 +287,7 @@ std::filesystem::path realish(const std::filesystem::path& path) {
   return code ? base.lexically_normal() : real;
 }
 
+#ifdef _WIN32
 // 简单 Unicode 大小写折叠：只处理有对偶的常见区段（Latin-1 补充、希腊、西里尔、全角）。
 // 其余码点原样返回——比它更精细的等价关系交给文件系统，这里只需要"不比实际更宽松"。
 std::string fold_case(const std::string& unit) {
@@ -314,6 +315,7 @@ std::string fold_case(const std::string& unit) {
   }
   return unit;
 }
+#endif
 
 std::string comparable(const std::filesystem::path& path) {
   std::string text = realish(path).generic_string();
@@ -605,7 +607,11 @@ int run_main(int argc, char** argv) {
   }
   if (!args.empty() && (args[0] == "--help" || args[0] == "-h")) {
     const std::string text = usage_text();
-    std::fwrite(text.data(), 1, text.size(), stdout);
+    const std::size_t written = std::fwrite(text.data(), 1, text.size(), stdout);
+    const bool flushed = std::fflush(stdout) == 0;
+    if (written != text.size() || !flushed) {
+      return io_failure("CLI003", "stdout: 帮助文本写入不完整");
+    }
     return 0;
   }
   if (args.empty()) {
@@ -639,7 +645,9 @@ int run_main(int argc, char** argv) {
       }
       if (argument == "--bind") {
         const std::size_t equals = value.find('=');
-        if (equals == std::string::npos) {
+        // 与 Main.java:1058-1063 一致：缺 '=' 或 '=' 在首位都是用法错误，不能把空名塞进绑定表
+        //（那样它会被当成"未声明参数"，报出与用法无关的 PXL012）。
+        if (equals == std::string::npos || equals == 0) {
           return usage("--bind 需要 name=value，收到 " + value);
         }
         // 与 Main.java:1063 一致：裸文本入 map，同名后者覆盖前者。
