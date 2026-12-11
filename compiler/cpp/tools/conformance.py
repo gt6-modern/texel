@@ -14,6 +14,7 @@ PNG decoding uses the reference decoder so the gate never trusts the code under 
 """
 import argparse
 import hashlib
+import zlib
 import concurrent.futures
 import json
 import os
@@ -58,26 +59,94 @@ def bind_args(bindings):
     return out
 
 
+def _writer_layout_problem(data, width, height):
+    """Check the shape contract 6 puts on the compiler's **output**, not on its input.
+
+    png_ref.decode_rgba8 is a general input decoder: it accepts filters 1-4, several colour types
+    and ancillary chunks. A writer that switched to filter 1 or to truecolour would still produce
+    the right pixels, so the digest, the dimensions and the byte-for-byte rerun would all pass.
+    Spec lines 1070/1078 fix colour type 6, bit depth 8, filter 0 on every row, and the chunk
+    order IHDR -> IDAT+ -> IEND (several consecutive IDATs allowed).
+    """
+    if data[:8] != bytes([137, 80, 78, 71, 13, 10, 26, 10]):
+        return "png: missing signature"
+    offset = 8
+    chunks = []
+    idat = []
+    width_at = height_at = depth = color = interlace = None
+    while offset + 8 <= len(data):
+        length = int.from_bytes(data[offset:offset + 4], "big")
+        name = data[offset + 4:offset + 8]
+        payload = data[offset + 8:offset + 8 + length]
+        offset += 12 + length
+        text = name.decode("latin-1")
+        chunks.append(text)
+        if text == "IHDR":
+            width_at = int.from_bytes(payload[0:4], "big")
+            height_at = int.from_bytes(payload[4:8], "big")
+            depth = payload[8]
+            color = payload[9]
+            interlace = payload[12]
+        elif text == "IDAT":
+            idat.append(payload)
+        elif text == "IEND":
+            break
+    if (depth, color) != (8, 6):
+        return "png: bit depth/colour type " + str(depth) + "/" + str(color) + " != 8/6"
+    if interlace != 0:
+        return "png: interlaced output"
+    if (width_at, height_at) != (width, height):
+        return "png: IHDR size disagrees with decoded pixels"
+    # IHDR 必须第一、IEND 必须最后，两者之间只能是若干连续 IDAT（规范允许拆分）。
+    if not chunks or chunks[0] != "IHDR" or chunks[-1] != "IEND":
+        return "png: chunk order " + ",".join(chunks)
+    if any(name != "IDAT" for name in chunks[1:-1]):
+        return "png: unexpected chunk " + ",".join(chunks)
+    stride = 1 + width * 4
+    try:
+        rows = zlib.decompress(b"".join(idat))
+    except zlib.error as failure:
+        return "png: idat does not inflate: " + str(failure)
+    if len(rows) != stride * height:
+        return "png: inflated " + str(len(rows)) + " bytes, expected " + str(stride * height)
+    filters = {rows[index * stride] for index in range(height)}
+    if filters - {0}:
+        return "png: non-zero row filter " + repr(sorted(filters - {0}))
+    return None
+
+
 def expected_size(case_name):
-    """(width, height) from the base index, when the index carries one.
+    """(width, height) from the conformance index, when an index carries one.
 
     Contract 1 says equivalence is **dimensions and** row-major RGBA8. The pixel digest alone
     cannot see a transposed image: 4x2 and 2x4 have the same byte count, so a wrong shape with
     the right bytes would still match the digest.
+
+    There is more than one index: CASES.tsv holds the base suite and v1/CASES.tsv holds v1 (whose
+    rows carry no size column at all - the size lives in the case entry document there). Every
+    index that mentions this case is consulted, so a positive case never silently skips the size
+    assertion just because it lives outside the base suite.
     """
-    index = CONF / "CASES.tsv"
+    for index in (CONF / "CASES.tsv", CONF / "v1" / "CASES.tsv"):
+        found = _size_from_index(index, case_name)
+        if found is not None:
+            return found
+    return None
+
+
+def _size_from_index(index, case_name):
     if not index.exists():
         return None
     rows = index.read_text(encoding="utf-8").splitlines()
     if not rows:
         return None
-    header = rows[0].split("\t")
+    header = rows[0].split("	")
     if "case" not in header or "size" not in header:
         return None
     case_at = header.index("case")
     size_at = header.index("size")
     for row in rows[1:]:
-        cells = row.split("\t")
+        cells = row.split("	")
         if len(cells) <= max(case_at, size_at) or cells[case_at] != case_name:
             continue
         match = _re.fullmatch(r"(\d+)x(\d+)", cells[size_at])
@@ -294,7 +363,12 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
             report.fail(label, "no output png")
             return
         want = read_text(digest)
-        width, height, rgba = png_ref.decode_rgba8(out_png.read_bytes())
+        raw_png = out_png.read_bytes()
+        width, height, rgba = png_ref.decode_rgba8(raw_png)
+        problem = _writer_layout_problem(raw_png, width, height)
+        if problem is not None:
+            report.fail(label, problem)
+            return
         size = expected_size(case_dir.name)
         if size is not None and (width, height) != size:
             report.fail(label, "size " + str(width) + "x" + str(height) + " != " +
@@ -359,7 +433,9 @@ def main():
     # 输出目录不用 tempfile：Windows 上 mkdtemp 建出的目录带**受保护**的 DACL（不继承父目录），
     # 子进程写它就 EACCES——本仓库在 Windows 上实测过，CLI 会报 CLI003 而不是跑出结果。
     # os.makedirs 建出的目录正常继承权限，sandbox 与 ACL 两道都不拦。
-    tmpdir = Path(args.work_dir or default_work_dir(args.binary))
+    # 目录也必须绝对化：每个用例以 cwd=case_dir 启动，相对路径会被子进程解释成
+    # 「用例目录下的同名目录」，父进程却在仓库根下建了它——两边不是同一个地方。
+    tmpdir = Path(args.work_dir or default_work_dir(args.binary)).resolve()
     tmpdir.mkdir(parents=True, exist_ok=True)
 
     if True:
