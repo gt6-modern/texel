@@ -287,17 +287,84 @@ std::filesystem::path realish(const std::filesystem::path& path) {
   return code ? base.lexically_normal() : real;
 }
 
+// 简单 Unicode 大小写折叠：只处理有对偶的常见区段（Latin-1 补充、希腊、西里尔、全角）。
+// 其余码点原样返回——比它更精细的等价关系交给文件系统，这里只需要"不比实际更宽松"。
+std::string fold_case(const std::string& unit) {
+  if (unit.size() == 2) {
+    const unsigned char first = static_cast<unsigned char>(unit[0]);
+    const unsigned char second = static_cast<unsigned char>(unit[1]);
+    // U+00C0..U+00DE（除 U+00D7）→ +0x20
+    if (first == 0xC3 && second >= 0x80 && second <= 0x9E && second != 0x97) {
+      std::string out = unit;
+      out[1] = static_cast<char>(second + 0x20);
+      return out;
+    }
+    // U+0391..U+03AB → +0x20
+    if (first == 0xCE && second >= 0x91 && second <= 0xAB) {
+      std::string out = unit;
+      out[1] = static_cast<char>(second + 0x20);
+      return out;
+    }
+    // U+0410..U+042F → +0x20
+    if (first == 0xD0 && second >= 0x90 && second <= 0xAF) {
+      std::string out = unit;
+      out[1] = static_cast<char>(second + 0x20);
+      return out;
+    }
+  }
+  return unit;
+}
+
 std::string comparable(const std::filesystem::path& path) {
   std::string text = realish(path).generic_string();
 #ifdef _WIN32
-  // Windows 上大小写不同的两个路径是同一个文件；Java 的 Path.equals 也按文件系统语义比。
-  for (char& ch : text) {
-    if (ch >= 'A' && ch <= 'Z') {
-      ch = static_cast<char>(ch - 'A' + 'a');
+  // Windows 上两个路径是否指向同一文件由**文件系统命名规则**决定，而不是字节相等：
+  // 大小写不敏感（含非 ASCII 的 Unicode 折叠），且文件名末尾的点与空格会被 Win32 去掉
+  // （"out.png." 与 "out.png" 是同一个文件）。只折叠 A-Z 会漏掉两点，导致两个输出路径
+  // 绕过 CLI002，随后清单把 PNG 顶掉而命令仍返回 0。
+  //
+  // 这里不依赖 std::filesystem::equivalent：两个目标都还不存在时它判不了身份。
+  std::string folded;
+  folded.reserve(text.size());
+  for (std::size_t index = 0; index < text.size(); ++index) {
+    const unsigned char lead = static_cast<unsigned char>(text[index]);
+    std::size_t length = 1;
+    if (lead >= 0xF0) {
+      length = 4;
+    } else if (lead >= 0xE0) {
+      length = 3;
+    } else if (lead >= 0xC0) {
+      length = 2;
+    }
+    if (length == 1) {
+      folded.push_back(static_cast<char>(std::tolower(lead)));
+      ++index;
+      continue;
+    }
+    // 非 ASCII：按简单 Unicode 折叠（只处理有大小写对偶的常见区段）。
+    std::string unit = text.substr(index, length);
+    index += length;
+    folded += fold_case(unit);
+  }
+  // Win32 会去掉每个路径分量末尾的点与空格。
+  std::string trimmed;
+  trimmed.reserve(folded.size());
+  std::size_t segment = 0;
+  for (std::size_t index = 0; index <= folded.size(); ++index) {
+    if (index == folded.size() || folded[index] == '/') {
+      std::size_t stop = index;
+      while (stop > segment && (folded[stop - 1] == '.' || folded[stop - 1] == ' ')) {
+        --stop;
+      }
+      trimmed.append(folded, segment, stop - segment);
+      if (index < folded.size()) trimmed.push_back('/');
+      segment = index + 1;
     }
   }
-#endif
+  return trimmed;
+#else
   return text;
+#endif
 }
 
 bool same_target(const std::filesystem::path& first, const std::filesystem::path& second) {
