@@ -309,6 +309,18 @@ void charge_expansion(ExpansionBudget& budget, const JsonValue& value) {
   }
 }
 
+// 把一份字面量挂到具体文档的位置上：复制 JsonValue 时**共享**词法块，不深拷贝。
+// 替换的放大正是来自这里——1 MiB 默认值挂 4096 次，值语义会造出 4 GiB 的副本。
+JsonValue shared_literal(const JsonValue& value) {
+  JsonValue out;
+  out.kind = value.kind;
+  out.truth = value.truth;
+  out.items = value.items;
+  out.members = value.members;
+  out.text.share(value.text);
+  return out;
+}
+
 const JsonValue& require_reference(const Canonical& values, const Declarations& declarations,
                                    const std::string& reference, ParamType type,
                                    ExpansionBudget& budget) {
@@ -349,8 +361,8 @@ JsonValue substitute_point(const JsonValue& point, const Canonical& values,
     const JsonValue& value = entry.second;
     if ((name == "x" || name == "y" || name == "w" || name == "h") && value.is_string()
         && is_reference(value.text)) {
-      members.emplace_back(name, require_reference(values, declarations, value.text,
-                                                  ParamType::kInteger, budget));
+      members.emplace_back(name, shared_literal(require_reference(values, declarations, value.text,
+                                                                 ParamType::kInteger, budget)));
     } else {
       reject_reference(value, name);
       members.emplace_back(name, value);
@@ -364,7 +376,7 @@ JsonValue substitute_op(const JsonValue& op, const Canonical& values,
   if (!op.is_object()) return op;
   const JsonValue* kind_value = op.member("op");
   const std::string kind =
-      kind_value != nullptr && kind_value->is_string() ? kind_value->text : std::string();
+      kind_value != nullptr && kind_value->is_string() ? kind_value->text.get() : std::string();
   const std::vector<std::string> integers = integer_members(kind);
   const bool is_stamp = kind == "stamp";
   std::vector<std::pair<std::string, JsonValue>> members;
@@ -376,8 +388,8 @@ JsonValue substitute_op(const JsonValue& op, const Canonical& values,
       members.emplace_back(name, require_reference(values, declarations, value.text,
                                                   ParamType::kInteger, budget));
     } else if (is_stamp && (name == "flipX" || name == "flipY") && deferred) {
-      members.emplace_back(name, require_reference(values, declarations, value.text,
-                                                  ParamType::kBoolean, budget));
+      members.emplace_back(name, shared_literal(require_reference(values, declarations, value.text,
+                                                                 ParamType::kBoolean, budget)));
     } else if (is_stamp && (name == "asset" || name == "sprite") && deferred) {
       const std::string bound_name = value.text.substr(1);
       const auto bound = values.find(bound_name);

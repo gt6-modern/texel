@@ -287,10 +287,11 @@ void scan_references(const JsonValue& node, std::string& where, std::vector<std:
   if (node.is_object()) {
     // 指针而不是值：每进入一个后代对象都复制一次 op 名，遇到 1 MiB 的 op 字符串 + 10 万个
     // 后代对象时这一句就是近百 GiB 的内存拷贝（远在"未知 op"报错之前）。
+    // 共享块本身是 const，指针直接指向它，不改写也不复制。
     const std::string* kind = &op_kind;
     if (is_op_object(parts)) {
       const JsonValue* op = member_of(node, "op");
-      if (op != nullptr && op->is_string()) kind = &op->text;
+      if (op != nullptr && op->is_string()) kind = &op->text.get();
     }
     for (const auto& entry : node.members) {
       // 一律以 '/' 开头拼：根自己也是空段，空键才能保留成独立一层。
