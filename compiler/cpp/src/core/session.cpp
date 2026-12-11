@@ -461,11 +461,15 @@ class Session {
     // 之前，同一绑定被 4096 次引用时就只构建/校验一次文档；否则每次引用都要重建整份具体文档
     // （含未使用的大 sprite 时，仅复制 sprite 正文就是 O(引用次数) 的体量）。
     // 换绑定的引用自然是不同的键，仍会被完整校验。
-    const std::string node_key =
-        logical_path + "|"
-        + canonical_bindings_key(typed_entry ? canonical_of(root, typed_bindings)
-                                             : (entry ? canonical_of_text(root, bindings)
-                                                      : canonical_of(root, typed_bindings)));
+    // 键里的规范文本可能很长（未绑定的默认值原样写进去，1 MiB 的整数默认值就是 1 MiB
+    // 的键），而每个节点都要留一份。节点身份仍然是「逻辑路径 + 规范 bindings」，这里只是
+    // 把规范文本压成定长摘要——键从不进诊断，只在表内做相等判定。摘要用仓库自带的
+    // SHA-256（零依赖），与清单/像素摘要同一实现。
+    const std::string canonical_text =
+        canonical_bindings_key(typed_entry ? canonical_of(root, typed_bindings)
+                                           : (entry ? canonical_of_text(root, bindings)
+                                                    : canonical_of(root, typed_bindings)));
+    const std::string node_key = logical_path + "|" + sha256_hex(canonical_text);
     // 缓存键是**规范化**绑定，会丢掉 JSON 类型与未声明的名字；命中前必须按本次绑定重新
     // 校验名字/必需/类型，否则 {"k":"1"} 会借 {"k":1} 的缓存通过（本该 PXL012）。
     // 校验结果只取决于「声明 + 本次绑定的原始取值（含 JSON 类型与未声明名字）」，
