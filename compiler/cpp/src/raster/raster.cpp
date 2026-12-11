@@ -144,7 +144,7 @@ const SpriteSlots& sprite_slots_of(const Doc& doc, const std::string& name, Spri
     // 校验器不变量：被 stamp 引用的 sprite 必然存在（Core §5.8）。
     fail(codes::k005, "渲染时 stamp 引用了未声明的 sprite "" + name + """);
   }
-  const std::vector<std::string>& sprite_rows = doc.sprites->at(name);
+  const std::vector<std::string>& sprite_rows = *doc.sprites->at(name);
   const int width_per_token = token_width(doc.encoding);
   SpriteSlots slots;
   slots.reserve(sprite_rows.size());

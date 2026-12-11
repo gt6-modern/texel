@@ -18,9 +18,15 @@
 
 namespace texel {
 
-std::shared_ptr<const std::map<std::string, std::vector<std::string>>> sprites_of(
-    std::map<std::string, std::vector<std::string>> rows) {
-  return std::make_shared<const std::map<std::string, std::vector<std::string>>>(std::move(rows));
+std::shared_ptr<const std::map<std::string, std::shared_ptr<const std::vector<std::string>>>>
+sprites_of(std::map<std::string, std::vector<std::string>> rows) {
+  auto out = std::make_shared<
+      std::map<std::string, std::shared_ptr<const std::vector<std::string>>>>();
+  for (auto& entry : rows) {
+    out->emplace(entry.first,
+                 std::make_shared<const std::vector<std::string>>(std::move(entry.second)));
+  }
+  return out;
 }
 namespace {
 
@@ -1204,8 +1210,12 @@ Doc build(const syntax::Skeleton& doc) {
     // 尚未插值的参引没有颜色可物化：占位成透明，插值后重跑本函数才得到真实颜色。
     out.palette.push_back(is_reference_text(hex) ? Rgba{0, 0, 0, 0} : hex_to_rgba(hex));
   }
-  auto sprite_table = std::make_shared<std::map<std::string, std::vector<std::string>>>();
-  for (const auto& entry : doc.sprite_rows) sprite_table->emplace(entry.first, entry.second);
+  auto sprite_table = std::make_shared<
+      std::map<std::string, std::shared_ptr<const std::vector<std::string>>>>();
+  for (const auto& entry : doc.sprite_rows) {
+    sprite_table->emplace(entry.first,
+                          std::make_shared<const std::vector<std::string>>(entry.second));
+  }
   out.sprites = sprite_table;
   for (const syntax::RawAsset& raw : doc.assets) {
     Asset asset;

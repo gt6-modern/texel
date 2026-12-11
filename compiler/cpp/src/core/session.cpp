@@ -238,25 +238,29 @@ struct Node {
 
 // 原始绑定的指纹：名字 + JSON 种类 + 取值。它与**规范化**绑定不同——后者会丢掉 JSON 类型
 // （"1" 与 1 同键）与未声明名字，因此不能用来判断「这次绑定是否已经校验过」。
+// 原始绑定的指纹：名字 + JSON 种类 + 取值。它与**规范化**绑定不同——后者会丢掉 JSON 类型
+// （"1" 与 1 同键）与未声明名字，因此不能用来判断「这次绑定是否已经校验过」。
+// 结果取摘要：指纹只做集合成员判定，不需要原文，而原文可能是 1 MiB 的字面量被 4095 组
+// 绑定各写一遍（SUM：约 4 GiB 常驻）。共享字面量已经在 bind 里做过，这里只保留定长键。
 std::string raw_bindings_fingerprint(const std::string& logical_path,
                                      const std::map<std::string, JsonValue>& typed,
                                      const std::map<std::string, std::string>& text) {
-  std::string out = logical_path;
+  std::string material = logical_path;
   for (const auto& entry : text) {
-    out += '\x1f';
-    out += entry.first;
-    out += '=';
-    out += entry.second;
+    material += '\x1f';
+    material += entry.first;
+    material += '=';
+    material += entry.second;
   }
   for (const auto& entry : typed) {
-    out += '\x1f';
-    out += entry.first;
-    out += '#';
-    out += std::to_string(static_cast<int>(entry.second.kind));
-    out += '=';
-    out += entry.second.text;
+    material += '\x1f';
+    material += entry.first;
+    material += '#';
+    material += std::to_string(static_cast<int>(entry.second.kind));
+    material += '=';
+    material += entry.second.text;
   }
-  return out;
+  return sha256_hex(material);
 }
 
 class Session {
@@ -801,7 +805,9 @@ class Session {
       if (used.count(entry.first) == 0) { needs = true; break; }
     }
     if (!needs) return;
-    auto pruned = std::make_shared<std::map<std::string, std::vector<std::string>>>();
+      // 只**挑选**要留下的条目：值是指向行数组的共享指针，正文不会被复制一份。
+    auto pruned = std::make_shared<
+        std::map<std::string, std::shared_ptr<const std::vector<std::string>>>>();
     for (const auto& entry : *doc.sprites) {
       if (used.count(entry.first) != 0) pruned->emplace(entry.first, entry.second);
     }
