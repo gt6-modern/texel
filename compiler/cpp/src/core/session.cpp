@@ -426,11 +426,11 @@ class Session {
         source_kind_table(root);
     if (source_kinds != nullptr) check_forwarded_origins(root, typed_bindings, *source_kinds);
     const bool typed_entry = entry && typed_entry_;
-    Doc doc = typed_entry
-                  ? bind_document_typed(doc_bytes, root, typed_bindings, logical_path)
-                  : (entry ? bind_document(doc_bytes, root, bindings, logical_path)
-                           : bind_document_typed(doc_bytes, root, typed_bindings, logical_path));
     // 渲染节点身份 = 规范化逻辑路径 + 规范 bindings（§9.2）：同一路径不同绑定是**不同**节点。
+    // 键由声明就能算出来（canonical_of 只读 params），**不必先做替换与校验**——把它提到绑定
+    // 之前，同一绑定被 4096 次引用时就只构建/校验一次文档；否则每次引用都要重建整份具体文档
+    // （含未使用的大 sprite 时，仅复制 sprite 正文就是 O(引用次数) 的体量）。
+    // 换绑定的引用自然是不同的键，仍会被完整校验。
     const std::string node_key =
         logical_path + "|"
         + canonical_bindings_key(typed_entry ? canonical_of(root, typed_bindings)
@@ -451,6 +451,12 @@ class Session {
       }
     }
     if (cached != nullptr) return reuse(cached, logical_path);
+
+    // 只有真正要新建节点时才构建并校验具体文档。
+    Doc doc = typed_entry
+                  ? bind_document_typed(doc_bytes, root, typed_bindings, logical_path)
+                  : (entry ? bind_document(doc_bytes, root, bindings, logical_path)
+                           : bind_document_typed(doc_bytes, root, typed_bindings, logical_path));
 
     // 走到这里说明**没有使用**缓存（深度或环的判据把它排除了），但表里可能仍有同一身份的
     // 节点：`-warm` 用例正是这种情况。此时不能新建第二个节点——emplace 会拒绝插入、
