@@ -50,8 +50,11 @@ struct Op {
   int slot = 0;
   int from_x = 0, from_y = 0, from_w = 0, from_h = 0;
   bool flip_x = false, flip_y = false;
-  std::string sprite;          // 空串表示未引用
-  std::string asset;           // 空串表示未引用
+  // 名字用共享不可变块：一个 1 MiB 的 sprite 名被 4096 条 stamp 引用时，值语义的 string
+  // 会在每个 RawOp 与每个最终 Op 里各复制一份（两份模型同时存活时约 8 GiB）。
+  // TextRef 对读取点保持"像 std::string 一样能用"，空串语义不变。
+  TextRef sprite;              // 空串表示未引用
+  TextRef asset;               // 空串表示未引用
   // 解析期填入的被引用位图（RGBA8）。用 shared_ptr 共享而不是值拷贝：一份文档在同一个
   // asset 上 stamp N 次，值拷贝就是 N 份整图，而这份内存不在 64 MiB 缓冲预算内。
   // Doc 仍然是自包含的（引用计数保证数据活着），所以 render(doc) 的前置条件不变。

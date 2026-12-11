@@ -629,9 +629,9 @@ syntax::RawOp check_op(const JsonValue& op_value) {
       fail(codes::k001, std::string("stamp 的 \"") + source_name + "\" 必须是字符串");
     }
     if (has_asset) {
-      op.asset = source.text;
+      op.asset.share(source.text);
     } else {
-      op.sprite = source.text;
+      op.sprite.share(source.text);
     }
     require_number_member(op_value, "x", kind);
     require_number_member(op_value, "y", kind);
@@ -933,9 +933,9 @@ void phase_op_numbers(syntax::RawOp& op) {
   } else if (kind == "stamp") {
     // asset 的实际尺寸要等解析期才知道：这里只登记名字，像素写入量由编译器按实际面积计。
     if (member_of(*op.value, "asset") != nullptr) {
-      op.asset = member_text(*op.value, "asset");
+      op.asset.share(member_of(*op.value, "asset")->text);
     } else {
-      op.sprite = member_text(*op.value, "sprite");
+      op.sprite.share(member_of(*op.value, "sprite")->text);
     }
     op.x = require_coord(op, "x");
     op.y = require_coord(op, "y");

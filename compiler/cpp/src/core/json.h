@@ -60,6 +60,8 @@ class TextRef {
   bool operator==(const std::string& other) const { return get() == other; }
   bool operator!=(const std::string& other) const { return get() != other; }
   bool operator==(const char* other) const { return get() == other; }
+  bool operator<(const TextRef& other) const { return get() < other.get(); }
+  bool operator<(const std::string& other) const { return get() < other; }
   bool operator!=(const char* other) const { return get() != other; }
 
  private:
