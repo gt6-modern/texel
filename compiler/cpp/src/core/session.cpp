@@ -303,13 +303,44 @@ class Session {
     check(raster_budget_);
   }
 
+  // 一条 asset stamp 的目标矩形是否和画布有交集。完全没有交集的 stamp 一个像素都不写，
+  // 也就不该为它渲染子节点或保留位图——256 条 2048×2048 的空 stamp 能凭空留下约 8 GiB。
+  static bool stamp_visible(const Op& op, int art_width, int art_height, int width, int height) {
+    const long x_begin = std::max(0L, static_cast<long>(op.x));
+    const long y_begin = std::max(0L, static_cast<long>(op.y));
+    const long x_end = std::min(static_cast<long>(width), static_cast<long>(op.x) + art_width);
+    const long y_end = std::min(static_cast<long>(height), static_cast<long>(op.y) + art_height);
+    return x_end > x_begin && y_end > y_begin;
+  }
+
+  std::set<std::string> visible_assets(const Node& node) const {
+    std::set<std::string> out;
+    for (const Layer& layer : node.doc.layers) {
+      for (const Op& op : layer.ops) {
+        if (op.asset.empty()) continue;
+        const auto found = node.refs.find(op.asset);
+        if (found == node.refs.end()) continue;
+        const Ref& ref = found->second;
+        if (stamp_visible(op, ref.width, ref.height, node.doc.width, node.doc.height)) {
+          out.insert(op.asset);
+        }
+      }
+    }
+    return out;
+  }
+
   // 相位 C：预算通过之后才走这里。子节点先画，父节点再画。
   const std::vector<std::uint8_t>& rasterize(Node* node) {
     if (node->rendered) return node->rgba;
+    // 只被"完全裁剪"的 stamp 引用的子节点不必渲染：它的像素不会被读到，而渲染与保留
+    // 位图都是真实内存。依赖解析、诊断与清单在相位 A 已经完成，这里只省像素工作。
+    const std::set<std::string> visible = visible_assets(*node);
     for (const auto& entry : node->refs) {
-      if (entry.second.node != nullptr) rasterize(entry.second.node);
+      if (entry.second.node != nullptr && visible.count(entry.first) != 0) {
+        rasterize(entry.second.node);
+      }
     }
-    attach_assets(node);
+    attach_assets(node, visible);
     Raster raster = render(node->doc);
     node->rgba = std::move(raster.rgba);
     node->rendered = true;
@@ -682,10 +713,12 @@ class Session {
                       Dependency{role, kind, logical_path, sha256_hex(raw)});
   }
 
-  void attach_assets(Node* node) {
+  void attach_assets(Node* node, const std::set<std::string>& visible) {
     for (Layer& layer : node->doc.layers) {
       for (Op& op : layer.ops) {
         if (op.asset.empty()) continue;
+        // 完全裁剪的 stamp 不需要位图：不复制、不挂接。部分可见的仍照常。
+        if (visible.count(op.asset) == 0) continue;
         const auto found = node->refs.find(op.asset);
         if (found == node->refs.end()) throw std::logic_error("asset 未解析: " + op.asset);
         const Ref& ref = found->second;

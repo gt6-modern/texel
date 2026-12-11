@@ -295,8 +295,14 @@ void apply(std::uint8_t* buffer, int width, int height, const Doc& doc, const Op
   } else if (op.kind == "erase") {
     fill_rect(buffer, width, height, op.x, op.y, op.w, op.h, kTransparent);
   } else if (op.kind == "stamp") {
-    if (op.asset_rgba != nullptr && !op.asset_rgba->empty()) {
-      draw_asset_stamp(buffer, width, height, op);
+    // asset stamp 的判据是"挂了位图**或**有资产名"：会话只为至少有一条可见 stamp 的资产
+    // 挂位图，所以「有资产名但位图为空」表示这条 stamp 与画布零交集——它不写任何像素，
+    // 直接跳过；落进 sprite 分支会把资产名当 sprite 名查，报出不相干的 PXL005。
+    const bool asset_stamp = !op.asset.empty() || op.asset_rgba != nullptr;
+    if (asset_stamp) {
+      if (op.asset_rgba != nullptr && !op.asset_rgba->empty()) {
+        draw_asset_stamp(buffer, width, height, op);
+      }
     } else {
       draw_sprite_stamp(buffer, width, height, doc, op, cache);
     }
