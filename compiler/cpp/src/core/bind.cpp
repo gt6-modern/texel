@@ -291,11 +291,16 @@ std::vector<std::string> integer_members(const std::string& kind) {
 // 字面量总量约 4 GiB，而源文档只有 1.1 MiB。所以在**类型检查通过之后**累计展开量，
 // 超过文档字节预算就报 PXL002——先验类型再计量，否则 palette 里引用 integer 参数这种
 // 「本该 PXL012」的输入会被 PXL002 抢答。
+// 只统计**不同**的字面量：同一条 1 MiB 的 sprite 名被 65 条 stamp 引用时，源文档只有约
+// 2 MiB，反复复制不是"文档字节数"——规范 Core §5.0.2 限的是输入文档的 UTF-8 字节数，
+// 把它按复制次数累加会拒绝合法文档。真实的内存耗尽仍由 bad_alloc 按宿主错误报告。
 struct ExpansionBudget {
   std::size_t total = 0;
+  std::set<const void*> seen;
 };
 
 void charge_expansion(ExpansionBudget& budget, const JsonValue& value) {
+  if (!budget.seen.insert(&value).second) return;
   budget.total += value.text.size();
   if (budget.total > static_cast<std::size_t>(kMaxDocBytes)) {
     fail(codes::k002, "替换后字面量总字节数 "
