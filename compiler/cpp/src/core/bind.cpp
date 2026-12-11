@@ -602,7 +602,7 @@ void check_bindings_impl(const JsonValue& root, const Given& given, bool typed, 
   for (const auto& entry : given) {
     if (phase.declarations.find(entry.first) == phase.declarations.end()) {
       if (typed) fail(codes::k012, "绑定了未声明的参数");
-      fail(codes::k012, "绑定了未声明的参数: "" + entry.first + """);
+      fail(codes::k012, "绑定了未声明的参数: \"" + entry.first + "\"");
     }
   }
   for (const auto& entry : phase.declarations) {
@@ -613,7 +613,7 @@ void check_bindings_impl(const JsonValue& root, const Given& given, bool typed, 
     }
     if (entry.second.fallback == nullptr) {
       if (typed) fail(codes::k012, "缺少必需参数");
-      fail(codes::k012, "缺少必需参数: "" + entry.first + """);
+      fail(codes::k012, "缺少必需参数: \"" + entry.first + "\"");
     }
   }
 }

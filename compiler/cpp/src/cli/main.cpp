@@ -30,6 +30,7 @@
 #include "core/manifest.h"
 #include "core/resolver.h"
 #include "core/session.h"
+#include "core/text.h"
 #include "png/writer.h"
 #include "raster/raster.h"
 
@@ -66,28 +67,12 @@ int io_failure(const std::string& code, const std::string& detail) {
   return 4;
 }
 
-// 诊断是**按行**消费的：细节里若混进用户输入带来的换行（例如 encoding 写成 "zz\nqq"），
-// 一行诊断就会变成两行，调用方会收到一条没有错误码的伪记录。输出边界统一把控制字符
-// 转义成 \uXXXX，错误码与退出码不变。
-std::string escape_line(const std::string& text) {
-  std::string out;
-  out.reserve(text.size());
-  for (const char ch : text) {
-    const unsigned char byte = static_cast<unsigned char>(ch);
-    if (byte == '\n') {
-      out += "\\u000A";
-    } else if (byte == '\r') {
-      out += "\\u000D";
-    } else {
-      out.push_back(ch);
-    }
-  }
-  return out;
-}
-
 int format_failure(const texel::PxlError& error) {
+  // 诊断是**按行**消费的：细节里若混进用户输入带来的换行（例如 encoding 写成 "zz\nqq"），
+  // 一行诊断就会变成两行，调用方会收到一条没有错误码的伪记录。转义用 core 里的共享实现
+  // （它同时处理 NUL 与 U+2028/U+2029，局部副本漏掉的那几个码点正是问题所在）。
   std::fprintf(stderr, "%s: %s: %s\n", kProgram, error.code.c_str(),
-               escape_line(error.detail).c_str());
+               texel::escape_line(error.detail).c_str());
   return 3;
 }
 
