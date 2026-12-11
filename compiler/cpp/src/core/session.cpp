@@ -511,6 +511,15 @@ class Session {
     node_budget_.add(1, logical_path, chain(logical_path));
     raster_budget_.add(internal_raster_work(node->doc), logical_path, chain(logical_path));
     resolve_assets(node, forwarded);
+    // 未被任何 stamp 引用的 sprite 对输出没有影响（规范如此，raster_probe 也有同名断言），
+    // 但每个节点都会在 Doc::sprites 里留下一份完整正文。4096 个不同绑定的节点指向同一份
+    // 含 60 MiB 未使用 sprite 的子文档时，这一项就是数百 GiB 里的另一半。
+    drop_unused_sprites(node->doc);
+    // 替换后的 JSON 树只有 Asset::params 一个消费者，而它在上一步就用完了（每个节点只解析
+    // 一次资产，reuse() 不会再走这里）。释放它是安全的，也很值得：4096 个不同绑定的节点
+    // 各留一份树时，仅未使用的大 sprite 正文就是数百 GiB（审查者的推算）。渲染只用
+    // layers / ops / sprites / palette，不需要这棵树。
+    node->doc.tree.reset();
     return node;
   }
 
@@ -752,6 +761,23 @@ class Session {
     if (manifest_.find(logical_path) != manifest_.end()) return;
     manifest_.emplace(logical_path,
                       Dependency{role, kind, logical_path, sha256_hex(raw)});
+  }
+
+  // 只保留被 stamp 真正引用的 sprite：其余内容不会被读到，留着只是内存。
+  static void drop_unused_sprites(Doc& doc) {
+    std::set<std::string> used;
+    for (const Layer& layer : doc.layers) {
+      for (const Op& op : layer.ops) {
+        if (op.kind == "stamp" && !op.sprite.empty()) used.insert(op.sprite);
+      }
+    }
+    for (auto entry = doc.sprites.begin(); entry != doc.sprites.end();) {
+      if (used.count(entry->first) == 0) {
+        entry = doc.sprites.erase(entry);
+      } else {
+        ++entry;
+      }
+    }
   }
 
   void attach_assets(Node* node, const std::set<std::string>& visible) {
