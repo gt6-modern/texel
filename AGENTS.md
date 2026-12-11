@@ -21,7 +21,9 @@ Texel is an engine-independent PNG ⇄ PXL toolchain. The public release support
 4. Encodings are `char` (≤61 colors), `index` (≤255), and `index4` (≤65,535), with transparent tokens `.`, `00`, and `0000`.
 5. The eight operations are `fill`, `rect`, `pixel`, `line`, `grid`, `mirror`, `erase`, and `stamp`; all are integer-pixel operations without anti-aliasing.
 6. PNG input is 8-bit and non-interlaced. Every chunk CRC is validated. Unsupported bit depth, Adam7, or malformed input is rejected explicitly.
-7. Java production code targets class major 52 and may use only `java.base`. Python production code supports 3.8+ and uses only the standard library. C++ production code is C++17, compiles with `-Wall -Wextra` warning-free, may use only the standard library, and must not vendor third-party source: the PNG codec, the JSON reader and the SHA-256 implementation are written in-tree. Add no runtime dependency.
+7. Java production code targets class major 52 and may use only `java.base`. Python production code supports 3.8+ and uses only the standard library. C++ production code is C++17, compiles with `-Wall -Wextra` warning-free, uses the standard library plus the listed platform file APIs below, and must not vendor third-party source: the PNG codec, the JSON reader and the SHA-256 implementation are written in-tree. Add no runtime dependency.
+
+   The C++ platform-API exception is narrow and load-bearing: Win32 (`CreateFileW`, `GetFinalPathNameByHandleW`, `GetFileSizeEx`, `SetFilePointerEx`, `MoveFileExW`) and POSIX (`open`, `fstat`, `readlink`, `flock`, `rename`). Handle-based identity is the only way to prove that the file opened is the file whose path was validated, which is what stops a junction or symlink from redirecting a read outside the asset root. Atomic replacement is what keeps a half-written PNG from being observed. An exclusive lock is what keeps two builds from interleaving one publish. `std::filesystem` has no equivalent for any of the three. These are the operating system's own headers: no third-party source, nothing added at runtime.
 
 ## Citation convention
 
