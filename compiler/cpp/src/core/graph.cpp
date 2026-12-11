@@ -75,12 +75,17 @@ std::int64_t internal_raster_work(const Doc& doc) {
         total += clip_area(doc.width, doc.height, op.x, op.y, op.from_w, op.from_h);
       } else if (op.kind == "stamp" && op.asset.empty()) {
         // asset stamp 的写入面积由会话按实际面积另计，这里只算 sprite stamp。
-        const auto sprite = doc.sprites.find(op.sprite);
+        const std::map<std::string, std::vector<std::string>>* sprite_table =
+            doc.sprites != nullptr ? doc.sprites.get() : nullptr;
+        const bool found_sprite = sprite_table != nullptr
+            && sprite_table->find(op.sprite) != sprite_table->end()
+            && !sprite_table->at(op.sprite).empty();
+        const std::vector<std::string>* sprite_rows = found_sprite ? &sprite_table->at(op.sprite) : nullptr;
         int columns = 0;
         int rows = 0;
-        if (!op.sprite.empty() && sprite != doc.sprites.end() && !sprite->second.empty()) {
-          columns = static_cast<int>(sprite->second[0].size() / token);
-          rows = static_cast<int>(sprite->second.size());
+        if (!op.sprite.empty() && found_sprite) {
+          columns = static_cast<int>(sprite_rows->at(0).size() / token);
+          rows = static_cast<int>(sprite_rows->size());
         }
         total += clip_area(doc.width, doc.height, op.x, op.y, columns, rows);
       }

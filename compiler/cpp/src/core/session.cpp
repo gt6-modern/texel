@@ -786,21 +786,26 @@ class Session {
                       Dependency{role, kind, logical_path, sha256_hex(raw)});
   }
 
-  // 只保留被 stamp 真正引用的 sprite：其余内容不会被读到，留着只是内存。
+  // 未被任何 stamp 引用的 sprite 对输出没影响（规范如此，raster_probe 亦有同名断言），
+  // 但正文可能很大。映射共享只读：只有本站点确实要裁时才另建一份，绝不改别人还在读的。
   static void drop_unused_sprites(Doc& doc) {
+    if (doc.sprites == nullptr) return;
     std::set<std::string> used;
     for (const Layer& layer : doc.layers) {
       for (const Op& op : layer.ops) {
         if (op.kind == "stamp" && !op.sprite.empty()) used.insert(op.sprite);
       }
     }
-    for (auto entry = doc.sprites.begin(); entry != doc.sprites.end();) {
-      if (used.count(entry->first) == 0) {
-        entry = doc.sprites.erase(entry);
-      } else {
-        ++entry;
-      }
+    bool needs = false;
+    for (const auto& entry : *doc.sprites) {
+      if (used.count(entry.first) == 0) { needs = true; break; }
     }
+    if (!needs) return;
+    auto pruned = std::make_shared<std::map<std::string, std::vector<std::string>>>();
+    for (const auto& entry : *doc.sprites) {
+      if (used.count(entry.first) != 0) pruned->emplace(entry.first, entry.second);
+    }
+    doc.sprites = pruned;
   }
 
   void attach_assets(Node* node, const std::set<std::string>& visible) {

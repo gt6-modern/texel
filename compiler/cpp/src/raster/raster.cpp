@@ -140,15 +140,15 @@ const SpriteSlots& sprite_slots_of(const Doc& doc, const std::string& name, Spri
   if (cached != cache.end()) {
     return cached->second;
   }
-  auto declared = doc.sprites.find(name);
-  if (declared == doc.sprites.end()) {
+  if (doc.sprites == nullptr || doc.sprites->find(name) == doc.sprites->end()) {
     // 校验器不变量：被 stamp 引用的 sprite 必然存在（Core §5.8）。
-    fail(codes::k005, "渲染时 stamp 引用了未声明的 sprite \"" + name + "\"");
+    fail(codes::k005, "渲染时 stamp 引用了未声明的 sprite "" + name + """);
   }
+  const std::vector<std::string>& sprite_rows = doc.sprites->at(name);
   const int width_per_token = token_width(doc.encoding);
   SpriteSlots slots;
-  slots.reserve(declared->second.size());
-  for (const std::string& row : declared->second) {
+  slots.reserve(sprite_rows.size());
+  for (const std::string& row : sprite_rows) {
     const std::size_t columns = row.size() / static_cast<std::size_t>(width_per_token);
     std::vector<int> decoded;
     decoded.reserve(columns);

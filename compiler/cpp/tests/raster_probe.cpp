@@ -462,7 +462,7 @@ void run_blend_tests() {
 void run_sprite_tests() {
   {
     Doc doc = make_doc(4, 2, "char", {color("FF0000FF"), color("00FF00FF")});
-    doc.sprites["s"] = {".0", "1."};
+    doc.sprites = texel::sprites_of({{"s", {".0", "1."}}});
     doc.layers.push_back(make_layer("normal", {op_stamp("s", 0, 0, false, false),
                                             op_stamp("s", 2, 0, true, true)}));
     const Raster raster = texel::render(doc);
@@ -475,10 +475,10 @@ void run_sprite_tests() {
   {
     // §5.8：sprite 自身不参与合成，只有被 stamp 引用时才产生像素。
     Doc plain = make_doc(4, 2, "char", {color("FF0000FF"), color("00FF00FF")});
-    plain.sprites["s"] = {".0", "1."};
+    plain.sprites = texel::sprites_of({{"s", {".0", "1."}}});
     plain.layers.push_back(make_layer("normal", {op_stamp("s", 0, 0, false, false)}));
     Doc extra = plain;
-    extra.sprites["ghost"] = {"11", "11"};
+    extra.sprites = texel::sprites_of({{"s", {".0", "1."}}, {"ghost", {"11", "11"}}});
     const Raster left = texel::render(plain);
     const Raster right = texel::render(extra);
     check(digest_of(left) == digest_of(right),
@@ -488,7 +488,7 @@ void run_sprite_tests() {
   {
     // stamp 之后再 mirror：两层语义叠加，钉住"镜像读的是已绘内容"。
     Doc doc = make_doc(6, 2, "char", {color("FF0000FF"), color("00FF00FF")});
-    doc.sprites["s"] = {".0", "1."};
+    doc.sprites = texel::sprites_of({{"s", {".0", "1."}}});
     doc.layers.push_back(make_layer("normal", {op_stamp("s", 0, 0, false, false),
                                             op_mirror(0, 0, 2, 2, 2, 0, true, false)}));
     const Raster raster = texel::render(doc);
@@ -525,7 +525,7 @@ void run_sprite_tests() {
 
 void run_renderer_tests() {
   Doc doc = make_doc(3, 2, "char", {color("FF0000FF"), color("00FF00FF")});
-  doc.sprites["s"] = {"0."};
+  doc.sprites = texel::sprites_of({{"s", {"0."}}});
   doc.layers.push_back(make_layer("normal", {op_fill(2), op_grid(0, 0, {"01", "10"})}));
   doc.layers.push_back(make_layer("multiply", {op_stamp("s", 0, 0, false, false)}));
   texel::Renderer renderer(doc);
@@ -623,13 +623,15 @@ Doc doc_from_json(const texel::JsonValue& root) {
     }
   }
   if (const texel::JsonValue* sprites = root.member("sprites")) {
+    std::map<std::string, std::vector<std::string>> rows_by_name;
     for (const auto& entry : sprites->members) {
       std::vector<std::string> rows;
       for (const texel::JsonValue& row : entry.second.items) {
         rows.push_back(row.text);
       }
-      doc.sprites[entry.first] = std::move(rows);
+      rows_by_name[entry.first] = std::move(rows);
     }
+    doc.sprites = texel::sprites_of(std::move(rows_by_name));
   }
   for (const texel::JsonValue& value : need_member(root, "layers").items) {
     Layer parsed;

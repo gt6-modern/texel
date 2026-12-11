@@ -84,13 +84,19 @@ struct Doc {
   int height = 0;
   std::string encoding;
   std::vector<Rgba> palette;
-  std::map<std::string, std::vector<std::string>> sprites;  // 名字序，确定
+  // sprite 正文可以很大（规范允许 65536 行），而一个子文档常被上千个节点以不同绑定
+  // 引用：每节点各留一份正文就是 O(节点数) 的重复。共享只读映射，渲染只读。
+  std::shared_ptr<const std::map<std::string, std::vector<std::string>>> sprites;
   std::map<std::string, Asset> assets;
   std::vector<Layer> layers;
   std::map<std::string, ParamDecl> params;
   // 拥有解析树：Asset::params 是指向它的非拥有指针，树必须活到 Doc 之后。
   std::shared_ptr<const JsonValue> tree;
 };
+
+// 建一份共享 sprite 表（校验器与测试共用）。
+std::shared_ptr<const std::map<std::string, std::vector<std::string>>> sprites_of(
+    std::map<std::string, std::vector<std::string>> rows);
 
 // PXL 文档字节 → 已校验模型。任何不合法的输入都从这里以 PxlException 抛出：
 // 字节上限（PXL002）先于 UTF-8/JSON 语法（PXL001），版本分派再先于九阶段校验。
