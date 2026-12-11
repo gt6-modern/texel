@@ -235,6 +235,29 @@ struct Node {
   std::vector<std::uint8_t> rgba;
 };
 
+// 原始绑定的指纹：名字 + JSON 种类 + 取值。它与**规范化**绑定不同——后者会丢掉 JSON 类型
+// （"1" 与 1 同键）与未声明名字，因此不能用来判断「这次绑定是否已经校验过」。
+std::string raw_bindings_fingerprint(const std::string& logical_path,
+                                     const std::map<std::string, JsonValue>& typed,
+                                     const std::map<std::string, std::string>& text) {
+  std::string out = logical_path;
+  for (const auto& entry : text) {
+    out += '\x1f';
+    out += entry.first;
+    out += '=';
+    out += entry.second;
+  }
+  for (const auto& entry : typed) {
+    out += '\x1f';
+    out += entry.first;
+    out += '#';
+    out += std::to_string(static_cast<int>(entry.second.kind));
+    out += '=';
+    out += entry.second.text;
+  }
+  return out;
+}
+
 class Session {
  public:
   // C ABI 传进来的是**强类型** JSON 值（字符串 "1" 与数字 1 不同），入口绑定必须走
@@ -436,6 +459,18 @@ class Session {
         + canonical_bindings_key(typed_entry ? canonical_of(root, typed_bindings)
                                              : (entry ? canonical_of_text(root, bindings)
                                                       : canonical_of(root, typed_bindings)));
+    // 缓存键是**规范化**绑定，会丢掉 JSON 类型与未声明的名字；命中前必须按本次绑定重新
+    // 校验名字/必需/类型，否则 {"k":"1"} 会借 {"k":1} 的缓存通过（本该 PXL012）。
+    // 校验结果只取决于「声明 + 本次绑定的原始取值（含 JSON 类型与未声明名字）」，
+    // 所以按原始绑定的指纹缓存一次：同类引用只跑一次阶段 P + 类型转换。
+    if (validated_bindings_.insert(raw_bindings_fingerprint(logical_path, typed_bindings,
+                                                              bindings)).second) {
+      if (typed_entry || !entry) {
+        check_entry_bindings_typed(root, typed_bindings);
+      } else {
+        check_entry_bindings_text(root, bindings);
+      }
+    }
     Node* cached = find_node(node_key);
     // 缓存子树可能把引用链推过深度上限时**不使用缓存**：聚合量表示不了「哪一次访问」。
     if (cached != nullptr && static_cast<int>(stack_.size()) + cached->height - 1 > kMaxDepth) {
@@ -761,6 +796,8 @@ class Session {
   // 所有创建过的节点都留在这里：AssetRef 持裸 Node*，冷路径重算时要用**新**节点替换
   // nodes_ 里的旧聚合，但旧节点不能死——否则前面解析出的引用就悬垂了。
   // 源位图指针 → 共享副本。一次编译里每个被引用的位图只复制一次。
+  // 已按原始绑定校验过的指纹：同类引用只跑一次阶段 P + 类型转换。
+  std::set<std::string> validated_bindings_;
   // 逻辑路径 → 已解析的 JSON 树。读盘与解析各一次，绑定与校验仍逐次执行。
   std::map<std::string, std::pair<std::shared_ptr<const JsonValue>, std::size_t>> parsed_docs_;
   std::map<const void*, std::shared_ptr<const std::vector<std::uint8_t>>> pixel_cache_;

@@ -588,6 +588,47 @@ std::string identity_text(const JsonValue& value) {
 
 }  // namespace
 
+// 只做绑定形状校验（名字、必需、类型），**不替换**。节点缓存命中前必须跑它：
+// 规范化绑定会丢掉 JSON 类型（{"k":"1"} 与 {"k":1} 同键），也会丢掉未声明的名字
+// （{"extra":0}），只按规范化键命中缓存就会把该报 PXL012 的绑定放过去。
+template <typename Given, typename Convert>
+void check_bindings_impl(const JsonValue& root, const Given& given, bool typed, Convert convert) {
+  ParamPhase phase = run_param_phase(root);
+  for (const auto& entry : given) {
+    if (phase.declarations.find(entry.first) == phase.declarations.end()) {
+      if (typed) fail(codes::k012, "绑定了未声明的参数");
+      fail(codes::k012, "绑定了未声明的参数: "" + entry.first + """);
+    }
+  }
+  for (const auto& entry : phase.declarations) {
+    const auto found = given.find(entry.first);
+    if (found != given.end()) {
+      (void)convert(entry.first, entry.second, found->second);
+      continue;
+    }
+    if (entry.second.fallback == nullptr) {
+      if (typed) fail(codes::k012, "缺少必需参数");
+      fail(codes::k012, "缺少必需参数: "" + entry.first + """);
+    }
+  }
+}
+
+void check_entry_bindings_text(const JsonValue& root,
+                               const std::map<std::string, std::string>& bindings) {
+  check_bindings_impl(root, bindings, false,
+                      [](const std::string& name, const Decl& declaration, const std::string& text) {
+                        return text_binding(name, declaration, text);
+                      });
+}
+
+void check_entry_bindings_typed(const JsonValue& root,
+                                const std::map<std::string, JsonValue>& bindings) {
+  check_bindings_impl(root, bindings, true,
+                      [](const std::string& name, const Decl& declaration, const JsonValue& value) {
+                        return typed_binding(name, declaration, value);
+                      });
+}
+
 Doc bind_document(std::size_t doc_bytes, const JsonValue& root,
                   const std::map<std::string, std::string>& bindings,
                   const std::string& document_path) {

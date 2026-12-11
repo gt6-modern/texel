@@ -30,6 +30,14 @@ namespace texel {
 // 替换作用在**整棵解析树**上并返回持有该树的新 Doc：Doc 里的值域字段（例如
 // ParamDecl.integer_default）装不下超出 int64 的规范整数字面量，树才是权威来源。
 
+// 只做绑定形状校验（名字、必需、类型），不替换。会话在**节点缓存命中前**调用它：
+// 规范化绑定会丢掉 JSON 类型（{"k":"1"} 与 {"k":1} 同键）与未声明名字（{"extra":0}），
+// 只按规范化键命中就会让该报 PXL012 的绑定通过。开销是阶段 P + 类型转换，不含替换。
+void check_entry_bindings_text(const JsonValue& root,
+                               const std::map<std::string, std::string>& bindings);
+void check_entry_bindings_typed(const JsonValue& root,
+                                const std::map<std::string, JsonValue>& bindings);
+
 // bindings：参数名 → 值文本。值文本按声明类型解析（不做隐式转换，§6.3）。
 Doc bind_document(std::size_t doc_bytes, const JsonValue& root,
                   const std::map<std::string, std::string>& bindings,
