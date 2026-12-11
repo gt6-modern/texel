@@ -704,11 +704,17 @@ class Session {
       if (!has_png_signature(png)) {
         fail_chained(codes::k009, "asset 声明为 png，但实际字节不是 PNG: " + child_path);
       }
+      // 预算已经超了就不再解析**任何**后续 PNG 的结构：否则一个坏 IHDR 的 CRC 会抢在
+      // 阶段 B 的 PXL011 之前报出 PXL006，而超预算是更早发生的既成事实。签名检查仍在前，
+      // 因为「声明 png 实际不是 PNG」是 §11.1 R2 的类型问题，先于 R4 的预算。
+      if (pixel_budget_.exceeded()) {
+        return Ref();
+      }
       const PngHeader header = read_png_header(png);
       pixel_budget_.add(static_cast<std::int64_t>(header.width) * header.height, child_path,
                         chain(child_path));
       if (pixel_budget_.exceeded()) {
-        // 已超预算：后面的 PNG 一律不再解码（仍继续解析，让 R2 的 PXL009/PXL008 优先）。
+        // 本次计入后超预算：不解码，阶段 B 会报 PXL011。
         Ref ref;
         ref.width = header.width;
         ref.height = header.height;
@@ -731,7 +737,8 @@ class Session {
 
   std::string read(const std::string& logical_path, const std::string& kind,
                    const std::string& role) {
-    const ResolveResult result = resolver_.resolve(logical_path, kind);
+    // 按值接住结果会**再复制一整份文件缓冲**（PNG 可达数十 MiB），而这里只取它的字节。
+    ResolveResult result = resolver_.resolve(logical_path, kind);
     if (result.status == ResolveStatus::kOk) {
       // 声明的 kind 与实际字节不符（声明 pxl、实际是 PNG）：§11.1 的 PXL009 先于大小边界。
       if (result.too_large) {
@@ -747,12 +754,17 @@ class Session {
         file_budget_.add(1, logical_path, chain(logical_path));
       }
       record_file(role, kind, logical_path, result.bytes);
-      return result.bytes;
+      return std::move(result.bytes);
     }
     if (result.status == ResolveStatus::kMissing) {
       fail_chained(codes::k009, "依赖不存在: " + logical_path);
     }
     // kCaseMismatch 与 kEscape 同码不同因：外部目录的存在性不得经由错误码泄露。
+    // 但**文案必须指向真实原因**——越界路径说成"大小写不符"会让使用者去查一个不存在的
+    // 拼写问题。两者同为 PXL008，外部可见的只有说明。
+    if (result.status == ResolveStatus::kEscape) {
+      fail_chained(codes::k008, "依赖路径越出资产根目录: " + logical_path);
+    }
     fail_chained(codes::k008, "依赖路径不符合逻辑路径的实际拼写: " + logical_path);
   }
 

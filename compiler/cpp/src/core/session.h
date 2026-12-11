@@ -28,6 +28,9 @@ struct Compiled {
 //
 // bindings 只影响**入口**文档；子文档的参数由 asset 声明里的 params 映射给出（§5.2/§6.3）。
 // 失败一律抛 PxlException，detail 已含「（引用链: …）」（§9.3）；宿主 I/O 失败是 IoException。
+// 第三种情况是**宿主资源不足**：会话内的分配失败会以 std::bad_alloc 穿出，不当成格式错误
+// 也不转成 PxlException——C ABI 与 CLI 把它报成宿主错误（CLI001 / TEXEL_ERR_HOST），
+// 与「文档不合法」区分开，否则调用方会把内存不足当成输入问题去改文档。
 Compiled session_compile(const std::string& entry_logical_path, const AssetResolver& resolver,
                          const std::map<std::string, std::string>& bindings);
 
