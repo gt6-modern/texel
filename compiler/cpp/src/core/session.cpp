@@ -18,6 +18,7 @@
 #include "core/json.h"
 #include "core/num.h"
 #include "core/sha256.h"
+#include "core/validator.h"
 #include "png/reader.h"
 #include "raster/raster.h"
 
@@ -447,7 +448,13 @@ class Session {
     // 转发表与来源类型检查都必须在替换之前：替换之后参引已经变成常量值。
     const std::map<std::string, std::map<std::string, std::string>> forwarded =
         source_kind_table(root);
-    if (source_kinds != nullptr) check_forwarded_origins(root, typed_bindings, *source_kinds);
+    if (source_kinds != nullptr) {
+      // 先验**子文档自己的声明**再判转发来源类型：声明的 params 里若有未知成员，
+      // 那是本文件的 PXL001，而「来源类型不符」是相对声明才成立的下一条结论。
+      // 顺序颠倒会把 PXL001 报成 PXL012，让使用者去查入口的绑定。
+      validate_param_phase(root);
+      check_forwarded_origins(root, typed_bindings, *source_kinds);
+    }
     const bool typed_entry = entry && typed_entry_;
     // 渲染节点身份 = 规范化逻辑路径 + 规范 bindings（§9.2）：同一路径不同绑定是**不同**节点。
     // 键由声明就能算出来（canonical_of 只读 params），**不必先做替换与校验**——把它提到绑定

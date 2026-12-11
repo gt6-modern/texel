@@ -947,6 +947,14 @@ bool inside(std::int64_t width, std::int64_t height, std::int64_t x, std::int64_
   return x >= 0 && x < width && y >= 0 && y < height;
 }
 
+bool op_has_reference(const syntax::RawOp& op) {
+  return deferred_member(*op.value, "x") || deferred_member(*op.value, "y")
+      || deferred_member(*op.value, "w") || deferred_member(*op.value, "h")
+      || deferred_member(*op.value, "x0") || deferred_member(*op.value, "y0")
+      || deferred_member(*op.value, "x1") || deferred_member(*op.value, "y1")
+      || deferred_member(*op.value, "rows");
+}
+
 // 一条 op 裁剪后的像素写入数（§5.0.2 的计数口径）：line 按步数计（越界点也走一步），
 // grid / stamp 按与画布求交后的行列计，mirror 按目标侧面积计。
 std::int64_t op_work(const syntax::Skeleton& doc, const syntax::RawOp& op, int width,
@@ -1051,6 +1059,9 @@ void phase_numbers(syntax::Skeleton& doc, int token_width_value) {
       if (!is_known_op(op.kind)) continue;
       phase_op_numbers(op);
       if (op.kind == "grid") check_token_count(op.rows, token_width_value, "grid op");
+      // 坐标还是参引时（尚未插值）**不计工作量**：占位值 0 会算出 0 交集的假面积，
+      // 而替换后的具体文档会带着真实数值重新走一遍本阶段，那时才该判预算。
+      if (op_has_reference(op)) continue;
       raster_work += op_work(doc, op, doc.width, doc.height, token_width_value, sprite_columns);
       if (raster_work > kMaxRasterWork) {
         fail(codes::k002, "光栅工作 " + number_text(raster_work)
