@@ -679,8 +679,13 @@ int run_main(int argc, char** argv) {
   // 三相位编译（Extension §9/§10）：依赖图、会话预算与光栅化都在 core/session 里，入口也由它
   // 经 resolver 读入——这样「声明 pxl、实际是 PNG」这类类型不符才能先于 JSON 解析报出。
   texel::Compiled compiled;
+  // 冲突检查必须用**读取时那一份**已规范化的根：若编译期间 --asset-root 指向的路径改到别处，
+  // 用 options.asset_root 重新构造出的根会指向新目录，入口/依赖的比对就落在错误的位置上，
+  // 输出可能把已读取的入口覆盖掉却仍报成功。根只在开始时解析一次，此后一律复用它。
+  std::string resolved_root;
   try {
     const texel::FileResolver resolver = texel::FileResolver::rooted_at(options.asset_root);
+    resolved_root = resolver.root();
     compiled = texel::session_compile(options.entry, resolver, binds);
   } catch (const texel::PxlException& error) {
     return format_failure(error.error);
@@ -705,7 +710,7 @@ int run_main(int argc, char** argv) {
 
   // 三个输出冲突必须在**写任何文件之前**判掉（Java Main.java:1130-1162 的同一条判据）：
   // 覆盖入口或依赖会把源文件顶掉却仍报成功；输出与清单同路径会互相覆盖。
-  const std::filesystem::path root(options.asset_root);
+  const std::filesystem::path root(resolved_root);
   const bool writes_manifest = !options.deps.empty() && options.deps != "-";
   // 内部命名空间（锁、暂存、备份）不能被业务输出占用：B 用 -o out.png.texel-lock 就能把
   // A 正在持有的锁文件替换掉——POSIX 上 A 的锁绑在旧 inode，C 随后锁住新 inode，两个发布
