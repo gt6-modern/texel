@@ -238,27 +238,33 @@ struct Node {
 
 // 原始绑定的指纹：名字 + JSON 种类 + 取值。它与**规范化**绑定不同——后者会丢掉 JSON 类型
 // （"1" 与 1 同键）与未声明名字，因此不能用来判断「这次绑定是否已经校验过」。
-// 原始绑定的指纹：名字 + JSON 种类 + 取值。它与**规范化**绑定不同——后者会丢掉 JSON 类型
-// （"1" 与 1 同键）与未声明名字，因此不能用来判断「这次绑定是否已经校验过」。
 // 结果取摘要：指纹只做集合成员判定，不需要原文，而原文可能是 1 MiB 的字面量被 4095 组
-// 绑定各写一遍（SUM：约 4 GiB 常驻）。共享字面量已经在 bind 里做过，这里只保留定长键。
+// 绑定各写一遍（约 4 GiB 常驻）。共享字面量已经在 bind 里做过，这里只保留定长键。
+//
+// 每个字段都带**长度前缀**：绑定名与值都是任意字符串，若只用分隔符拼接，名字或值里恰好
+// 含分隔符的两组不同绑定就会拼出同一段材料、得到同一指纹，第二次便跳过 PXL012 校验。
+void append_field(std::string& out, const std::string& field) {
+  out += std::to_string(field.size());
+  out += '\x1f';
+  out += field;
+}
+
 std::string raw_bindings_fingerprint(const std::string& logical_path,
                                      const std::map<std::string, JsonValue>& typed,
                                      const std::map<std::string, std::string>& text) {
-  std::string material = logical_path;
+  std::string material;
+  append_field(material, logical_path);
+  append_field(material, std::to_string(text.size()));
   for (const auto& entry : text) {
-    material += '\x1f';
-    material += entry.first;
-    material += '=';
-    material += entry.second;
+    append_field(material, std::string(1, 't'));
+    append_field(material, entry.first);
+    append_field(material, entry.second);
   }
   for (const auto& entry : typed) {
-    material += '\x1f';
-    material += entry.first;
-    material += '#';
-    material += std::to_string(static_cast<int>(entry.second.kind));
-    material += '=';
-    material += entry.second.text;
+    append_field(material, std::string(1, 'j'));
+    append_field(material, entry.first);
+    append_field(material, std::to_string(static_cast<int>(entry.second.kind)));
+    append_field(material, entry.second.text);
   }
   return sha256_hex(material);
 }
