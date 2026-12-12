@@ -19,6 +19,7 @@
 #endif
 
 #include "core/doc.h"
+#include "core/utf8.h"
 
 namespace fs = std::filesystem;
 
@@ -281,6 +282,29 @@ ResolveResult MemoryResolver::resolve(const std::string& logical_path,
 
 namespace {
 
+// 目录项名 → UTF-8 字节串，不抛异常：.string() 在 Windows 上会按当前代码页转换，遇到
+// 不可表示的字符直接抛；u8string() 遇到孤立代理项同样抛。这里先取 native()，宽字符平台
+// 按 UTF-16 码元手工编码成 UTF-8（不经过任何代码页），窄字符平台本就是字节串。
+std::string to_bytes(const std::filesystem::path& name) {
+  const std::filesystem::path::string_type& native = name.native();
+  if (sizeof(std::filesystem::path::value_type) == 1) {
+    return std::string(native.begin(), native.end());
+  }
+  std::string out;
+  for (std::size_t i = 0; i < native.size(); ++i) {
+    std::uint32_t unit = static_cast<std::uint16_t>(native[i]);
+    if (unit >= 0xD800 && unit <= 0xDBFF && i + 1 < native.size()) {
+      const std::uint32_t low = static_cast<std::uint16_t>(native[i + 1]);
+      if (low >= 0xDC00 && low <= 0xDFFF) {
+        unit = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+        ++i;
+      }
+    }
+    texel::append_code_point(out, unit);
+  }
+  return out;
+}
+
 std::vector<std::string> split_segments(const std::string& logical_path) {
   std::vector<std::string> segments;
   std::string current;
@@ -380,7 +404,9 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
       throw_io("枚举目录失败: " + current.string() + ": " + failure.message());
     }
     for (const fs::directory_entry& entry : iterator) {
-      const std::string name = entry.path().filename().string();
+      // .string() 在 Windows 上遇到无法用当前代码页表示的目录项会抛转换异常；而"名字不可
+      // 表示"只意味着它不匹配逻辑路径，不该让整个查找失败。to_bytes() 走 UTF-8，不抛。
+      const std::string name = to_bytes(entry.path().filename());
       if (name == segment) {
         exact = true;
         break;
