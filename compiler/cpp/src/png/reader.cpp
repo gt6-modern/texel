@@ -311,6 +311,12 @@ PngImage decode_png(const std::string& bytes) {
       fail_png("chunk " + type + " 的 CRC 不符");
     }
     const bool critical = type[0] >= 'A' && type[0] <= 'Z';
+    // IHDR 之后的每个块都依赖它给出的色彩类型；IHDR 之前出现任何别的块时，"按色彩类型
+    // 判 PLTE/tRNS"用的是尚未定义的值（初值 0），会报出与真实原因无关的长度错。
+    // 规范只允许 IHDR 排第一，所以这里直接按顺序错误拒绝。
+    if (!saw_ihdr && type != "IHDR") {
+      fail_png("IHDR 必须唯一且排第一");
+    }
     if (type == "IHDR") {
       if (saw_ihdr || offset != 8) fail_png("IHDR 必须唯一且排第一");
       if (length != 13) fail_png("IHDR 长度必须是 13");

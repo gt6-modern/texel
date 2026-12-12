@@ -132,6 +132,12 @@ def main():
     if args.pixels:
         print("pixels compared " + str(pixel_compared) + ", mismatches " + str(len(pixel_mismatches)),
               flush=True)
+    # 一个用例都没比对时不能报成功：那等于「两个实现一致」这个结论没有证据。
+    # 保留「确实比对过且没有差异」返回 0 的行为。
+    if compared == 0 and (not args.pixels or pixel_compared == 0):
+        print("differential: 没有可比对的用例（compared " + str(compared)
+              + ", pixels " + str(pixel_compared) + "）", file=sys.stderr, flush=True)
+        return 2
     return 1 if (mismatches or pixel_mismatches) else 0
 
 
