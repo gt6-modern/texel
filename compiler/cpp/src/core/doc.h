@@ -108,4 +108,8 @@ Doc parse_document(const std::string& bytes);
 
 std::string max_doc_bytes_text();
 
+// 只做前置判定（字节上限 / JSON / 顶层对象 / format / 版本分派），不做结构校验。
+// 供「先绑定、后看结构」的调用方使用，避免结构校验抢占首错。
+std::shared_ptr<const JsonValue> parse_document_header(const std::string& bytes);
+
 }  // namespace texel

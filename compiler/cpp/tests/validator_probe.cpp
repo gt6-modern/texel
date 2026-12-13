@@ -47,9 +47,8 @@ int main(int argc, char** argv) {
     // 那一步允许占位值通过（会把「没有 params 却用 $n」报成 OK），所以探针在它之后**再走**
     // 一次完整绑定：首错顺序因此与编译器一致，而不是被结构校验抢占。
     const texel::Doc structured = texel::parse_document(bytes);
-    if (structured.tree != nullptr) {
-      texel::bind_document(bytes.size(), *structured.tree, {}, "");
-    }
+    const std::shared_ptr<const texel::JsonValue> tree = texel::parse_document_header(bytes);
+    texel::bind_document(bytes.size(), *tree, {}, "");
   } catch (const texel::PxlException& failure) {
     // 诊断必须单行：detail 里可能含用户输入带来的换行或 U+2028/2029，
     // 不转义会让结果变成两行，破坏本探针「一行结果」的输出约定。

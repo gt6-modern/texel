@@ -44,7 +44,10 @@ std::string max_doc_bytes_text() {
   return number_text(kMaxDocBytes / (1024 * 1024)) + " MiB";
 }
 
-Doc parse_document(const std::string& bytes) {
+// 前半段：字节上限 → JSON 语法 → 顶层对象性 → format → 版本分派。**不做结构校验**。
+// 完整流程与只需要前置判定的探针共用这一段，两边的首错顺序才不会分叉：结构校验会
+// 抢在绑定之前报错，凡是「先绑再看结构」的调用方都必须绕开它。
+std::shared_ptr<const JsonValue> parse_document_header(const std::string& bytes) {
   // 字节上限必须**在解析之前**判（§11.1 的例外条款）：一份 67 MB 的文档在 JSON
   // 解析阶段就已经超出预算，先解析再判等于没有上限。它优先于 UTF-8 与 JSON 语法错。
   const std::int64_t byte_count = static_cast<std::int64_t>(bytes.size());
@@ -52,25 +55,25 @@ Doc parse_document(const std::string& bytes) {
     fail(codes::k002, "文档 UTF-8 字节数 " + number_text(byte_count) + " 超过 "
          + max_doc_bytes_text());
   }
-
-  // 解析树由返回的 Doc 持有：Asset::params 是指向它的非拥有指针。
   const std::shared_ptr<const JsonValue> tree =
       std::make_shared<const JsonValue>(parse_json(bytes));
   if (!tree->is_object()) fail(codes::k001, "顶层必须是 JSON 对象");
   require_format(*tree);
-
   const std::int64_t version = version_of(*tree);
-  if (version == 1) {
-    Doc doc = validate_document(bytes.size(), *tree, "");
-    doc.tree = tree;
-    return doc;
-  }
+  if (version == 1) return tree;
   if (version >= 0 && version <= 65535) {
     // 只接受当前 wire version 1：合法但不受支持的版本报 PXL007，而不是 PXL001。
     fail(codes::k007, std::string("本 compiler 的档位 ") + conformance_profile()
          + " 不支持 version " + number_text(version));
   }
   fail(codes::k001, "version 超出通用域 0..65535: " + number_text(version));
+}
+
+Doc parse_document(const std::string& bytes) {
+  const std::shared_ptr<const JsonValue> tree = parse_document_header(bytes);
+  Doc doc = validate_document(bytes.size(), *tree, "");
+  doc.tree = tree;
+  return doc;
 }
 
 }  // namespace texel
