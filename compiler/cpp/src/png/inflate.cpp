@@ -34,16 +34,24 @@ struct ShortInput {};
 // 位序按 RFC 1951：字节内低位先出，哈夫曼码本身高位先出（由 build/decode 的规范码表保证）。
 struct BitReader {
   const std::string& data;
-  std::size_t bitpos = 0;
+  // 游标拆成「字节下标 + 字节内位偏移」：直接用总位数会在 size_t 上做 size * 8，一个足够大的
+  // 压缩流（或 32 位宿主上的 512 MiB）就会回绕，把 exhausted() 判成 false 后继续读越界。
+  // 拆开之后两个字段都只增到各自的上限，没有乘法，也没有回绕。
+  std::size_t bytepos = 0;
+  int bitoff = 0;
 
-  BitReader(const std::string& bytes, std::size_t start_bit) : data(bytes), bitpos(start_bit) {}
+  BitReader(const std::string& bytes, std::size_t start_bit)
+      : data(bytes), bytepos(start_bit / 8), bitoff(static_cast<int>(start_bit % 8)) {}
 
-  bool exhausted() const { return bitpos >= data.size() * 8; }
+  bool exhausted() const { return bytepos >= data.size(); }
 
   int bit() {
     if (exhausted()) throw ShortInput{};
-    const int value = (static_cast<std::uint8_t>(data[bitpos >> 3]) >> (bitpos & 7)) & 1;
-    ++bitpos;
+    const int value = (static_cast<std::uint8_t>(data[bytepos]) >> bitoff) & 1;
+    if (++bitoff == 8) {
+      bitoff = 0;
+      ++bytepos;
+    }
     return value;
   }
 
@@ -55,7 +63,15 @@ struct BitReader {
     return value;
   }
 
-  void align_to_byte() { bitpos = (bitpos + 7) & ~static_cast<std::size_t>(7); }
+  void align_to_byte() {
+    if (bitoff != 0) {
+      bitoff = 0;
+      ++bytepos;
+    }
+  }
+
+  // 当前字节位置（对齐后即"已消费的整字节数"），供需要按字节继续读的调用方使用。
+  std::size_t byte_position() const { return bytepos; }
 };
 
 struct Huffman {
@@ -314,7 +330,7 @@ std::vector<std::uint8_t> inflate_zlib_exact(const std::string& compressed, std:
     fail_short();
   }
   in.align_to_byte();
-  const std::size_t trailer = in.bitpos / 8;
+  const std::size_t trailer = in.byte_position();
   if (trailer + 4 > compressed.size()) {
     // 与 Java 同序：缓冲区已满时"流没结束"先于"字节数不足"报。
     if (out.size() == expected) fail_too_long();

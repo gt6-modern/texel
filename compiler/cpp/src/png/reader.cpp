@@ -266,8 +266,10 @@ PngHeader read_png_header(const std::string& bytes) {
   check_signature(bytes);
   const std::size_t ihdr_start = 8 + 8;
   if (bytes.size() < ihdr_start + 13 + 4) fail_png("IHDR 被截断");
+  // 先确认**类型**再查 IHDR 专用的长度与 CRC：首位不是 IHDR 是顺序错误，此时按"长度必须
+  // 是 13"报出会让读者去查一个与真实原因无关的字段。真正是 IHDR 但长度不是 13 仍然拒绝。
+  if (chunk_type_of(bytes, 8 + 4) != "IHDR") fail_png("IHDR 必须唯一且排第一");
   if (uint32_at(bytes, 8) != 13) fail_png("IHDR 长度必须是 13");
-  if (chunk_type_of(bytes, 8 + 4) != "IHDR") fail_png("第一个 chunk 必须是 IHDR");
   if (uint32_at(bytes, ihdr_start + 13) != png_crc32(bytes, 8 + 4, 17)) {
     fail_png("chunk IHDR 的 CRC 不符");
   }

@@ -88,6 +88,13 @@ std::string describe(std::uint32_t unit) {
   } else {
     // 非 ASCII 码元本身无法用单字节表示；诊断只需要定位，按 UTF-8 重新编码更便于人读。
     std::uint32_t code = unit;
+    if (code >= 0xD800 && code <= 0xDFFF) {
+      // 孤立代理项**没有**合法的 UTF-8 编码：按 3 字节分支写出去就是非法序列（CESU-8），
+      // 调用方按 UTF-8 解码时会拿到替换字符或直接拒绝。诊断只需要定位，改成 ASCII 转义。
+      text += "\u" + hex4(unit);
+      text += "' (U+" + hex4(unit) + ")";
+      return text;
+    }
     if (code >= 0x80 && code < 0x800) {
       text.push_back(static_cast<char>(0xC0 | (code >> 6)));
       text.push_back(static_cast<char>(0x80 | (code & 0x3F)));

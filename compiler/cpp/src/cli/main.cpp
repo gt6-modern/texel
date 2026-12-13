@@ -138,20 +138,28 @@ bool stage_file(const std::filesystem::path& target, const std::string& bytes, S
   // 名字被占用时不覆盖：可能是别人预置的链接（跟随就会截断源文件），也可能是并发进程
   // 的正常暂存。换名字重试，仍冲突就受控失败。
   std::FILE* handle = nullptr;
+  std::filesystem::path chosen;  // 只在**独占创建成功之后**才写进 out->temp
   for (int attempt = 0; attempt < 8 && handle == nullptr; ++attempt) {
-    out->temp = target.string() + ".texel-tmp." + unique_suffix();
-    if (create_exclusive(out->temp.string(), &handle)) break;
+    const std::string candidate = target.string() + ".texel-tmp." + unique_suffix();
+    if (create_exclusive(candidate, &handle)) {
+      // 所有权从这一刻开始：out->temp 是**本次调用创建的**那个文件，清理只会删它。
+      chosen = candidate;
+      break;
+    }
     std::error_code probe;
-    const auto status = std::filesystem::symlink_status(out->temp, probe);
+    const auto status = std::filesystem::symlink_status(candidate, probe);
     if (probe || !std::filesystem::exists(status)) {
-      *failure = out->temp.string() + ": 无法创建";
+      *failure = candidate + ": 无法创建";
       return false;
     }
   }
   if (handle == nullptr) {
+    // 八个候选全被占用：一个都不是我们创建的，所以 out->temp 保持为空，
+    // discard_staged 不会去删任何**别人的**文件。
     *failure = target.string() + ": 暂存文件名连续冲突";
     return false;
   }
+  out->temp = chosen;
   const std::size_t written = bytes.empty() ? 0 : std::fwrite(bytes.data(), 1, bytes.size(), handle);
   const bool flushed = std::fflush(handle) == 0;
   const bool closed = std::fclose(handle) == 0;
@@ -396,6 +404,9 @@ std::string conflicting_source(const std::filesystem::path& target,
 }
 
 void discard_staged(const Staged& staged) {
+  // temp 为空表示**本次调用没有创建任何暂存文件**（八个候选名全被占用）：此时不能调用
+  // remove，否则删掉的是别人的文件。
+  if (staged.temp.empty()) return;
   std::error_code ignored;
   std::filesystem::remove(staged.temp, ignored);
 }
