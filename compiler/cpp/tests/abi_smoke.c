@@ -55,6 +55,23 @@ int main(void) {
     texel_result_free(result);
     return 1;
   }
+  /* 失败句柄的三个输出参数必须全部归零：宿主会无差别地读这些访问器，一对"有尺寸却
+     没有像素"的数字会让它在失败之后照样按宽高分配缓冲。 */
+  {
+    int width = -1;
+    int height = -1;
+    size_t rgba_size = (size_t)-1;
+    const unsigned char* pixels = texel_result_pixels(result, &width, &height, &rgba_size);
+    if (pixels != NULL || width != 0 || height != 0 || rgba_size != 0) {
+      texel_result_free(result);
+      return 1;
+    }
+    /* 缺依赖的句柄拿不到像素，但错误码仍必须可读。 */
+    if (texel_result_dependencies_tsv(result) == NULL) {
+      texel_result_free(result);
+      return 1;
+    }
+  }
   texel_result_free(result);
 
   printf("abi_smoke: OK\n");
