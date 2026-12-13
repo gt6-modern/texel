@@ -37,6 +37,13 @@ void write_file(const fs::path& path, const std::string& bytes) {
   std::ofstream out(path, std::ios::binary);
   out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 }
+// 只有「缺少建链接的权限」才允许跳过：其它创建失败是夹具问题，必须报出来。
+bool is_permission_error(const std::filesystem::filesystem_error& failure) {
+  const std::error_code code = failure.code();
+  return code == std::errc::operation_not_permitted || code == std::errc::permission_denied
+      || code == std::errc::function_not_supported;
+}
+
 }  // namespace
 
 int main() {
@@ -49,14 +56,32 @@ int main() {
   // 符号链接在 Windows 上要区分文件/目录（std::filesystem 的 create_symlink 只建文件链接），
   // 而且没有开发者模式或权限时会抛 filesystem_error——测试不能因此整个 abort（0xC0000409
   // 什么信息都不给）。跳过时返回 77，由 CMake 的 SKIP_RETURN_CODE 报成 Skipped。
-  bool symlinks = true;
+  // 两种链接**分别**处理：文件链接成功而目录链接失败时，前者的断言仍然有意义，一起跳过
+  // 会少测一条。只有明确的「缺少权限」才跳过（这台机器确实建不了）；其它创建错误是
+  // 夹具故障，必须报出来，而不是静默缩小覆盖面。
+  bool file_link = false;
+  bool dir_link = false;
   try {
     fs::create_symlink(sandbox / "outside" / "secret.pxl", sandbox / "root" / "link.pxl");
-    fs::create_directory_symlink(sandbox / "outside", sandbox / "root" / "outdir");
+    file_link = true;
   } catch (const fs::filesystem_error& failure) {
-    symlinks = false;
-    std::printf("SKIP symlink assertions: %s\n", failure.what());
+    if (!is_permission_error(failure)) {
+      std::printf("FAIL symlink fixture (file): %s\n", failure.what());
+      return 1;
+    }
+    std::printf("SKIP file symlink: %s\n", failure.what());
   }
+  try {
+    fs::create_directory_symlink(sandbox / "outside", sandbox / "root" / "outdir");
+    dir_link = true;
+  } catch (const fs::filesystem_error& failure) {
+    if (!is_permission_error(failure)) {
+      std::printf("FAIL symlink fixture (dir): %s\n", failure.what());
+      return 1;
+    }
+    std::printf("SKIP dir symlink: %s\n", failure.what());
+  }
+  const bool symlinks = file_link && dir_link;
 
   texel::FileResolver resolver = texel::FileResolver::rooted_at((sandbox / "root").string());
 

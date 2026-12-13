@@ -177,8 +177,10 @@ bool write_file(const char* path, const std::string& bytes) {
   std::FILE* file = std::fopen(path, "wb");
   if (file == nullptr) return false;
   const std::size_t written = std::fwrite(bytes.data(), 1, bytes.size(), file);
-  std::fclose(file);
-  return written == bytes.size();
+  // fclose 会刷新缓冲：只在它成功时才认为字节真的落了盘，否则"写成功但关闭时刷盘失败"
+  // 会被静默当成成功。无论如何都要调用 fclose（释放句柄）。
+  const bool closed = std::fclose(file) == 0;
+  return written == bytes.size() && closed;
 }
 
 std::string digest_of_image(const texel::PngImage& image) {
