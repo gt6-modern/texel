@@ -100,13 +100,11 @@ std::map<std::string, texel::JsonValue> bindings_of(const char* bindings_json) {
   if (!root.is_object()) {
     throw UsageError{"bindings 必须是 JSON 对象"};
   }
+  // 成员值的类型不再在这里预先筛：数组/对象也是合法的 JSON 值，交给强类型绑定校验器
+  // 判定，类型不符报 PXL012——那是格式层面的错误，比"调用用法错误"定位更准。
+  // 只有非对象顶层值才是真正的用法错误（上面已判）。
   for (const auto& entry : root.members) {
-    const texel::JsonValue& value = entry.second;
-    if (value.is_string() || value.is_number() || value.is_boolean()) {
-      out[entry.first] = value;
-    } else {
-      throw UsageError{"绑定的值只能是字符串、数字或布尔: " + entry.first};
-    }
+    out[entry.first] = entry.second;
   }
   return out;
 }
@@ -203,22 +201,11 @@ int texel_abi_version(void) { return TEXEL_ABI_VERSION; }
 const char* texel_version(void) { return kVersion; }
 
 const char* texel_capabilities_json(void) {
-  // 函数内静态 + 线程安全的初始化。用**指针**而不是值：值初始化一旦抛 bad_alloc，
-  // 静态初始化会重试并不断抛出——异常会直接离开这个导出函数。指针版本把失败固定在
-  // 第一次，之后永远走不分配内存的兜底字面量。
-  // 用原子指针而不是一次性的函数内静态值：首次分配失败不该**永久**关掉能力查询。
-  // 失败时下次调用重试，成功一次后就固定住。
-  static std::atomic<const std::string*> cache{nullptr};
-  const std::string* captured = cache.load(std::memory_order_acquire);
-  if (captured == nullptr) {
-    try {
-      captured = new std::string(texel::capabilities_json());
-      cache.store(captured, std::memory_order_release);
-    } catch (...) {
-      return "{\"capabilities_version\":1,\"error\":\"capabilities unavailable\"}";
-    }
-  }
-  return captured->c_str();
+  // 直接交回那份常量字节，不再为它分配内存：档案是编译期字符串，取值不会失败，
+  // 于是既不需要缓存也不需要"分配失败就换一份备份串"的回退。备份串此前是按另一段
+  // 代码手写的，两份形状一旦漂移，宿主就会按缺失字段走错分支——而那只在内存紧张时
+  // 才被触发。现在 ABI 与 CLI 必然读到同一份字节（有测试逐字节比对两者）。
+  return texel::capabilities_text();
 }
 
 int texel_compile(const char* entry_path, const texel_resolver* resolver,
@@ -256,16 +243,19 @@ const char* texel_result_error_message(const texel_result* result) {
 
 const unsigned char* texel_result_pixels(const texel_result* result, int* width, int* height,
                                          size_t* rgba_size) {
+  // 失败句柄一律读写零尺寸：与 texel_result_dependencies_tsv 的处理一致，宿主可以
+  // 无差别地读访问器而不会拿到一对"有尺寸却没有像素"的数字。
+  const bool usable = result != nullptr && result->status == TEXEL_OK;
   if (width != nullptr) {
-    *width = result == nullptr ? 0 : result->width;
+    *width = usable ? result->width : 0;
   }
   if (height != nullptr) {
-    *height = result == nullptr ? 0 : result->height;
+    *height = usable ? result->height : 0;
   }
   if (rgba_size != nullptr) {
-    *rgba_size = result == nullptr ? 0 : result->rgba.size();
+    *rgba_size = usable ? result->rgba.size() : 0;
   }
-  if (result == nullptr || result->rgba.empty()) {
+  if (!usable || result->rgba.empty()) {
     return nullptr;
   }
   return result->rgba.data();
