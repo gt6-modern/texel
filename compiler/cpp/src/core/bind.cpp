@@ -220,7 +220,9 @@ JsonValue literal(const std::string& name, ParamType type, const std::string& te
     if (!is_canonical_integer(text)) {
       fail(codes::k012, "参数 \"" + name + "\" 的整数形式非法: " + text);
     }
-    return make_number(text);
+    // `-0` 与 `0` 是**同一个整数**（§6.4：身份是数学值，不是字符串）。保留原文会让
+    // 同一绑定的规范文本不同，进而算出不同的节点键——同一份文档变成两个渲染节点。
+    return make_number(text == "-0" ? std::string("0") : text);
   }
   if (type == ParamType::kBoolean) {
     if (text != "true" && text != "false") {
