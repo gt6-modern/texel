@@ -117,7 +117,10 @@ NumInfo analyze_number(const std::string& lexeme) {
   }
   if (overflow) {
     // 下界的唯一特例：-9223372036854775808 的幅值超出 long 正半轴，但它本身合法。
-    if (negative && scale == 0 && magnitude_digits == "9223372036854775808") {
+    // scale < 0 的分支已经把小数末尾的零裁掉，magnitude_digits 就是最终幅值，
+    // 所以 -9223372036854775808.0 / .00 与整数写法等价。scale > 0 额外乘 10^scale，
+    // 幅值只会更大，仍须拒绝。
+    if (negative && scale <= 0 && magnitude_digits == "9223372036854775808") {
       return NumInfo{true, true, kMin};
     }
     return out_of_range();

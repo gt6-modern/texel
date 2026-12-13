@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
 
 #include "cli/capabilities.h"
@@ -96,6 +97,19 @@ int main() {
   check(texel::analyze_number("6.5536e4").value == 65536, "num: 6.5536e4");
   check(texel::analyze_number("0.000").value == 0, "num: zero with fraction");
   check(texel::analyze_number("-0").value == 0, "num: negative zero");
+  // INT64_MIN 的幅值在 long 正半轴之外：整数写法与"删掉小数末尾零"的写法都必须成立，
+  // 而正数同幅值（超 INT64_MAX）必须拒绝。
+  check(texel::analyze_number("-9223372036854775808").integral
+        && texel::analyze_number("-9223372036854775808").value
+               == std::numeric_limits<std::int64_t>::min(),
+        "num: INT64_MIN literal");
+  check(texel::analyze_number("-9223372036854775808.0").integral
+        && texel::analyze_number("-9223372036854775808.0").value
+               == std::numeric_limits<std::int64_t>::min(),
+        "num: INT64_MIN with a trailing zero fraction");
+  // 记号本身是整数（integral），但它不在 int64 值域内（in_range 为假）——两个标志分开。
+  check(!texel::analyze_number("9223372036854775808").in_range,
+        "num: magnitude above INT64_MAX is out of range");
   check(!texel::analyze_number("2.5").integral, "num: 2.5 not integral");
   check(!texel::analyze_number("1e-1").integral, "num: 0.1 not integral");
   check(!texel::analyze_number("1.0000000000000001").integral, "num: 1.0000000000000001");
