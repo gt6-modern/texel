@@ -569,12 +569,16 @@ bool replace_file(const std::filesystem::path& from, const std::filesystem::path
 bool uses_internal_namespace(const std::string& path) {
   // 锁文件是**追加**在目标后面（<目标>.texel-lock），暂存与备份则是夹在中间的
   // （<目标>.texel-tmp.<pid>-<n>、<目标>.texel-bak.<n>）——后者后面还有编号，按"结尾匹配"
-  // 永远不命中，所以统一按**子串**判定：这些标记只由本工具产生。
-  static const char* const kReserved[] = {".texel-lock", ".texel-tmp.", ".texel-bak."};
-  for (const char* marker : kReserved) {
-    if (path.find(marker) != std::string::npos) {
-      return true;
-    }
+  // 永远不命中。但也不能按全路径子串判：目录名里出现 `.texel-lock` 是用户合法的命名，
+  // 拿它当冲突会把 `build/.texel-lock-notes/out.png` 这种正常输出拒掉。
+  // 只看**最后一级文件名**：锁、暂存、备份都以目标文件名为基础派生（`<目标>.texel-lock`、
+  // `<目标>.texel-tmp.<pid>-<n>`、`<目标>.texel-bak.<n>`），从不出现在目录名上。
+  // 目录名里带 `.texel-lock` 属于用户自己的命名（`build/.texel-lock-notes/out.png`），
+  // 按它判冲突会拒掉合法输出。
+  const std::size_t sep = path.find_last_of("/\\");
+  const std::string name = sep == std::string::npos ? path : path.substr(sep + 1);
+  for (const char* marker : { ".texel-lock", ".texel-tmp.", ".texel-bak." }) {
+    if (name.find(marker) != std::string::npos) return true;
   }
   return false;
 }
