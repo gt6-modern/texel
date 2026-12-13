@@ -116,7 +116,14 @@ def main():
                         width, height, rgba = corpus.png_ref.decode_rgba8(out_png.read_bytes())
                         observed.append((width, height, hashlib.sha256(rgba).hexdigest()))
                     except Exception as exc:  # noqa: BLE001 - 解码失败本身就是要报的差异
-                        observed.append(("decode", str(exc)))
+                        # 解码失败必须占**同一个位置**，并与成功值同形：这条元组会与另一侧的
+                        # 元组直接比较，也会被 PIXEL MISMATCH 打印成 repr。用二维元组混进三维的
+                        # 列表里，"一侧解码失败"就会被显示成一个只有两项的怪东西，读者无从判断
+                        # 是哪一侧坏了。首项标记成 decode，另两项留空，形状始终是三维。
+                        # 异常文本是 str（normalize/preview 只吃 bytes），但行尾仍要归一：解码器的
+                        # 报错里可能带路径，两侧的路径分隔符不同，不归一会把环境差异当成实现差异。
+                        message = str(exc).replace("\\r\\n", "\\n")
+                        observed.append(("decode", message, ""))
                 pixel_compared += 1
                 if observed[0] != observed[1]:
                     pixel_mismatches.append((label, observed[0], observed[1]))
