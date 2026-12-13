@@ -16,7 +16,13 @@ bool read_all(const char* path, std::string& out) {
   if (file == nullptr) return false;
   char buffer[65536];
   std::size_t read = 0;
-  while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) out.append(buffer, read);
+  // 文档上限是 64 MiB（Core §5.0.2）。这里最多读到上限 + 1 字节：既能把"超限"判出来，
+  // 又不会把一个几百 MiB 的文件整个读进内存再判——探针本身也不该被超大输入拖垮。
+  constexpr std::size_t kProbeMaxBytes = 64u * 1024u * 1024u;
+  while (out.size() <= kProbeMaxBytes
+         && (read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+    out.append(buffer, read);
+  }
   const bool ok = std::ferror(file) == 0;
   std::fclose(file);
   return ok;
@@ -35,11 +41,15 @@ int main(int argc, char** argv) {
     return 2;
   }
   try {
-    // 直接走**完整绑定**路径（声明 → 绑定 → 替换 → 重校验），不再先单独跑一遍结构校验：
-    // 结构校验允许占位值通过，会把「没有 params 却用 $n」报成 OK；而且它会抢在缺参数的
-    // PXL012 之前报未知成员的 PXL001，首错顺序与编译器不一致。
-    const texel::JsonValue root = texel::parse_json(bytes);
-    texel::bind_document(bytes.size(), root, {}, "");
+    // 字节上限、JSON 语法、对象性、format 与**版本分派**都与编译器共用 parse_document 的
+    // 前半段：探针自己 parse_json 会跳过版本分派，把 version:0 的文档带进绑定阶段，而
+    // 编译器在那里之前就报 PXL007。version == 1 时 parse_document 会继续做结构校验，
+    // 那一步允许占位值通过（会把「没有 params 却用 $n」报成 OK），所以探针在它之后**再走**
+    // 一次完整绑定：首错顺序因此与编译器一致，而不是被结构校验抢占。
+    const texel::Doc structured = texel::parse_document(bytes);
+    if (structured.tree != nullptr) {
+      texel::bind_document(bytes.size(), *structured.tree, {}, "");
+    }
   } catch (const texel::PxlException& failure) {
     // 诊断必须单行：detail 里可能含用户输入带来的换行或 U+2028/2029，
     // 不转义会让结果变成两行，破坏本探针「一行结果」的输出约定。
