@@ -276,7 +276,15 @@ ResolveResult MemoryResolver::resolve(const std::string& logical_path,
   if (found != assets_.end()) {
     return ResolveResult::ok(found->second);
   }
-  // 逻辑名缺失与拼写不符在内存 resolver 里无法区分：只有真实目录才持有实际拼写。
+  // Extension 8.3 要求内存 fixture 给出与真实目录**相同**的三分判定：完全一致 OK；
+  // 仅大小写折叠后相等 CASE_MISMATCH（PXL008）；否则 MISSING（PXL009）。保存的键就是原始
+  // 拼写，所以折叠后能对上就说明"拼写不符"而不是"不存在"——这不需要宿主文件系统。
+  const std::string folded = ascii_lower(logical_path);
+  for (const auto& entry : assets_) {
+    if (ascii_lower(entry.first) == folded) {
+      return ResolveResult::of(ResolveStatus::kCaseMismatch);
+    }
+  }
   return ResolveResult::of(ResolveStatus::kMissing);
 }
 

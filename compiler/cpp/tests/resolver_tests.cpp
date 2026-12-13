@@ -40,6 +40,11 @@ void write_file(const fs::path& path, const std::string& bytes) {
 // 只有「缺少建链接的权限」才允许跳过：其它创建失败是夹具问题，必须报出来。
 bool is_permission_error(const std::filesystem::filesystem_error& failure) {
   const std::error_code code = failure.code();
+  // Windows 建符号链接缺权限报 ERROR_PRIVILEGE_NOT_HELD(1314)，它不映射到通用的
+  // permission_denied：只认后者会让这台机器上 resolver_tests 整个变红，而不是报 Skipped。
+#ifdef _WIN32
+  if (code.value() == 1314) return true;
+#endif
   return code == std::errc::operation_not_permitted || code == std::errc::permission_denied
       || code == std::errc::function_not_supported;
 }
@@ -91,6 +96,16 @@ int main() {
         "resolver: case mismatch is distinct from missing");
   check(resolver.resolve("parts/missing.pxl", "").status == texel::ResolveStatus::kMissing,
         "resolver: missing");
+  // Extension 8.3：内存 fixture 必须给出与真实目录相同的三分判定，否则大小写规则只能
+  // 在 Windows 上被测到，平台无关的语料就用不上它了。
+  texel::MemoryResolver memory;
+  memory.add("parts/blade.pxl", "hello");
+  check(memory.resolve("parts/blade.pxl", "").status == texel::ResolveStatus::kOk,
+        "memory resolver: exact spelling");
+  check(memory.resolve("Parts/blade.pxl", "").status == texel::ResolveStatus::kCaseMismatch,
+        "memory resolver: case mismatch is distinct from missing");
+  check(memory.resolve("parts/absent.pxl", "").status == texel::ResolveStatus::kMissing,
+        "memory resolver: missing");
   check(resolver.resolve("../outside/secret.pxl", "").status == texel::ResolveStatus::kEscape,
         "resolver: dotdot segment is escape");
   if (symlinks) {
