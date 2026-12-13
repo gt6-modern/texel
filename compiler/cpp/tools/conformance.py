@@ -56,7 +56,7 @@ def expected_detail(path):
 
 
 def check_detail(report, label, err, path):
-    """要求 stderr 至少包含 expected.error 里给出的一条原因片段。"""
+    """要求 stderr 至少包含 expected.error_detail 里给出的一条原因片段。"""
     wanted = expected_detail(path)
     if not wanted:
         return True
