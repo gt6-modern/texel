@@ -77,8 +77,9 @@ int main(void) {
   /* 用法错误也必须交回句柄：头文件承诺成功与失败都返回结果，宿主统一 free。
      这条曾被实现漏掉（直接 return 而不写 *out_result），宿主会拿未初始化指针去 free。 */
   /* 回调交回超过 64 MiB、却不是 PNG 的资产，而文档把 kind 声明成 png：必须报 kind 不符
-     (PXL009)，不是文档字节上限(PXL002)。这条同时证明分类发生在复制之前——否则这里
-     会先尝试拷贝 64 MiB。 */
+     (PXL009)，不是文档字节上限(PXL002)。这条**不能**证明分类发生在复制之前：回调已把
+     指针交到库手里，而断言只看返回值。它证明的是分类**结论**正确——外加消息确实指向
+     类型不符，而不是把两种失败混成一个码。 */
   {
     texel_resolver big;
     big.user = NULL;
@@ -90,7 +91,11 @@ int main(void) {
       return 1;
     }
     const char* large_code = texel_result_error_code(large);
-    const int ok = large_code != NULL && strcmp(large_code, "PXL009") == 0;
+    /* 只对码还不够：PXL009 也用于"资源缺失"，那种情况下这条断言会静默通过。
+       消息里必须出现"声明类型与实际资源不符"，才说明走的是 kind 不符这一支。 */
+    const char* large_message = texel_result_error_message(large);
+    const int ok = large_code != NULL && strcmp(large_code, "PXL009") == 0
+        && large_message != NULL && strstr(large_message, "声明类型与实际资源不符") != NULL;
     texel_result_free(large);
     if (!ok) return 1;
   }
