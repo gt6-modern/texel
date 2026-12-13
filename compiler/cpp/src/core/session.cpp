@@ -221,7 +221,6 @@ struct Node {
   std::set<std::string> subtree;
   // 后代逻辑路径 → 从本节点出发的最小/最大边距，以及冷遍历顺序号（越小越先被访问）。
   std::map<std::string, int> min_depth;
-  std::map<std::string, int> max_depth;
   std::map<std::string, int> min_order;
   // 直接子节点（按渲染节点身份）：重建引用链时按**真实边**下降，不能靠深度猜。
   std::map<std::string, Node*> children;
@@ -537,7 +536,6 @@ class Session {
     nodes_[node_key] = node;
     node->subtree.insert(logical_path);
     node->min_depth[logical_path] = 0;
-    node->max_depth[logical_path] = 0;
     node->min_order[logical_path] = order_seq_++;
     node_budget_.add(1, logical_path, chain(logical_path));
     raster_budget_.add(internal_raster_work(node->doc), logical_path, chain(logical_path));
@@ -598,38 +596,6 @@ class Session {
     return cached;
   }
 
-  // 缓存命中越深：链必须**逐层展开**到越界的那一篇，只写「缓存根 -> 目标」是把捷径当成期望。
-  ChainedError depth_breach(Node* cached, int depth_worst, const std::string& target) {
-    ChainedError failure = ChainedError{
-        PxlError{codes::k011, "PXL 引用深度 " + std::to_string(depth_worst) + " 超过 "
-                                + std::to_string(kMaxDepth) + "（经已缓存的子树 " + cached->path
-                                + "）"},
-        std::string()};
-    if (target.empty()) return failure;
-    std::vector<std::string> hops;
-    Node* cursor = cached;
-    int guard = 0;
-    while (cursor->path != target && guard++ < 4096) {
-      Node* step = nullptr;
-      int best = 0;
-      for (const auto& kid : cursor->children) {
-        const auto reach = kid.second->max_depth.find(target);
-        if (reach != kid.second->max_depth.end() && (step == nullptr || reach->second > best)) {
-          best = reach->second;
-          step = kid.second;
-        }
-      }
-      if (step == nullptr) break;
-      hops.push_back(step->path);
-      cursor = step;
-    }
-    std::string walked;
-    for (const std::string& hop : hops) {
-      if (!walked.empty()) walked += " -> ";
-      walked += hop;
-    }
-    return with_chain(std::move(failure), walked);
-  }
 
   Node* find_node(const std::string& key) {
     const auto found = nodes_.find(key);
@@ -702,13 +668,6 @@ class Session {
       const auto known = node->min_depth.find(step.first);
       if (known == node->min_depth.end() || candidate < known->second) {
         node->min_depth[step.first] = candidate;
-      }
-    }
-    for (const auto& step : child->max_depth) {
-      const int candidate = step.second + 1;
-      const auto known = node->max_depth.find(step.first);
-      if (known == node->max_depth.end() || candidate > known->second) {
-        node->max_depth[step.first] = candidate;
       }
     }
     for (const auto& step : child->min_order) {
