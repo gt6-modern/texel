@@ -674,7 +674,12 @@ class Session {
   }
 
   // 把子树的聚合量并进父节点：缓存命中时靠这些量还原「冷遍历会在第几层撞上什么」。
+  // 同一个已完成子节点只并一次：它的子树聚合是**不变的**，重复并入不会改变结果，只会
+  // 让一千次引用重复做同一份合并。按子节点身份去重，而不是按逻辑路径——同一路径可以是
+  // 不同绑定下的不同节点，那些必须各自合并。
   static void absorb(Node* node, Node* child) {
+    const auto known_child = node->children.find(child->key);
+    if (known_child != node->children.end() && known_child->second == child) return;
     node->subtree.insert(child->subtree.begin(), child->subtree.end());
     node->children.emplace(child->key, child);
     for (const auto& step : child->min_depth) {
