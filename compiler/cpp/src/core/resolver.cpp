@@ -469,8 +469,10 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
       fs::path target = fs::read_symlink(current, link_failure);
       if (!link_failure) {
         fs::path absolute_target = target.is_absolute() ? target : (current.parent_path() / target);
-        fs::path normalized = absolute_target.lexically_normal();
-        if (!is_within(normalized, root)) {
+        // lexically_normal 只做词法折叠，不解析路径中**已存在**的重解析点：一个
+        // junction 指向根外、而它的末端恰好不存在时，词法结果是根内，ESCAPE 就被漏掉了。
+        // 与 escapes_root 用同一口径——解析父目录的真实路径再判包含。
+        if (escapes_root(absolute_target, root)) {
           return ResolveResult::of(ResolveStatus::kEscape);
         }
       }
