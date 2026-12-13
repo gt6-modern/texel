@@ -709,7 +709,10 @@ class Session {
   // 8 字节）是 PXL009；有签名但结构非法是 PXL006。
   Ref load_png(const std::string& child_path) {
     try {
-      const std::string png = read(child_path, "png", "dependency");
+      // 阶段 B 已超预算时只看签名，这份 PNG 不会进清单（紧接着就抛 PXL011），
+      // 所以跳过整份文件的 SHA-256。字节本身仍要读：签名判据需要它。
+      const bool over_budget = pixel_budget_.exceeded();
+      const std::string png = read(child_path, "png", "dependency", !over_budget);
       if (!has_png_signature(png)) {
         fail_chained(codes::k009, "asset 声明为 png，但实际字节不是 PNG: " + child_path);
       }
@@ -745,7 +748,7 @@ class Session {
   }
 
   std::string read(const std::string& logical_path, const std::string& kind,
-                   const std::string& role) {
+                   const std::string& role, bool record = true) {
     // 按值接住结果会**再复制一整份文件缓冲**（PNG 可达数十 MiB），而这里只取它的字节。
     ResolveResult result = resolver_.resolve(logical_path, kind);
     if (result.status == ResolveStatus::kOk) {
@@ -762,7 +765,9 @@ class Session {
       if (files_.insert(logical_path).second) {
         file_budget_.add(1, logical_path, chain(logical_path));
       }
-      record_file(role, kind, logical_path, result.bytes);
+      // 预算已超时这一次必然不会被写入清单（紧接着就抛 PXL011），摘要就是白算：
+      // 一个数十 MiB 的 PNG 只为了一个立刻被丢弃的 SHA-256 也要整份散列一遍。
+      if (record) record_file(role, kind, logical_path, result.bytes);
       return std::move(result.bytes);
     }
     if (result.status == ResolveStatus::kMissing) {
