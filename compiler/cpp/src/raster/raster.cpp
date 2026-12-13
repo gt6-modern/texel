@@ -142,7 +142,9 @@ const SpriteSlots& sprite_slots_of(const Doc& doc, const std::string& name, Spri
   }
   if (doc.sprites == nullptr || doc.sprites->find(name) == doc.sprites->end()) {
     // 校验器不变量：被 stamp 引用的 sprite 必然存在（Core §5.8）。
-    fail(codes::k005, "渲染时 stamp 引用了未声明的 sprite "" + name + """);
+    // 相邻字面量拼接："a""b" 是 "ab"，运算符根本不参与。要把名字拼进去，左操作数必须
+    // 是 std::string，否则诊断永远是同一句固定文本，看不出是哪个 sprite 出的问题。
+    fail(codes::k005, std::string("渲染时 stamp 引用了未声明的 sprite \"") + name + "\"");
   }
   const std::vector<std::string>& sprite_rows = *doc.sprites->at(name);
   const int width_per_token = token_width(doc.encoding);
@@ -177,6 +179,9 @@ void draw_sprite_stamp(std::uint8_t* buffer, int width, int height, const Doc& d
   const long y_begin = std::max(0L, static_cast<long>(op.y));
   const long x_end = std::min(static_cast<long>(width), static_cast<long>(op.x) + static_cast<long>(columns));
   const long y_end = std::min(static_cast<long>(height), static_cast<long>(op.y) + static_cast<long>(rows));
+  // 交集为空就没有任何可见像素：直接返回，不进入行循环。注释说的"先求交"必须真的
+  // 体现在行为上——完全越界的 stamp 不该按 sprite 尺寸逐行遍历。
+  if (x_begin >= x_end || y_begin >= y_end) return;
   for (long y = y_begin; y < y_end; ++y) {
     const long destination_row = y - static_cast<long>(op.y);
     const std::size_t row_index = static_cast<std::size_t>(
