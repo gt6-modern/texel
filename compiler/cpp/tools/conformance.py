@@ -41,6 +41,29 @@ def expected_code(path):
     return text.split()[0]
 
 
+def expected_detail(path):
+    """expected.error 首行之后的每一行都是一条**必须出现**的原因片段。
+
+    只比错误码会放过"码对了、原因完全不相干"的回归：同一个 PXL012 可能来自缺参数、
+    类型不符或未声明名字。没有后续行时返回空表，行为与改动前一致。
+    """
+    text = read_text(path)
+    lines = [line.strip() for line in text.splitlines()[1:]]
+    return [line for line in lines if line]
+
+
+def check_detail(report, label, err, path):
+    """要求 stderr 至少包含 expected.error 里给出的一条原因片段。"""
+    wanted = expected_detail(path)
+    if not wanted:
+        return True
+    if any(fragment in err for fragment in wanted):
+        return True
+    report.fail(label, "stderr lacks the expected reason (" + wanted[0][:60]
+                + "): " + err.strip()[:120])
+    return False
+
+
 def binding_text(value):
     """Binding values reach --bind as their declared-type text, never as JSON."""
     if isinstance(value, bool):
@@ -309,6 +332,8 @@ def check_png_case(binary, suite, case_dir, report, tmpdir):
         report.fail(name, "stderr code " + (seen.group(0) if seen else "none") + ", want " + want
                      + ": " + err.strip()[:120])
         return
+    if not check_detail(report, name, err, case_dir / "expected.error"):
+        return
     report.pass_()
 
 
@@ -334,6 +359,8 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
             if seen is None or seen.group(0) != want:
                 report.fail(label, "stderr code " + (seen.group(0) if seen else "none") + ", want "
                              + want + ": " + err.strip()[:120])
+                return
+            if not check_detail(report, label, err, case_dir / "expected.error"):
                 return
         report.pass_()
         return
