@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <map>
+#include <cstring>
 #include <new>
 #include <string>
 #include <utility>
@@ -11,6 +12,7 @@
 
 #include "cli/capabilities.h"
 #include "core/error.h"
+#include "core/doc.h"
 #include "core/json.h"
 #include "core/manifest.h"
 #include "core/resolver.h"
@@ -45,7 +47,7 @@ class CallbackResolver : public texel::AssetResolver {
   explicit CallbackResolver(const texel_resolver* resolver) : resolver_(resolver) {}
 
   texel::ResolveResult resolve(const std::string& logical_path,
-                               const std::string& /*expected_kind*/) const override {
+                               const std::string& expected_kind) const override {
     if (resolver_ == nullptr || resolver_->read == nullptr) {
       return texel::ResolveResult::of(texel::ResolveStatus::kMissing);
     }
@@ -59,6 +61,27 @@ class CallbackResolver : public texel::AssetResolver {
         // 空 PXL 应当走到 JSON 解析并报 PXL001，而不是 PXL009。
         if (bytes == nullptr && size > 0) {
           return texel::ResolveResult::of(texel::ResolveStatus::kMissing);
+        }
+        // 与 FileResolver 同口径（resolver.cpp:491-517）：超限字节在**复制之前**分类，
+        // 否则一个 200 MiB 的资产会被整块拷进 string 才判错。kind 与真实字节不符仍优先，
+        // 因为 Extension 11.1 判的是「声明 kind 与实际资源不符」，而 64 MiB 限的是文档。
+        if (size > static_cast<std::size_t>(texel::kMaxDocBytes)) {
+          const bool png = size >= 8 && bytes != nullptr
+              && std::memcmp(bytes, "\x89PNG\r\n\x1a\n", 8) == 0;
+          texel::ResolveResult large = texel::ResolveResult::of(texel::ResolveStatus::kOk);
+          if ("pxl" == expected_kind && png) {
+            large.too_large = true;
+            large.over_limit = true;
+            return large;
+          }
+          if ("png" == expected_kind && !png) {
+            large.too_large = true;
+            return large;
+          }
+          if (!png) {
+            large.over_limit = true;
+            return large;
+          }
         }
         return texel::ResolveResult::ok(
             bytes == nullptr ? std::string() : std::string(reinterpret_cast<const char*>(bytes), size));

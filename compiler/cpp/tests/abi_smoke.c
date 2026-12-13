@@ -4,6 +4,33 @@
 
 #include "texel.h"
 
+/* 声明 png、实际是 PXL 文本、且超过 64 MiB：kind 不符(PXL009)必须优先于文档字节上限
+   (PXL002)。顺序颠倒时同一份资产在两实现下报不同码。判据只看前 8 字节，所以用静态
+   缓冲区，不真的在堆上分配 64 MiB。 */
+
+static const char* kOversizedDoc =
+    "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,\"encoding\":\"char\",\"palette\":[\"FF0000FF\"],\"layers\":[{\"name\":\"base\",\"blend\":\"normal\",\"ops\":[{\"op\":\"stamp\",\"asset\":\"big\",\"x\":0,\"y\":0}]}],\"assets\":{\"big\":{\"kind\":\"png\",\"path\":\"big.png\"}}}";
+
+static unsigned char oversized[67108865];
+
+static texel_asset_status oversized_pxl(void* user, const char* logical_path,
+                                         size_t logical_path_len,
+                                         const unsigned char** out_bytes, size_t* out_size) {
+  (void)user;
+  /* 入口文档照常交回：texel_compile 的第一个参数是**逻辑路径**，字节也要经 resolver 拿。 */
+  static const char kEntry[] = "entry.pxl";
+  if (logical_path_len == sizeof(kEntry) - 1
+      && memcmp(logical_path, kEntry, logical_path_len) == 0) {
+    *out_bytes = (const unsigned char*)kOversizedDoc;
+    *out_size = strlen(kOversizedDoc);
+    return TEXEL_ASSET_OK;
+  }
+  oversized[0] = '{';
+  *out_bytes = oversized;
+  *out_size = sizeof(oversized);
+  return TEXEL_ASSET_OK;
+}
+
 static texel_asset_status no_assets(void* user, const char* logical_path,
                                    size_t logical_path_len,
                                    const unsigned char** out_bytes, size_t* out_size) {
@@ -49,6 +76,25 @@ int main(void) {
 
   /* 用法错误也必须交回句柄：头文件承诺成功与失败都返回结果，宿主统一 free。
      这条曾被实现漏掉（直接 return 而不写 *out_result），宿主会拿未初始化指针去 free。 */
+  /* 回调交回超过 64 MiB、却不是 PNG 的资产，而文档把 kind 声明成 png：必须报 kind 不符
+     (PXL009)，不是文档字节上限(PXL002)。这条同时证明分类发生在复制之前——否则这里
+     会先尝试拷贝 64 MiB。 */
+  {
+    texel_resolver big;
+    big.user = NULL;
+    big.read = oversized_pxl;
+    texel_result* large = NULL;
+    const int large_status = texel_compile("entry.pxl", &big, NULL, &large);
+    if (large_status != TEXEL_FORMAT_ERROR) {
+      texel_result_free(large);
+      return 1;
+    }
+    const char* large_code = texel_result_error_code(large);
+    const int ok = large_code != NULL && strcmp(large_code, "PXL009") == 0;
+    texel_result_free(large);
+    if (!ok) return 1;
+  }
+
   result = NULL;
   status = texel_check(NULL, &resolver, NULL, &result);
   if (status != TEXEL_USAGE_ERROR || result == NULL) {
