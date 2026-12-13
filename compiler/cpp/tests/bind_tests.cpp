@@ -132,21 +132,22 @@ TextBindings text_bindings_of(const TypedBindings& typed_bindings) {
 }
 
 // bindings.json 的两种载体：{"targets":[{"name":…,"bindings":{…}}]} 与直接的名值表。
-TypedBindings load_bindings_json(const std::string& path) {
-  TypedBindings out;
+// 读取失败必须与"成功读到空对象"区分开：前者是探针没有按指示读取，后者才是空绑定。
+// 返回 false 让调用方以非零状态退出，否则 `--bindings-json missing.json` 会静默报 OK。
+bool load_bindings_json(const std::string& path, TypedBindings* out) {
   std::string bytes;
-  if (!read_all(path.c_str(), bytes)) return out;
+  if (!read_all(path.c_str(), bytes)) return false;
   const texel::JsonValue root = json(bytes);
   const texel::JsonValue* table = &root;
   const texel::JsonValue* targets = root.member("targets");
   if (targets != nullptr && targets->is_array() && !targets->items.empty()) {
     const texel::JsonValue* bindings = targets->items.front().member("bindings");
-    if (bindings == nullptr || !bindings->is_object()) return out;
+    if (bindings == nullptr || !bindings->is_object()) return true;
     table = bindings;
   }
-  if (!table->is_object()) return out;
-  for (const auto& entry : table->members) out.emplace(entry.first, entry.second);
-  return out;
+  if (!table->is_object()) return true;
+  for (const auto& entry : table->members) out->emplace(entry.first, entry.second);
+  return true;
 }
 
 int probe(int argc, char** argv) {
@@ -164,7 +165,10 @@ int probe(int argc, char** argv) {
       if (equals == std::string::npos) return 2;
       bindings.emplace(pair.substr(0, equals), binding_text(json(pair.substr(equals + 1))));
     } else if (argument == "--bindings-json" && has_value) {
-      const TextBindings loaded = text_bindings_of(load_bindings_json(argv[++index]));
+      TypedBindings parsed;
+      // 读不到指定的文件就是用法错误（退出 2）：否则探针会在没读绑定文件的情况下报 OK。
+      if (!load_bindings_json(argv[++index], &parsed)) return 2;
+      const TextBindings loaded = text_bindings_of(parsed);
       for (const auto& item : loaded) bindings[item.first] = item.second;
     } else if (entry.empty()) {
       entry = argument;
