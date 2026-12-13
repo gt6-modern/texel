@@ -5,8 +5,13 @@
  *  - 没有异常穿越边界，没有回调线程，没有全局可变状态；
  *  - 一次调用产出一个结果句柄，句柄拥有全部内存，读完一次性释放。
  *
- * 所有权：texel_compile / texel_check 成功与失败都返回结果句柄（失败时只带错误码），
+ * 所有权：texel_compile / texel_check 成功与失败都返回结果句柄（失败时带状态，取错误码或消息），
  * 必须用 texel_result_free 释放。其余 const char* / 指针都指向句柄内部，句柄释放前有效。
+ *
+ * 用法错误（返回 2）的句柄**没有 PXL 错误码**：`texel_result_error_code()` 返回 NULL，
+ * 消息仍可通过 `texel_result_error_message()` 读到。所以宿主必须先看返回状态，再决定
+ * 是读消息、还是读 PXL 错误码——按顺序无条件读 error_code 会拿到 NULL。
+ * 版本与能力查询返回的是**静态字符串**，不属于结果句柄，也不要释放。
  *
  * 返回码与 CLI 退出码同值，构建脚本可以直接复用：0 成功、2 用法错、3 PXL 语义错、
  * 4 内部失败。注意 4 在 ABI 上的含义比 CLI 窄：宿主的 I/O 条件都通过 texel_asset_status
