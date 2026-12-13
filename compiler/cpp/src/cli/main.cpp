@@ -670,6 +670,12 @@ int run_main(int argc, char** argv) {
       if (argument == "--asset-root") {
         options.asset_root = value;
       } else if (argument == "--deps") {
+        // 显式给出空值是用法错误：`--deps ""` 会让 options.deps 变成空串，而空串与「没给
+        // --deps」在这里不可区分，结果是不写清单却退出 0——调用方以为拿到了依赖表。
+        // 省略 --deps 与 `--deps -` 的行为不变。
+        if (value.empty()) {
+          return usage("--deps 需要非空路径（省略或写 - 表示不写清单）");
+        }
         options.deps = value;
       } else if (argument == "-o" || argument == "--out") {
         if (!options.out.empty()) {
