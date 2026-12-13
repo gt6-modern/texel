@@ -1159,7 +1159,11 @@ void phase_references(syntax::Skeleton& doc, int token_width_value) {
       } else if (op.kind == "erase") {
         // erase 没有 slot 参数，隐含写 slot 0（§5.7）。
       } else if (op.kind == "stamp") {
-        if (!op.asset.empty()) {
+        // 按**来源成员是否存在**分流，不看它是否为空串：`{"op":"stamp","asset":"",...}`
+        // 显式声明了 asset，就该按「未声明的 asset」报 PXL005，而不是掉进 sprite 分支去
+        // 报一个用户根本没写过的 sprite 名字。Java 的 Validator.java:786 同样判 null。
+        const bool has_asset_member = op.value != nullptr && op.value->member("asset") != nullptr;
+        if (has_asset_member) {
           if (!is_reference_text(op.asset) && assets.count(op.asset) == 0) {
             fail(codes::k005, "stamp 引用了未声明的 asset: \"" + op.asset + "\"");
           }
