@@ -154,6 +154,10 @@ int probe(int argc, char** argv) {
   std::string entry;
   std::string asset_root;
   TextBindings bindings;
+  // 参数里的 JSON 解析必须在**这里**就受保护：`--bind n=` 会解析空串并抛 PxlException，
+  // 而 main 不捕获它，探针于是直接终止进程——既没输出单行诊断，也没按约定退出 3。
+  // 格式错误的 --bindings-json 文件走同一条路径。
+  try {
   for (int index = 2; index < argc; ++index) {
     const std::string argument = argv[index];
     const bool has_value = index + 1 < argc;
@@ -175,6 +179,12 @@ int probe(int argc, char** argv) {
     } else {
       return 2;
     }
+  }
+  } catch (const texel::PxlException& failure) {
+    const std::string line = texel::escape_line(texel::format_error(failure.error));
+    std::fwrite(line.data(), 1, line.size(), stdout);
+    std::fputc(10, stdout);
+    return 3;
   }
   if (entry.empty()) {
     std::fprintf(stderr, "usage: bind_tests check <entry> --asset-root <dir> [--bind k=v]...\n");

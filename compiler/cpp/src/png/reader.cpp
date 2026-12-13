@@ -265,10 +265,13 @@ std::uint32_t png_crc32(const std::string& bytes, std::size_t offset, std::size_
 PngHeader read_png_header(const std::string& bytes) {
   check_signature(bytes);
   const std::size_t ihdr_start = 8 + 8;
-  if (bytes.size() < ihdr_start + 13 + 4) fail_png("IHDR 被截断");
-  // 先确认**类型**再查 IHDR 专用的长度与 CRC：首位不是 IHDR 是顺序错误，此时按"长度必须
-  // 是 13"报出会让读者去查一个与真实原因无关的字段。真正是 IHDR 但长度不是 13 仍然拒绝。
+  // 顺序：够读类型 → 类型确实是 IHDR → 才查这个 chunk 自己的长度与完整性。
+  // 反过来的话，一份只有签名加一个零长度辅助块的文件（已有 20 字节，足够读类型）会被报成
+  // "IHDR 被截断"，而真正的问题是首块不是 IHDR——完整解码路径给的正是后者。
+  // 依赖某个 chunk 的取值检查，必须先确认该 chunk 已经出现。
+  if (bytes.size() < 8 + 8 + 4) fail_png("IHDR 被截断");
   if (chunk_type_of(bytes, 8 + 4) != "IHDR") fail_png("IHDR 必须唯一且排第一");
+  if (bytes.size() < ihdr_start + 13 + 4) fail_png("IHDR 被截断");
   if (uint32_at(bytes, 8) != 13) fail_png("IHDR 长度必须是 13");
   if (uint32_at(bytes, ihdr_start + 13) != png_crc32(bytes, 8 + 4, 17)) {
     fail_png("chunk IHDR 的 CRC 不符");
