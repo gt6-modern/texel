@@ -36,8 +36,20 @@ int main() {
   std::vector<texel::Dependency> shuffled = {rows[1], rows[0], rows[1]};
   check(texel::format_manifest(rows) == read_text(case_dir + "expected.dependencies.tsv"),
         "manifest: matches corpus expected.dependencies.tsv byte for byte");
-  check(texel::format_manifest(shuffled) == texel::format_manifest(rows),
-        "manifest: input order and duplicates do not change the bytes");
+  // 与**独立写出的期望文本**比，不要和 format_manifest(rows) 比：那样两侧都由被测函数生成，
+  // 排序一旦失效两边会一起变，断言照样通过。这里用两个不同路径、按与排序结果相反的
+  // 顺序输入，并保留一个重复项来同时钉住排序与去重。
+  const std::string e = "entry\tpxl\tentry.pxl\tE\n";
+  const std::string y = "dependency\tpxl\tparts/zulu.pxl\tZ\n";
+  const std::string b = "dependency\tpxl\tparts/beta.pxl\tB\n";
+  std::vector<texel::Dependency> unordered = {
+      {"entry", "pxl", "entry.pxl", "E"},
+      {"dependency", "pxl", "parts/zulu.pxl", "Z"},
+      {"dependency", "pxl", "parts/beta.pxl", "B"},
+      {"dependency", "pxl", "parts/zulu.pxl", "Z"},
+  };
+  check(texel::format_manifest(unordered) == e + b + y,
+        "manifest: entry first, then dependencies sorted by path, duplicates dropped");
 
   bool threw = false;
   try {
