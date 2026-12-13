@@ -91,7 +91,7 @@ std::string describe(std::uint32_t unit) {
     if (code >= 0xD800 && code <= 0xDFFF) {
       // 孤立代理项**没有**合法的 UTF-8 编码：按 3 字节分支写出去就是非法序列（CESU-8），
       // 调用方按 UTF-8 解码时会拿到替换字符或直接拒绝。诊断只需要定位，改成 ASCII 转义。
-      text += "\u" + hex4(unit);
+      text += "\\u" + hex4(unit);
       text += "' (U+" + hex4(unit) + ")";
       return text;
     }
@@ -196,5 +196,7 @@ std::string logical_path_resolve(const std::string& base_document, const std::st
   }
   return logical_path_normalize(directory + reference);
 }
+
+std::string logical_path_describe(std::uint32_t unit) { return describe(unit); }
 
 }  // namespace texel

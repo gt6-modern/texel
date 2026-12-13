@@ -5,6 +5,7 @@
 #include "cli/capabilities.h"
 #include "core/error.h"
 #include "core/json.h"
+#include "core/logical_path.h"
 #include "core/num.h"
 #include "core/text.h"
 #include "texel.h"
@@ -68,6 +69,10 @@ int main() {
   check(contains(json_failure("\"\\uD83D\\u0041\""), "代理对不完整"), "json: broken pair");
   check(contains(json_failure("\"\\uD83D\""), "高代理项之后缺少低代理项"),
         "json: high without low");
+  // 孤立代理项没有合法的 UTF-8 编码：诊断必须写成 ASCII 转义，不能按 3 字节分支
+  // 编出去（那是非法序列，调用方解码会拿到替换字符）。
+  check(texel::logical_path_describe(0xD83Du) == "'\\uD83D' (U+D83D)",
+        "logical path: surrogate is an ASCII escape");
   check(contains(json_failure("\"a\x01b\""), "字符串里出现未转义的控制字符"),
         "json: raw control character");
   check(contains(json_failure("\"\\x\""), "非法转义"), "json: illegal escape");
