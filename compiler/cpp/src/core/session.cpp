@@ -300,7 +300,11 @@ class Session {
       // chain() 只走已入栈的祖先；被拒绝的这一层还没入栈，链里就缺掉它，读者看到
       // 「第 65 篇」却找不到那一篇是谁。与循环分支同一处理：补上末端。
       std::string depth_chain = chain(logical_path);
-      if (!ends_with(depth_chain, " -> " + logical_path)) {
+      // 待进入的路径**等于栈顶**时（最后一篇自引用撞上深度上限），chain() 的结果已经以
+      // " -> X" 结尾，只按 ends_with 判断就不会再补——被拒的那一跳又丢了，链里剩一次 X
+      // 而读者数不出 65 层。下面循环分支早就用 self_loop 处理了同一条，这里同样处理。
+      const bool depth_self_loop = !stack_.empty() && stack_.back() == logical_path;
+      if (depth_self_loop || !ends_with(depth_chain, " -> " + logical_path)) {
         depth_chain += " -> " + logical_path;
       }
       throw with_chain(std::move(failure), depth_chain);
