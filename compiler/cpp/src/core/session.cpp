@@ -297,7 +297,13 @@ class Session {
                                   + std::to_string(stack_.size()) + " 篇，拒绝再进入第 "
                                   + std::to_string(entering) + " 篇；更深的层未被读取）"},
           std::string()};
-      throw with_chain(std::move(failure), chain(logical_path));
+      // chain() 只走已入栈的祖先；被拒绝的这一层还没入栈，链里就缺掉它，读者看到
+      // 「第 65 篇」却找不到那一篇是谁。与循环分支同一处理：补上末端。
+      std::string depth_chain = chain(logical_path);
+      if (!ends_with(depth_chain, " -> " + logical_path)) {
+        depth_chain += " -> " + logical_path;
+      }
+      throw with_chain(std::move(failure), depth_chain);
     }
     // §10.4 第 3 条：深度在进入更深一层之前判，不随其余预算延后。
     if (std::find(stack_.begin(), stack_.end(), logical_path) != stack_.end()) {
