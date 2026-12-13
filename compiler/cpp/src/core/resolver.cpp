@@ -233,6 +233,21 @@ std::string ascii_lower(std::string text) {
   return text;
 }
 
+// 段比较必须按**原生表示**做，且只折叠 ASCII 字母。`fs::path::string()` 在 Windows 上
+// 按活动代码页把宽字符转成窄字符，非 ASCII 名字会退化成 '?' 或替换字符——两个**不同**的
+// 目录因此折成同一串，`is_within` 就会把根外的目标当成根内，越界判定直接失效。
+// 用 string_type（Windows 上是 wstring）比较就没有这个转换。
+fs::path::string_type fold_native(const fs::path::string_type& text) {
+  fs::path::string_type folded = text;
+  for (auto& unit : folded) {
+    const unsigned long code = static_cast<unsigned long>(unit);
+    if (code >= static_cast<unsigned long>('A') && code <= static_cast<unsigned long>('Z')) {
+      unit = static_cast<fs::path::string_type::value_type>(code - 'A' + 'a');
+    }
+  }
+  return folded;
+}
+
 }  // namespace
 
 bool path_within(const std::string& candidate, const std::string& root, bool case_insensitive) {
@@ -244,7 +259,7 @@ bool path_within(const std::string& candidate, const std::string& root, bool cas
       return false;
     }
     const bool equal = case_insensitive
-        ? ascii_lower(candidate_it->string()) == ascii_lower(root_it->string())
+        ? fold_native(candidate_it->native()) == fold_native(root_it->native())
         : *candidate_it == *root_it;
     if (!equal) {
       return false;
@@ -347,7 +362,7 @@ bool is_within(const fs::path& candidate, const fs::path& root) {
       return false;
     }
     if (kCaseInsensitiveFs) {
-      if (ascii_lower(candidate_it->string()) != ascii_lower(root_it->string())) {
+      if (fold_native(candidate_it->native()) != fold_native(root_it->native())) {
         return false;
       }
     } else if (*candidate_it != *root_it) {
