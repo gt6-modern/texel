@@ -275,8 +275,14 @@ PngHeader read_png_header(const std::string& bytes) {
   // 都齐全的 IHDR 是"长度非法"，不是"被截断"。按 13 判会把后者说成前者，而完整解码路径
   // 对同一份字节报的正是长度错。
   const std::uint32_t declared = uint32_at(bytes, 8);
-  if (bytes.size() < ihdr_start + declared + 4) fail_png("IHDR 被截断");
-  if (uint32_at(bytes, ihdr_start + declared) != png_crc32(bytes, 8 + 4, declared + 4)) {
+  // 用"剩余字节"比较，不用 `start + declared + 4`：declared 是 uint32，最大到 4 GiB，
+  // 而在 32 位 size_t 上这个加法会回绕成一个小值，把明显截断的输入判成完整。
+  // 余量只做一次 size_t 减法（bytes.size() >= ihdr_start 这里恒成立）。
+  const std::size_t remaining = bytes.size() - ihdr_start;
+  if (declared > remaining || remaining - declared < 4) fail_png("IHDR 被截断");
+  const std::size_t declared_size = static_cast<std::size_t>(declared);
+  if (uint32_at(bytes, ihdr_start + declared_size)
+      != png_crc32(bytes, 8 + 4, declared_size + 4)) {
     fail_png("chunk IHDR 的 CRC 不符");
   }
   if (declared != 13) fail_png("IHDR 长度必须是 13");
