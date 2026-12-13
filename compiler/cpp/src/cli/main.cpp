@@ -602,6 +602,25 @@ bool write_file_atomically(const std::filesystem::path& path, const std::string&
 
 // 清单的两条出口：写文件，或 '-' 打到 stdout（Main.java:1186-1192 的同一分支）。
 // 空 deps 表示调用方没要清单，直接成功。
+// 清单是**独立目标**：`check --deps F` 没有 PNG，`compile --deps F -o G` 的锁在 G 上。
+// 两个进程用同一个 F 时，锁必须落在 F 身上，否则它们同时替换同一个文件——实测 8 个并发
+// `check --deps` 有 2 个报 `替换失败: GetLastError=5`（ACCESS_DENIED），而两份内容其实相同，
+// 用户看到的却是 I/O 失败。按 F 取锁后它们排成队，后到的那个重写同一份字节并成功。
+struct ManifestLock {
+  PublishLock lock;
+  bool held = false;
+};
+
+int lock_manifest(const std::string& deps, ManifestLock* guard, std::string* failure) {
+  // 省略或 `-` 都不是文件目标，没有可锁的东西。
+  if (deps.empty() || deps == "-") return 0;
+  if (!guard->lock.acquire(std::filesystem::path(deps), failure)) {
+    return io_failure("CLI003", *failure);
+  }
+  guard->held = true;
+  return 0;
+}
+
 int publish_manifest(const std::string& deps, const std::string& manifest, std::string* failure) {
   if (deps.empty()) {
     return 0;
@@ -614,11 +633,14 @@ int publish_manifest(const std::string& deps, const std::string& manifest, std::
     }
     return 0;
   }
+  ManifestLock guard;
+  if (const int locked = lock_manifest(deps, &guard, failure); locked != 0) return locked;
   if (!write_file_atomically(deps, manifest, failure)) {
     return io_failure("CLI003", *failure);
   }
   return 0;
 }
+
 struct Options {
   std::string mode;
   std::string entry;
@@ -839,6 +861,12 @@ int run_main(int argc, char** argv) {
   PublishLock publish_lock;
   if (!publish_lock.acquire(options.out, &failure)) {
     return io_failure("CLI003", failure);
+  }
+  // 清单是第二个目标，它也有自己的锁：只有 PNG 锁时，两个 `-o` 不同但 `--deps` 相同的
+  // `compile` 会同时替换同一份清单。
+  ManifestLock manifest_lock;
+  if (const int locked = lock_manifest(options.deps, &manifest_lock, &failure); locked != 0) {
+    return locked;
   }
   std::vector<Staged> staged;
   // 兜底清理：暂存文件一旦写盘，任何抛出（例如给备份路径分配内存时 bad_alloc）都会跳过
