@@ -352,11 +352,18 @@ bool is_within(const fs::path& candidate, const fs::path& root) {
 bool escapes_root(const fs::path& path, const fs::path& root) {
   std::error_code failure;
   fs::path real = fs::canonical(path, failure);
-  if (failure) {
-    // 目标不存在：越界判定由调用方的悬空链接检查负责，这里不把缺失说成越界。
-    return false;
-  }
-  return !is_within(real, root);
+  if (!failure) return !is_within(real, root);
+  // canonical 失败有两种原因：目标不存在，或**某一跳链接解析不了**（多余的事务/悬空）。
+  // 后者不能一概说成"不越界"：一个指向 root 之外的 junction 只要末端不存在就会走到这里，
+  // 而调用方的悬空链接检查排在目录枚举之后，等它报出来时代码已经在错误的位置上了。
+  // 所以先解析**父目录**的真实路径，再判断它是否仍在 root 内——父目录存在时这一步有效，
+  // 不存在则退回"由调用方处理"。
+  failure.clear();
+  const fs::path parent = fs::weakly_canonical(path.parent_path(), failure);
+  if (failure) return false;
+  if (!is_within(parent, root)) return true;
+  // 父目录在 root 内：末端的缺失（或悬空）不是越界。
+  return false;
 }
 
 }  // namespace
