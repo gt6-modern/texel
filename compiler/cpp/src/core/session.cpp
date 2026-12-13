@@ -455,9 +455,9 @@ class Session {
       }
       fail_chained(codes::k001, "version 超出通用域 0..65535: " + std::to_string(version));
     }
-    // 转发表与来源类型检查都必须在替换之前：替换之后参引已经变成常量值。
-    const std::map<std::string, std::map<std::string, std::string>> forwarded =
-        source_kind_table(root);
+    // 来源类型检查必须在替换之前（替换之后参引已经变成常量值），也必须在缓存判定之前
+    // （它校验的是**本次**传入的绑定）。转发表本身只服务于"新建节点时的 asset 参数转发"，
+    // 缓存命中路径一次都用不到——所以留到确定要建节点时再算。
     if (source_kinds != nullptr) {
       // 先验**子文档自己的声明**再判转发来源类型：声明的 params 里若有未知成员，
       // 那是本文件的 PXL001，而「来源类型不符」是相对声明才成立的下一条结论。
@@ -531,7 +531,8 @@ class Session {
     node->min_order[logical_path] = order_seq_++;
     node_budget_.add(1, logical_path, chain(logical_path));
     raster_budget_.add(internal_raster_work(node->doc), logical_path, chain(logical_path));
-    resolve_assets(node, forwarded);
+    // 走到这里说明确实要建节点；转发表只在这个分支里被 resolve_assets 消费。
+    resolve_assets(node, source_kind_table(root));
     // 未被任何 stamp 引用的 sprite 对输出没有影响（规范如此，raster_probe 也有同名断言），
     // 但每个节点都会在 Doc::sprites 里留下一份完整正文。4096 个不同绑定的节点指向同一份
     // 含 60 MiB 未使用 sprite 的子文档时，这一项就是数百 GiB 里的另一半。
@@ -560,27 +561,9 @@ class Session {
         cycle_ancestor = static_cast<int>(index);
       }
     }
-    int depth_order = kUnreached;
-    int depth_worst = 0;
-    std::string depth_at;
-    // 前沿 = **最小的越界绝对深度**（同深度再按顺序号取最早）。
-    for (const auto& probe : cached->max_depth) {
-      const int absolute = static_cast<int>(stack_.size()) + probe.second;
-      if (absolute <= kMaxDepth) continue;
-      const auto order = cached->min_order.find(probe.first);
-      const int order_value = order == cached->min_order.end() ? kUnreached : order->second;
-      bool better = absolute < depth_worst || depth_worst == 0;
-      if (!better && absolute == depth_worst && order_value < depth_order) better = true;
-      if (!better) continue;
-      depth_worst = absolute;
-      depth_order = order_value;
-      depth_at = probe.first;
-    }
-    if (cycle_ancestor >= 0 && cycle_order < depth_order) {
-      fail_chained(codes::k010,
-                   "循环引用: " + chain(logical_path) + " -> " + stack_[cycle_ancestor]);
-    }
-    if (depth_order != kUnreached) throw depth_breach(cached, depth_worst, depth_at);
+    // 深度与环在进入这里之前就判过了：调用方用 cached->height 挡掉了"可能超深"的子树，
+    // 用 cached->subtree 挡掉了"子树含当前祖先"。所以这里只需要按实际访问顺序报首个错误，
+    // 不必再对 max_depth 做一遍全表扫描——那段扫描算出的结论与入参处的判据等价。
     if (cycle_ancestor >= 0) {
       fail_chained(codes::k010,
                    "循环引用: " + chain(logical_path) + " -> " + stack_[cycle_ancestor]);
