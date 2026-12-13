@@ -543,6 +543,11 @@ class Session {
     raster_budget_.add(internal_raster_work(node->doc), logical_path, chain(logical_path));
     // 走到这里说明确实要建节点；转发表只在这个分支里被 resolve_assets 消费。
     resolve_assets(node, source_kind_table(root));
+    // resolve_assets 是 Doc::assets 的唯一消费者（session.cpp:651）：每个 stamp 都已经换成
+    // node->refs 里的 Ref，渲染只看 refs/layers/ops/sprites/palette。留着这张表会让每个节点
+    // 各存一份声明（含已规范化的路径与 params），4096 个绑定不同的节点就是 4096 份。
+    // 只在成功之后清：抛出的路径上 Assets 还可能会被外层重读，提前清会让诊断失去上下文。
+    node->doc.assets.clear();
     // 未被任何 stamp 引用的 sprite 对输出没有影响（规范如此，raster_probe 也有同名断言），
     // 但每个节点都会在 Doc::sprites 里留下一份完整正文。4096 个不同绑定的节点指向同一份
     // 含 60 MiB 未使用 sprite 的子文档时，这一项就是数百 GiB 里的另一半。
