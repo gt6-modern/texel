@@ -45,12 +45,30 @@ def run(binary, args, cwd, extra_env=None):
     return completed.returncode, completed.stdout, completed.stderr
 
 
+def manifest_path_of(argv):
+    """从命令行里取出 --deps 的目标路径；没有 --deps 时返回 None。"""
+    for index, value in enumerate(argv):
+        if value == "--deps" and index + 1 < len(argv):
+            return Path(argv[index + 1])
+    return None
+
+
 def observe(binary, case_dir, argv, out_path, extra_env):
     if out_path.exists():
         out_path.unlink()
+    # 依赖清单也要在每次运行前清掉：否则第二次运行看到的是上一次留下的文件，
+    # "清单有没有被写出来"这一差别就被抹平了。
+    deps_path = manifest_path_of(argv)
+    if deps_path is not None and deps_path.exists():
+        deps_path.unlink()
     code, out, err = run(binary, argv, case_dir, extra_env)
     produced = hashlib.sha256(out_path.read_bytes()).hexdigest() if out_path.exists() else ""
-    return code, out, err, produced
+    # 清单的存在性与内容摘要同样属于观察结果：只比 PNG 会漏掉"两次清单不一样"。
+    manifest = ""
+    if deps_path is not None:
+        manifest = (hashlib.sha256(deps_path.read_bytes()).hexdigest()
+                    if deps_path.exists() else "<missing>")
+    return code, out, err, produced, manifest
 
 
 def check_case(binary, suite, case_dir, mode, tmpdir):

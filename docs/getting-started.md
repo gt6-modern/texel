@@ -12,7 +12,7 @@ The Java CLI is distributed in GitHub Releases. Extract it and run `bin/texel-co
 Verified on Linux (gcc) and Windows (MSVC 19.x). macOS is untested — treat it as unsupported until someone runs the gates there.
 
 ```console
-cmake -S compiler/cpp -B build/cpp && cmake --build build/cpp
+cmake -S compiler/cpp -B build/cpp && cmake --build build/cpp --config Release
 build/cpp/texel-compiler-cpp capabilities --json
 build/cpp/texel-compiler-cpp compile ui/panel.pxl --asset-root assets -o build/panel.png --deps build/panel.deps.tsv
 ```

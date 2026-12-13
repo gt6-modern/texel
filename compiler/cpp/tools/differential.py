@@ -62,6 +62,9 @@ def main():
     args = parser.parse_args()
     if args.conformance_dir:
         corpus.CONF = Path(args.conformance_dir)
+        # 用例以 cwd=case_dir 启动，CONF 会同时当作子进程工作目录与 --asset-root 用：
+        # 相对路径在父进程解析一次、在子进程 cwd 下再解析一次，两次落在不同位置。
+        corpus.CONF = corpus.CONF.resolve()
     # 两个 CLI 也都在 cwd=case_dir 下启动，相对路径必须先绝对化。
     args.cpp = str(Path(args.cpp).resolve())
     args.java = str(Path(args.java).resolve())
