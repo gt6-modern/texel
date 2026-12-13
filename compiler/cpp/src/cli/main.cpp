@@ -411,6 +411,23 @@ void discard_staged(const Staged& staged) {
   std::filesystem::remove(staged.temp, ignored);
 }
 
+// 作用域清理：替换失败后要删掉暂存文件，而拼诊断本身会分配内存——若 bad_alloc 正好
+// 在那一刻抛出，紧随其后的清理语句就永远不会执行，暂存文件留在输出目录里。交给析构函数
+// 就与抛出路径无关了。替换成功后 release()，正常路径仍然只做一次原子替换。
+class StagedGuard {
+ public:
+  explicit StagedGuard(Staged& staged) : staged_(&staged) {}
+  StagedGuard(const StagedGuard&) = delete;
+  StagedGuard& operator=(const StagedGuard&) = delete;
+  ~StagedGuard() {
+    if (staged_ != nullptr) discard_staged(*staged_);
+  }
+  void release() { staged_ = nullptr; }
+
+ private:
+  Staged* staged_;
+};
+
 // 提交一组 staged 文件：先把已有目标挪到备份，再逐个换上；中途失败全部回滚。
 bool commit_staged(std::vector<Staged>& staged, std::string* failure) {
   std::error_code code;
@@ -568,12 +585,14 @@ bool write_file_atomically(const std::filesystem::path& path, const std::string&
   if (!stage_file(path, bytes, &staged, failure)) {
     return false;
   }
+  StagedGuard guard(staged);
   std::string why;
   if (!replace_file(staged.temp, path, &why)) {
     *failure = path.string() + ": " + why;
-    discard_staged(staged);
     return false;
   }
+  // 替换成功：暂存文件已经变成目标文件，不能再删。
+  guard.release();
   return true;
 }
 
