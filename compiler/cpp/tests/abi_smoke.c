@@ -113,7 +113,11 @@ int main(void) {
       return 1;
     }
     /* 缺依赖的句柄拿不到像素，但错误码仍必须可读。 */
-    if (texel_result_dependencies_tsv(result) == NULL) {
+    /* 用法错误的句柄拿不到像素，但清单访问器仍必须交回**空串**（不是 NULL）：
+     * 头文件承诺任何句柄都能安全地读这些访问器。只判 NULL 会放过"返回了非空
+     * 垃圾"这种情况，所以还要确认首字节是终止符。 */
+    const char* deps = texel_result_dependencies_tsv(result);
+    if (deps == NULL || deps[0] != '\0') {
       texel_result_free(result);
       return 1;
     }

@@ -42,13 +42,16 @@ def expected_code(path):
 
 
 def expected_detail(path):
-    """expected.error 首行之后的每一行都是一条**必须出现**的原因片段。
+    """规范 §13.2c：expected.error_detail 是**独立**的可选文件，一行一个子串。
 
-    只比错误码会放过"码对了、原因完全不相干"的回归：同一个 PXL012 可能来自缺参数、
-    类型不符或未声明名字。没有后续行时返回空表，行为与改动前一致。
+    它钉的是「拒绝原因」而不是码：一排队 PNG 缺陷都期望 PXL006，只判码时签名错被 CRC
+    分支拒掉也算通过。命中其中**任意一行**即可——规范只约束码、不约束措辞，多行是为了
+    让不同实现的用词都能命中，而不是让实现挑一行敷衍。文件不存在则不判原因，只判码。
     """
-    text = read_text(path)
-    lines = [line.strip() for line in text.splitlines()[1:]]
+    detail = path.parent / "expected.error_detail"
+    if not detail.exists():
+        return []
+    lines = [line.strip() for line in read_text(detail).splitlines()]
     return [line for line in lines if line]
 
 
