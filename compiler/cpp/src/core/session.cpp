@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -232,38 +233,11 @@ struct Node {
   std::vector<std::uint8_t> rgba;
 };
 
-// 原始绑定的指纹：名字 + JSON 种类 + 取值。它与**规范化**绑定不同——后者会丢掉 JSON 类型
-// （"1" 与 1 同键）与未声明名字，因此不能用来判断「这次绑定是否已经校验过」。
-// 结果取摘要：指纹只做集合成员判定，不需要原文，而原文可能是 1 MiB 的字面量被 4095 组
-// 绑定各写一遍（约 4 GiB 常驻）。共享字面量已经在 bind 里做过，这里只保留定长键。
-//
-// 每个字段都带**长度前缀**：绑定名与值都是任意字符串，若只用分隔符拼接，名字或值里恰好
-// 含分隔符的两组不同绑定就会拼出同一段材料、得到同一指纹，第二次便跳过 PXL012 校验。
-void append_field(std::string& out, const std::string& field) {
-  out += std::to_string(field.size());
-  out += '\x1f';
-  out += field;
-}
-
-std::string raw_bindings_fingerprint(const std::string& logical_path,
-                                     const std::map<std::string, JsonValue>& typed,
-                                     const std::map<std::string, std::string>& text) {
-  std::string material;
-  append_field(material, logical_path);
-  append_field(material, std::to_string(text.size()));
-  for (const auto& entry : text) {
-    append_field(material, std::string(1, 't'));
-    append_field(material, entry.first);
-    append_field(material, entry.second);
-  }
-  for (const auto& entry : typed) {
-    append_field(material, std::string(1, 'j'));
-    append_field(material, entry.first);
-    append_field(material, std::to_string(static_cast<int>(entry.second.kind)));
-    append_field(material, entry.second.text);
-  }
-  return sha256_hex(material);
-}
+struct ParsedDocument {
+  std::shared_ptr<const JsonValue> tree;
+  std::size_t bytes = 0;
+  std::optional<ParamPhase> params;
+};
 
 class Session {
  public:
@@ -423,13 +397,8 @@ class Session {
     // 而节点缓存的键要等解析、绑定之后才算得出来——于是每次引用都要重新读盘并重新解析。
     // 这里按**逻辑路径**缓存解析结果：读盘与 JSON 解析各一次，绑定/校验仍逐次进行，
     // 节点缓存（含深度与循环的重判）逻辑完全不动。
-    std::shared_ptr<const JsonValue> parsed;
-    std::size_t doc_bytes = 0;
-    const auto known = parsed_docs_.find(logical_path);
-    if (known != parsed_docs_.end()) {
-      parsed = known->second.first;
-      doc_bytes = known->second.second;
-    } else {
+    ParsedDocument& parsed = parsed_docs_[logical_path];
+    if (!parsed.tree) {
       std::string raw = read(logical_path, "pxl", entry ? "entry" : "dependency");
       // 声明 kind=pxl、实际字节却是 PNG：类型不符（PXL009）先于 PXL 文档大小边界，否则一个超大
       // 的 PNG 会被错误地当成超大 PXL。
@@ -445,11 +414,10 @@ class Session {
       if (pxl_counted_.insert(logical_path).second) {
         byte_budget_.add(static_cast<std::int64_t>(raw.size()), logical_path, stack_);
       }
-      doc_bytes = raw.size();
-      parsed = std::make_shared<const JsonValue>(parse_json(raw));
-      parsed_docs_.emplace(logical_path, std::make_pair(parsed, doc_bytes));
+      parsed.bytes = raw.size();
+      parsed.tree = std::make_shared<const JsonValue>(parse_json(raw));
     }
-    const JsonValue& root = *parsed;
+    const JsonValue& root = *parsed.tree;
     if (!root.is_object()) fail_chained(codes::k001, "顶层必须是 JSON 对象");
     require_format(root);
     const std::int64_t version = version_of(root);
@@ -461,6 +429,8 @@ class Session {
       }
       fail_chained(codes::k001, "version 超出通用域 0..65535: " + std::to_string(version));
     }
+    if (!parsed.params) parsed.params.emplace(validate_param_phase(root));
+    const ParamPhase& params = *parsed.params;
     // 来源类型检查必须在替换之前（替换之后参引已经变成常量值），也必须在缓存判定之前
     // （它校验的是**本次**传入的绑定）。转发表本身只服务于"新建节点时的 asset 参数转发"，
     // 缓存命中路径一次都用不到——所以留到确定要建节点时再算。
@@ -468,7 +438,6 @@ class Session {
       // 先验**子文档自己的声明**再判转发来源类型：声明的 params 里若有未知成员，
       // 那是本文件的 PXL001，而「来源类型不符」是相对声明才成立的下一条结论。
       // 顺序颠倒会把 PXL001 报成 PXL012，让使用者去查入口的绑定。
-      validate_param_phase(root);
       check_forwarded_origins(root, typed_bindings, *source_kinds);
     }
     const bool typed_entry = entry && typed_entry_;
@@ -488,15 +457,10 @@ class Session {
     const std::string node_key = logical_path + "|" + sha256_hex(canonical_text);
     // 缓存键是**规范化**绑定，会丢掉 JSON 类型与未声明的名字；命中前必须按本次绑定重新
     // 校验名字/必需/类型，否则 {"k":"1"} 会借 {"k":1} 的缓存通过（本该 PXL012）。
-    // 校验结果只取决于「声明 + 本次绑定的原始取值（含 JSON 类型与未声明名字）」，
-    // 所以按原始绑定的指纹缓存一次：同类引用只跑一次阶段 P + 类型转换。
-    if (validated_bindings_.insert(raw_bindings_fingerprint(logical_path, typed_bindings,
-                                                              bindings)).second) {
-      if (typed_entry || !entry) {
-        check_entry_bindings_typed(root, typed_bindings);
-      } else {
-        check_entry_bindings_text(root, bindings);
-      }
+    if (typed_entry || !entry) {
+      check_entry_bindings_typed(params, typed_bindings);
+    } else {
+      check_entry_bindings_text(params, bindings);
     }
     Node* cached = find_node(node_key);
     // 缓存子树可能把引用链推过深度上限时**不使用缓存**：聚合量表示不了「哪一次访问」。
@@ -515,10 +479,9 @@ class Session {
     if (cached != nullptr) return cached;
 
     // 只有真正要新建节点时才构建并校验具体文档。
-    Doc doc = typed_entry
-                  ? bind_document_typed(doc_bytes, root, typed_bindings, logical_path)
-                  : (entry ? bind_document(doc_bytes, root, bindings, logical_path)
-                           : bind_document_typed(doc_bytes, root, typed_bindings, logical_path));
+    Doc doc = typed_entry || !entry
+                  ? bind_document_typed(parsed.bytes, root, typed_bindings, logical_path, &params)
+                  : bind_document(parsed.bytes, root, bindings, logical_path, &params);
 
     // 走到这里说明**没有使用**缓存（深度或环的判据把它排除了），但表里可能仍有同一身份的
     // 节点：`-warm` 用例正是这种情况。此时不能新建第二个节点——emplace 会拒绝插入、
@@ -539,8 +502,20 @@ class Session {
     for (Layer& layer : node->doc.layers) {
       auto& ops = layer.ops;
       const auto end = std::remove_if(ops.begin(), ops.end(), [&](const Op& op) {
-        return (op.kind == "rect" || op.kind == "erase")
-            && clip_area(node->doc.width, node->doc.height, op.x, op.y, op.w, op.h) == 0;
+        int w, h;
+        if (op.kind == "rect" || op.kind == "erase") {
+          w = op.w;
+          h = op.h;
+        } else if (op.kind == "pixel") {
+          w = h = 1;
+        } else if (op.kind == "mirror") {
+          // Only clip the destination; out-of-bounds source pixels write transparency.
+          w = op.from_w;
+          h = op.from_h;
+        } else {
+          return false;
+        }
+        return clip_area(node->doc.width, node->doc.height, op.x, op.y, w, h) == 0;
       });
       if (end != ops.end()) {
         ops.erase(end, ops.end());
@@ -781,10 +756,8 @@ class Session {
   // 所有创建过的节点都留在这里：AssetRef 持裸 Node*，冷路径重算时要用**新**节点替换
   // nodes_ 里的旧聚合，但旧节点不能死——否则前面解析出的引用就悬垂了。
   // 源位图指针 → 共享副本。一次编译里每个被引用的位图只复制一次。
-  // 已按原始绑定校验过的指纹：同类引用只跑一次阶段 P + 类型转换。
-  std::set<std::string> validated_bindings_;
-  // 逻辑路径 → 已解析的 JSON 树。读盘与解析各一次，绑定与校验仍逐次执行。
-  std::map<std::string, std::pair<std::shared_ptr<const JsonValue>, std::size_t>> parsed_docs_;
+  // Cache original JSON and static parameter analysis per logical path.
+  std::map<std::string, ParsedDocument> parsed_docs_;
   std::map<const void*, std::shared_ptr<const std::vector<std::uint8_t>>> pixel_cache_;
   std::vector<std::unique_ptr<Node>> owned_nodes_;
   std::map<std::string, Node*> nodes_;

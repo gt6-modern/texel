@@ -113,23 +113,6 @@ const char* type_name(ParamType type) {
   return "asset";
 }
 
-bool parse_declared_type(const std::string& text, ParamType& out) {
-  if (text == "color") {
-    out = ParamType::kColor;
-  } else if (text == "integer") {
-    out = ParamType::kInteger;
-  } else if (text == "boolean") {
-    out = ParamType::kBoolean;
-  } else if (text == "sprite") {
-    out = ParamType::kSprite;
-  } else if (text == "asset") {
-    out = ParamType::kAsset;
-  } else {
-    return false;
-  }
-  return true;
-}
-
 bool contains(const std::vector<std::string>& names, const std::string& value) {
   for (const std::string& name : names) {
     if (name == value) return true;
@@ -149,61 +132,9 @@ std::set<std::string> declared_names(const JsonValue* group) {
 
 // ---------------------------------------------------------------- 声明的模型
 
-// 一条已通过阶段 P 的声明。default 直接指向解析树里的节点：ParamDecl.integer_default
-// 只在 int64 范围内有意义，超出范围的规范整数字面量必须回树里取（§6.4 的域由使用位置判）。
-struct Decl {
-  ParamType type = ParamType::kInteger;
-  const JsonValue* fallback = nullptr;
-};
-
-// std::map 的键序是 byte-wise 的 ASCII 升序：参考实现显式排序，两者同序（契约 2）。
+using Decl = ParamPhase::Decl;
 using Declarations = std::map<std::string, Decl>;
 using Canonical = std::map<std::string, JsonValue>;
-
-// 阶段 P 已经通过，这里的形状必然合法；剩下的分支只可能来自本模块的不变式被破坏，
-// 因此仍然 fail（静默返回空表会把错误推给后面的阶段，换上不相干的码）。
-Declarations read_declarations(const JsonValue& root) {
-  Declarations out;
-  const JsonValue* params = root.member("params");
-  if (params == nullptr) return out;
-  if (!params->is_object()) fail(codes::k001, "\"params\" 必须是对象");
-  for (const auto& entry : params->members) {
-    const JsonValue* type = entry.second.member("type");
-    if (type == nullptr) fail(codes::k001, "参数 \"" + entry.first + "\" 缺少 \"type\"");
-    if (!type->is_string()) {
-      fail(codes::k001, "参数 \"" + entry.first + "\" 的 \"type\" 必须是字符串");
-    }
-    Decl decl;
-    if (!parse_declared_type(type->text, decl.type)) {
-      fail(codes::k001, "参数 \"" + entry.first + "\" 的 type 取值非法: " + type->text);
-    }
-    decl.fallback = entry.second.member("default");
-    out.emplace(entry.first, decl);
-  }
-  return out;
-}
-// 声明数上限由 validate_document 在阶段 6 判——它需要**替换前**的原始树，本模块第 6 步
-// 已经把那个树传进去，所以这里不再需要"把上限错误从阶段 P 里挑出来延后重抛"这套机制。
-struct ParamPhase {
-  Declarations declarations;
-};
-
-ParamPhase run_param_phase(const JsonValue& root) {
-  ParamPhase phase;
-  // 只跑阶段 P：参数阶段必须先于具体文档的结构检查（spec/PXL.md:1443-1448）。
-  // 用整份 validate_document 跑骨架时，骨架上的结构错会抢在"缺少必需参数"之前。
-  validate_param_phase(root);
-  phase.declarations = read_declarations(root);
-  return phase;
-}
-
-// 参引语法与白名单位置（§6.2）跑在**原始树**上：阶段 P 是唯一产生 PXL012 的地方
-// （见 codes.h 的码域），所以这里只接 PXL012。其余错误属于原始树自己的 core 阶段，
-// 而参考实现从不校验原始树——它校验的是替换后的具体文档——因此一律忽略。
-void scan_param_references(const JsonValue& root, std::size_t /*doc_bytes*/) {
-  // 同样只跑阶段 P：原始树的结构错属于"替换后文档"该报的范畴，参考实现也不校验原树。
-  validate_param_phase(root);
-}
 
 // ---------------------------------------------------------------- 字面量与类型
 
@@ -266,10 +197,10 @@ void validate_symbol_values(const Canonical& bound, const Declarations& declarat
     if (declaration == declarations.end()) continue;
     if (!entry.second.is_string()) continue;
     const std::string& value = entry.second.text;
-    if (declaration->second.type == ParamType::kAsset && assets.count(value) == 0) {
+    if (declaration->second.analyzed.type == ParamType::kAsset && assets.count(value) == 0) {
       fail(codes::k012, "参数 \"" + entry.first + "\" 的绑定引用了未声明的 asset: " + value);
     }
-    if (declaration->second.type == ParamType::kSprite && sprites.count(value) == 0) {
+    if (declaration->second.analyzed.type == ParamType::kSprite && sprites.count(value) == 0) {
       fail(codes::k012, "参数 \"" + entry.first + "\" 的绑定引用了未声明的 sprite: " + value);
     }
   }
@@ -330,8 +261,8 @@ const JsonValue& require_reference(const Canonical& values, const Declarations& 
   const auto bound = values.find(name);
   if (bound == values.end()) fail(codes::k012, "引用了未声明的参数: \"" + name + "\"");
   const auto declared = declarations.find(name);
-  if (declared != declarations.end() && declared->second.type != type) {
-    fail(codes::k012, "参数 \"" + name + "\" 声明为 " + type_name(declared->second.type)
+  if (declared != declarations.end() && declared->second.analyzed.type != type) {
+    fail(codes::k012, "参数 \"" + name + "\" 声明为 " + type_name(declared->second.analyzed.type)
          + "，不能出现在需要 " + type_name(type) + " 的位置");
   }
   const JsonValue& value = bound->second;
@@ -400,9 +331,9 @@ JsonValue substitute_op(const JsonValue& op, const Canonical& values,
       }
       const ParamType wanted = name == "asset" ? ParamType::kAsset : ParamType::kSprite;
       const auto declared = declarations.find(bound_name);
-      if (declared != declarations.end() && declared->second.type != wanted) {
+      if (declared != declarations.end() && declared->second.analyzed.type != wanted) {
         fail(codes::k012, "参数 \"" + bound_name + "\" 声明为 "
-             + type_name(declared->second.type) + "，不能出现在需要 " + name + " 的位置");
+             + type_name(declared->second.analyzed.type) + "，不能出现在需要 " + name + " 的位置");
       }
       charge_expansion(budget, bound->second);
       members.emplace_back(name, bound->second);
@@ -526,14 +457,15 @@ JsonValue substitute(const JsonValue& root, const Canonical& values,
 
 template <typename Given, typename Convert>
 Doc bind_and_substitute(std::size_t doc_bytes, const JsonValue& root, const Given& given,
-                       const std::string& document_path, bool typed, Convert convert) {
+                       const std::string& document_path, bool typed, Convert convert,
+                       const ParamPhase* cached_phase) {
   // 顶层对象性由 loader 先判；这里再判一次是因为替换只能作用在对象上（别的形状进来
   // 会被静默改写成对象，报出的码与参考实现无关）。
   if (!root.is_object()) fail(codes::k001, "顶层必须是 JSON 对象");
 
   // 1–2：声明语法 / 引参语法（阶段 P）。
-  ParamPhase phase = run_param_phase(root);
-  scan_param_references(root, doc_bytes);
+  const ParamPhase local_phase = cached_phase == nullptr ? validate_param_phase(root) : ParamPhase{};
+  const ParamPhase& phase = cached_phase == nullptr ? local_phase : *cached_phase;
 
   // 3：绑定存在 / 名字 / 类型。名字与存在性按 ASCII 升序判定，与参考实现同序。
   for (const auto& entry : given) {
@@ -580,12 +512,12 @@ Doc bind_and_substitute(std::size_t doc_bytes, const JsonValue& root, const Give
 
 JsonValue text_binding(const std::string& name, const Decl& declaration,
                        const std::string& given) {
-  return literal(name, declaration.type, given);
+  return literal(name, declaration.analyzed.type, given);
 }
 
 JsonValue typed_binding(const std::string& name, const Decl& declaration,
                         const JsonValue& given) {
-  check_kind(name, declaration.type, given);
+  check_kind(name, declaration.analyzed.type, given);
   return given;
 }
 
@@ -611,8 +543,7 @@ std::string identity_text(const JsonValue& value) {
 // 规范化绑定会丢掉 JSON 类型（{"k":"1"} 与 {"k":1} 同键），也会丢掉未声明的名字
 // （{"extra":0}），只按规范化键命中缓存就会把该报 PXL012 的绑定放过去。
 template <typename Given, typename Convert>
-void check_bindings_impl(const JsonValue& root, const Given& given, bool typed, Convert convert) {
-  ParamPhase phase = run_param_phase(root);
+void check_bindings_impl(const ParamPhase& phase, const Given& given, bool typed, Convert convert) {
   for (const auto& entry : given) {
     if (phase.declarations.find(entry.first) == phase.declarations.end()) {
       if (typed) fail(codes::k012, "绑定了未声明的参数");
@@ -632,17 +563,17 @@ void check_bindings_impl(const JsonValue& root, const Given& given, bool typed, 
   }
 }
 
-void check_entry_bindings_text(const JsonValue& root,
+void check_entry_bindings_text(const ParamPhase& phase,
                                const std::map<std::string, std::string>& bindings) {
-  check_bindings_impl(root, bindings, false,
+  check_bindings_impl(phase, bindings, false,
                       [](const std::string& name, const Decl& declaration, const std::string& text) {
                         return text_binding(name, declaration, text);
                       });
 }
 
-void check_entry_bindings_typed(const JsonValue& root,
+void check_entry_bindings_typed(const ParamPhase& phase,
                                 const std::map<std::string, JsonValue>& bindings) {
-  check_bindings_impl(root, bindings, true,
+  check_bindings_impl(phase, bindings, true,
                       [](const std::string& name, const Decl& declaration, const JsonValue& value) {
                         return typed_binding(name, declaration, value);
                       });
@@ -650,14 +581,14 @@ void check_entry_bindings_typed(const JsonValue& root,
 
 Doc bind_document(std::size_t doc_bytes, const JsonValue& root,
                   const std::map<std::string, std::string>& bindings,
-                  const std::string& document_path) {
-  return bind_and_substitute(doc_bytes, root, bindings, document_path, false, text_binding);
+                  const std::string& document_path, const ParamPhase* phase) {
+  return bind_and_substitute(doc_bytes, root, bindings, document_path, false, text_binding, phase);
 }
 
 Doc bind_document_typed(std::size_t doc_bytes, const JsonValue& root,
                         const std::map<std::string, JsonValue>& bindings,
-                        const std::string& document_path) {
-  return bind_and_substitute(doc_bytes, root, bindings, document_path, true, typed_binding);
+                        const std::string& document_path, const ParamPhase* phase) {
+  return bind_and_substitute(doc_bytes, root, bindings, document_path, true, typed_binding, phase);
 }
 
 std::string canonical_bindings_key(const std::map<std::string, JsonValue>& canonical) {

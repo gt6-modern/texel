@@ -215,6 +215,7 @@ void draw_asset_stamp(std::uint8_t* buffer, int width, int height, const Op& op)
   const long y_begin = std::max(0L, static_cast<long>(op.y));
   const long x_end = std::min(static_cast<long>(width), static_cast<long>(op.x) + columns);
   const long y_end = std::min(static_cast<long>(height), static_cast<long>(op.y) + rows);
+  if (x_begin >= x_end || y_begin >= y_end) return;
   for (long y = y_begin; y < y_end; ++y) {
     const long row_index = y - static_cast<long>(op.y);
     const long source_row = op.flip_y ? (rows - 1 - row_index) : row_index;

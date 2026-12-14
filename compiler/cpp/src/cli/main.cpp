@@ -21,6 +21,7 @@
 #endif
 #include <map>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -185,8 +186,6 @@ bool stage_file(const std::filesystem::path& target, const std::string& bytes, S
   return true;
 }
 
-std::filesystem::path lock_path(const std::filesystem::path& target);
-
 // 整组发布（PNG + 清单）必须跨进程互斥：唯一临时名只能防单个文件写坏，防不住
 // 「PNG 来自 A、清单来自 B」这种混用。用输出旁的锁文件做，不依赖平台原生锁语义。
 class PublishLock {
@@ -198,8 +197,8 @@ class PublishLock {
   PublishLock& operator=(const PublishLock&) = delete;
   ~PublishLock() { release(); }
 
-  bool acquire(const std::filesystem::path& target, std::string* failure) {
-    path_ = lock_path(target);
+  bool acquire(const std::filesystem::path& path, std::string* failure) {
+    path_ = path;
     // 用**操作系统级建议锁**而不是"建文件 + 删文件"：后者有一个真实的 TOCTOU——
     // A、B 同时判定旧锁陈旧，A 删掉并重新加锁，B 随后按路径删掉的其实是 A 的新锁，
     // 互斥就没了。句柄锁由内核在进程退出时释放，不存在"陈旧锁"这个概念，也就不需要
@@ -408,6 +407,19 @@ bool same_target(const std::filesystem::path& first, const std::filesystem::path
       || std::filesystem::equivalent(first, second, code);
 }
 
+bool strict_ancestor(const std::filesystem::path& first, const std::filesystem::path& second) {
+  // Compare canonical parent components using the same host spelling rules as same_target.
+  const std::string ancestor = comparable(first);
+  const auto directory = second.parent_path();
+  for (auto parent = realish(directory.empty() ? "." : directory); !parent.empty();) {
+    if (comparable_spelling(parent) == ancestor) return true;
+    auto next = parent.parent_path();
+    if (next == parent) break;
+    parent = std::move(next);
+  }
+  return false;
+}
+
 // 输出/清单不得覆盖任何**源文件**（入口或依赖）：写完 PNG 就把 .pxl 顶掉，命令还报成功。
 // 只解析发布目标；源路径是在读取时从已打开的句柄取得的。
 std::string conflicting_source(const std::filesystem::path& target,
@@ -591,13 +603,27 @@ bool replace_file(const std::filesystem::path& from, const std::filesystem::path
 #endif
 
 // Reserve internal file names, including the suffixes used by older builds.
-bool uses_internal_namespace(const std::string& path, bool include_legacy = true) {
+bool uses_internal_namespace(const std::string& path) {
   const std::string name = comparable_spelling(std::filesystem::path(path).filename());
   for (const char* prefix : { ".texel-lock.", ".texel-tmp.", ".texel-bak." }) {
     if (name.rfind(prefix, 0) == 0) return true;
   }
-  return include_legacy && (name.find(".texel-lock") != std::string::npos
-      || name.find(".texel-tmp.") != std::string::npos || name.find(".texel-bak.") != std::string::npos);
+  constexpr std::string_view lock_suffix = ".texel-lock";
+  if (name.size() >= lock_suffix.size()
+      && name.compare(name.size() - lock_suffix.size(), lock_suffix.size(), lock_suffix) == 0) {
+    return true;
+  }
+  for (const std::string_view marker : {".texel-tmp.", ".texel-bak."}) {
+    const auto pos = name.rfind(marker);
+    if (pos == std::string::npos) continue;
+    const auto digits = name.find_first_not_of("0123456789", pos + marker.size());
+    if (digits != std::string::npos && digits > pos + marker.size() && name[digits] == '-'
+        && digits + 1 < name.size()
+        && name.find_first_not_of("0123456789", digits + 1) == std::string::npos) {
+      return true;
+    }
+  }
+  return false;
 }
 
 int ensure_output_parent(const std::filesystem::path& target) {
@@ -626,27 +652,6 @@ bool write_file_atomically(const std::filesystem::path& path, const std::string&
   return true;
 }
 
-// 清单的两条出口：写文件，或 '-' 打到 stdout（Main.java:1186-1192 的同一分支）。
-// 空 deps 表示调用方没要清单，直接成功。
-// 清单是**独立目标**：`check --deps F` 没有 PNG，`compile --deps F -o G` 的锁在 G 上。
-// 两个进程用同一个 F 时，锁必须落在 F 身上，否则它们同时替换同一个文件——实测 8 个并发
-// `check --deps` 有 2 个报 `替换失败: GetLastError=5`（ACCESS_DENIED），而两份内容其实相同，
-// 用户看到的却是 I/O 失败。按 F 取锁后它们排成队，后到的那个重写同一份字节并成功。
-struct ManifestLock {
-  PublishLock lock;
-  bool held = false;
-};
-
-int lock_manifest(const std::string& deps, ManifestLock* guard, std::string* failure) {
-  // 省略或 `-` 都不是文件目标，没有可锁的东西。
-  if (deps.empty() || deps == "-") return 0;
-  if (!guard->lock.acquire(std::filesystem::path(deps), failure)) {
-    return io_failure("CLI003", *failure);
-  }
-  guard->held = true;
-  return 0;
-}
-
 int publish_manifest(const std::string& deps, const std::string& manifest, std::string* failure) {
   if (deps.empty()) {
     return 0;
@@ -659,8 +664,8 @@ int publish_manifest(const std::string& deps, const std::string& manifest, std::
     }
     return 0;
   }
-  ManifestLock guard;
-  if (const int locked = lock_manifest(deps, &guard, failure); locked != 0) return locked;
+  PublishLock lock;
+  if (!lock.acquire(lock_path(deps), failure)) return io_failure("CLI003", *failure);
   if (!write_file_atomically(deps, manifest, failure)) {
     return io_failure("CLI003", *failure);
   }
@@ -803,8 +808,13 @@ int run_main(int argc, char** argv) {
       return usage("输出路径占用了内部文件的命名空间: " + options.out);
     }
   }
-  if (writes_manifest && uses_internal_namespace(options.deps, options.mode != "check")) {
+  if (writes_manifest && uses_internal_namespace(options.deps)) {
     return usage("--deps 路径占用了内部文件的命名空间: " + options.deps);
+  }
+  if (options.mode != "check" && writes_manifest
+      && (strict_ancestor(options.out, options.deps)
+          || strict_ancestor(options.deps, options.out))) {
+    return io_failure("CLI003", "输出与清单路径不能互相嵌套");
   }
   // 目标已存在且是目录：Java 在 Main.java:182-186 就按用法错误（exit 2）拒掉，
   // 不能等到 commit 阶段——那时目录会被改名成备份，用户看到的是 I/O 失败。
@@ -888,15 +898,19 @@ int run_main(int argc, char** argv) {
   // PNG 与清单**一组提交**：先各自 stage，再一起 commit。分开做的话，清单写失败会在
   // 磁盘上留下「新 PNG + 旧清单」，而调用方只看到一个退出码 4。
   // 锁必须覆盖"两个目标都提交完"这一段；提前拿、commit 之后自然析构释放。
-  PublishLock publish_lock;
-  if (!publish_lock.acquire(options.out, &failure)) {
-    return io_failure("CLI003", failure);
+  auto first_lock_path = lock_path(options.out);
+  std::filesystem::path second_lock_path;
+  if (writes_manifest) {
+    second_lock_path = lock_path(options.deps);
+    // Ordering by lock identity also handles invocations that swap the targets.
+    if (comparable(second_lock_path) < comparable(first_lock_path)) {
+      std::swap(first_lock_path, second_lock_path);
+    }
   }
-  // 清单是第二个目标，它也有自己的锁：只有 PNG 锁时，两个 `-o` 不同但 `--deps` 相同的
-  // `compile` 会同时替换同一份清单。
-  ManifestLock manifest_lock;
-  if (const int locked = lock_manifest(options.deps, &manifest_lock, &failure); locked != 0) {
-    return locked;
+  PublishLock first_lock, second_lock;
+  if (!first_lock.acquire(first_lock_path, &failure)
+      || (writes_manifest && !second_lock.acquire(second_lock_path, &failure))) {
+    return io_failure("CLI003", failure);
   }
   std::vector<Staged> staged;
   // 兜底清理：暂存文件一旦写盘，任何抛出（例如给备份路径分配内存时 bad_alloc）都会跳过

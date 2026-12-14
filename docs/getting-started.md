@@ -21,7 +21,13 @@ With the Visual Studio generator (the MSVC default) every artifact lands in a pe
 subdirectory and `ctest` needs `-C`: use `build/cpp/Release/texel-compiler-cpp.exe` and
 `ctest --test-dir build/cpp -C Release`.
 
-The C++ CLI supports `capabilities --json`, `compile ENTRY --asset-root ROOT -o OUT`, and `check ENTRY --asset-root ROOT`. Exit codes are `0` for success, `2` for a usage error, `3` for a PXL error, and `4` for a host failure. The C++ CLI does not support the Java CLI's legacy `texel-compiler [-o OUT] PATH...` invocation. Feed the manifest to your build graph so an unchanged `.pxl` and its dependencies skip recompilation.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:ccfbf1ccbf70bb687c5e8d648e1ff7f7a4cdf34d25f53896d176dbafb13200e6 -->
+
+The C++ CLI supports `capabilities --json`, `compile ENTRY --asset-root ROOT -o OUT`, and `check ENTRY --asset-root ROOT`. Exit codes are `0` for success, `2` for a usage error, `3` for a PXL error, and `4` for a host failure. The C++ CLI does not support the Java CLI's legacy `texel-compiler [-o OUT] PATH...` invocation. Feed the manifest to your build graph to track the `.pxl` entry and its dependencies. The manifest does not record `--bind` values or the compiler version. Track each binding value and the compiler build separately in the build graph, or force a rebuild whenever either changes.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 **Unreal.** Run the CLI from a pre-build step (UAT/premake `Target.cs` hook or your own commandlet) and let the editor import the generated PNG from `Content/`. The library links statically if you would rather compile in-process: `texel_compile` returns RGBA8 plus the manifest, and `texel_result_free` releases it.
 

@@ -306,6 +306,8 @@ int main(int argc, char** argv) {
   check_equal(text_failure("[]", {}), "PXL001|顶层必须是 JSON 对象", "shape: top level must be an object");
   check_equal(text_failure(doc_wide(",\"params\":{\"p\":{\"type\":\"sprite\"}},\"sprites\":{\"s\":[\"1\"]},\"layers\":[{\"name\":\"b\",\"blend\":\"normal\",\"ops\":[{\"op\":\"stamp\",\"asset\":\"$p\",\"x\":0,\"y\":0}]}]"), text("p", "s")), "PXL012|参数 \"p\" 声明为 sprite，不能出现在需要 asset 的位置", "use site: sprite param in stamp.asset");
   check_equal(text_failure(with_params("{\"n\":{\"type\":\"integer\",\"default\":1}}"), {}), "<none>", "control: an unused default is legal");
+  check_equal(text_failure(with_params("{\"n\":{\"type\":\"integer\",\"default\":9223372036854775808}}"),
+                           {}), "<none>", "default: unused canonical integer beyond int64 is legal");
 
   check_equal(text_failure(with_params("{\"a\":{\"type\":\"asset\",\"default\":\"z\"}}"), text("a", "w")), "PXL012|参数 \"a\" 的 default 引用了未声明的 asset: z", "symbol default: precedes the binding it would have been checked against");
   check_equal(text_failure("{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,\"encoding\":\"char\",\"palette\":[\"FF0000FF\"],\"params\":{\"a\":{\"type\":\"asset\",\"default\":\"z\"}},\"assets\":{\"z\":{\"kind\":\"pxl\",\"path\":\"z.pxl\"}}" + kFill + "}", text("a", "w")), "PXL012|参数 \"a\" 的绑定引用了未声明的 asset: w", "symbol value: bound asset must be declared");

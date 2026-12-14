@@ -1243,11 +1243,22 @@ Doc build(const syntax::Skeleton& doc) {
 
 }  // namespace
 
-void validate_param_phase(const JsonValue& root) {
+ParamPhase validate_param_phase(const JsonValue& root) {
   if (!root.is_object()) fail(codes::k001, "顶层必须是 JSON 对象");
   syntax::Skeleton doc;
   doc.doc_bytes = 0;
   phase_params(root, doc);
+  ParamPhase phase;
+  // phase_params keeps source order; the map keeps binding checks in ASCII order.
+  if (!doc.params.empty()) {
+    const auto& members = root.member("params")->members;
+    for (std::size_t i = 0; i < doc.params.size(); ++i) {
+      auto& param = doc.params[i];
+      phase.declarations.emplace(param.name, ParamPhase::Decl{
+          std::move(param.decl), members[i].second.member("default")});
+    }
+  }
+  return phase;
 }
 
 Doc validate_document(std::size_t doc_bytes, const JsonValue& root,

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <string>
 
+#include "core/bind.h"
 #include "core/doc.h"
 #include "core/json.h"
 
@@ -27,7 +28,7 @@ struct ValidateOptions {
 
 // 只跑阶段 P（参数声明语法、参引语法、符号默认值）。bindings 侧需要它来"先判参数、再见
 // 结构"：用整份 validate_document 跑一个骨架，骨架上的结构检查会抢在参数错误之前。
-void validate_param_phase(const JsonValue& root);
+ParamPhase validate_param_phase(const JsonValue& root);
 
 Doc validate_document(std::size_t doc_bytes, const JsonValue& root,
                       const std::string& document_path,

@@ -420,13 +420,14 @@ void open_identity(const fs::path& path, FileHandle* out) {
 }
 #endif
 
-bool matches_validated_file(const FileHandle& file, const FileHandle& expected) {
+bool matches_validated_object(const FileHandle& file, const FileHandle& expected) {
 #ifdef _WIN32
   return same_identity(file, expected);
 #else
   struct stat opened {}, validated {};
   return expected.valid() && ::fstat(file.fd, &opened) == 0
-      && ::fstat(expected.fd, &validated) == 0 && S_ISREG(validated.st_mode)
+      && ::fstat(expected.fd, &validated) == 0
+      && (S_ISREG(validated.st_mode) || S_ISDIR(validated.st_mode))
       && opened.st_dev == validated.st_dev && opened.st_ino == validated.st_ino;
 #endif
 }
@@ -434,7 +435,7 @@ bool matches_validated_file(const FileHandle& file, const FileHandle& expected) 
 // Resolve each link before consuming the remaining components. A final
 // canonical path alone loses both dangling links and hops that leave and reenter root.
 bool walk_inside(const fs::path& path, const fs::path& root, fs::path& current,
-                 unsigned& hops, bool& missing) {
+                 unsigned& hops, bool& missing, const FileHandle* parent = nullptr) {
   auto part = path.begin();
   if (path.is_absolute()) {
     if (!is_within(path, root)) return false;
@@ -452,8 +453,16 @@ bool walk_inside(const fs::path& path, const fs::path& root, fs::path& current,
     }
     const fs::path next = current / *part;
     if (!missing) {
+      fs::path lookup = next;
+#ifndef _WIN32
+      if (parent != nullptr) lookup = fs::path(descriptor_path(*parent)) / *part;
+#else
+      // Win32 has no handle-relative open in the supported API.
+      (void)parent;
+#endif
+      parent = nullptr;
       std::error_code failure;
-      const auto status = fs::symlink_status(next, failure);
+      const auto status = fs::symlink_status(lookup, failure);
       if (failure && !is_missing_error(failure)) {
         throw_io("查询路径失败: " + next.string() + ": " + failure.message());
       }
@@ -490,7 +499,7 @@ bool walk_inside(const fs::path& path, const fs::path& root, fs::path& current,
 #endif
       if (link) {
         if (++hops > 40) throw_io("符号链接解析跳数超限: " + next.string());
-        fs::path target = fs::read_symlink(next, failure);
+        fs::path target = fs::read_symlink(lookup, failure);
         if (failure) {
           if (!is_missing_error(failure)) {
             throw_io("读取符号链接失败: " + next.string() + ": " + failure.message());
@@ -543,8 +552,7 @@ bool escapes_root(const fs::path& path, const fs::path& root) {
 }
 
 ResolveStatus match_segment(const fs::path& current, const fs::path& root,
-                            const std::string& segment) {
-  FileHandle dir;
+                            const fs::path& checked, const std::string& segment, FileHandle& dir) {
   const auto missing = [&] {
     return escapes_root(current, root)
         ? ResolveStatus::kEscape : ResolveStatus::kMissing;
@@ -569,7 +577,7 @@ ResolveStatus match_segment(const fs::path& current, const fs::path& root,
 #endif
   fs::path real;
   std::string why;
-  if (!handle_real_path(dir, &real, &why)) return ResolveStatus::kEscape;
+  if (!handle_real_path(dir, &real, &why)) throw_io(why + ": " + current.string());
   if (!is_within(real, root)) return ResolveStatus::kEscape;
 
   bool folded = false;
@@ -586,7 +594,12 @@ ResolveStatus match_segment(const fs::path& current, const fs::path& root,
     throw_io("查询目录类型失败: " + current.string());
   }
   if (!info.Directory) return ResolveStatus::kMissing;
+#endif
+  FileHandle expected;
+  open_identity(checked, &expected);
+  if (!matches_validated_object(dir, expected)) return ResolveStatus::kEscape;
 
+#ifdef _WIN32
   alignas(FILE_ID_BOTH_DIR_INFO) unsigned char buffer[4096];
   while (GetFileInformationByHandleEx(dir.handle, FileIdBothDirectoryInfo, buffer,
                                      sizeof(buffer))) {
@@ -643,22 +656,22 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
   }
   const fs::path root(root_);
   fs::path current = root;
-  fs::path checked;
+  fs::path checked = root;
+  unsigned hops = 0;
+  bool missing = false;
   for (const std::string& segment : split_segments(logical_path)) {
     if (segment.empty() || segment == "." || segment == "..") {
       return ResolveResult::of(ResolveStatus::kEscape);
     }
-    const ResolveStatus spelling = match_segment(current, root, segment);
+    FileHandle dir;
+    const ResolveStatus spelling = match_segment(current, root, checked, segment, dir);
     if (spelling != ResolveStatus::kOk) return ResolveResult::of(spelling);
-    fs::path next = current / segment;
-    // 越界必须在枚举下一段之前判掉，否则外部目录的存在性会泄露成 PXL009。
-    checked = root;
-    unsigned hops = 0;
-    bool missing = false;
-    if (!walk_inside(next, root, checked, hops, missing)) {
+    // Check the new component before enumerating its children. Keep the
+    // verified parent open rather than rewalking the logical path from root.
+    if (!walk_inside(fs::path(segment), root, checked, hops, missing, &dir)) {
       return ResolveResult::of(ResolveStatus::kEscape);
     }
-    current = next;
+    current /= segment;
   }
 
   std::error_code failure;
@@ -691,8 +704,8 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
       throw_io(handle_why + ": " + current.string());
   }
   fs::path real;
-  if (!handle_real_path(file, &real, &handle_why) || !is_within(real, root)
-      || !matches_validated_file(file, expected)) {
+  if (!handle_real_path(file, &real, &handle_why)) throw_io(handle_why + ": " + current.string());
+  if (!is_within(real, root) || !matches_validated_object(file, expected)) {
     return ResolveResult::of(ResolveStatus::kEscape);
   }
   // 先看大小再读：超大文件在整块读取之前就必须被分类。

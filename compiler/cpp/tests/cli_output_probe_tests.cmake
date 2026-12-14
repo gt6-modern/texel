@@ -26,6 +26,19 @@ run_cli(0 "^$" check --deps -)
 run_cli(2 "CLI004: --deps 路径占用了内部文件的命名空间" check
         --deps "${TEST_DIR}/.texel-lock.reserved")
 run_cli(0 "^$" check --deps "${TEST_DIR}/report.texel-lock-notes.tsv")
+run_cli(0 "^$" compile -o "${TEST_DIR}/image.texel-lock-notes.png"
+        --deps "${TEST_DIR}/accepted/accepted/report.texel-tmp.12-3.notes.tsv")
+run_cli(2 "CLI004: 输出路径占用了内部文件的命名空间" compile
+        -o "${TEST_DIR}/image.png.texel-lock")
+run_cli(2 "CLI004: --deps 路径占用了内部文件的命名空间" check
+        --deps "${TEST_DIR}/report.tsv.texel-bak.12-3")
+run_cli(4 "CLI003" compile -o "${TEST_DIR}/nested-a/out.png"
+        --deps "${TEST_DIR}/nested-a/out.png/child.tsv")
+run_cli(4 "CLI003" compile -o "${TEST_DIR}/nested-b/deps.tsv/child.png"
+        --deps "${TEST_DIR}/nested-b/deps.tsv")
+if(EXISTS "${TEST_DIR}/nested-a" OR EXISTS "${TEST_DIR}/nested-b")
+  message(FATAL_ERROR "Nested output targets caused directories to be created")
+endif()
 if(NOT EXISTS "${TEST_DIR}/build/images/out.png"
    OR NOT EXISTS "${TEST_DIR}/build/deps/compile.tsv"
    OR NOT EXISTS "${TEST_DIR}/check/deps/check.tsv")

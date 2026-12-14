@@ -376,7 +376,9 @@ PngImage decode_png(const std::string& bytes) {
       if (idat_ended) fail_png("IDAT 必须连续出现");
       idat_started = true;
       saw_idat = true;
-      idat.append(bytes, data_start, length);
+      // An indexed image without a palette cannot decode. Keep scanning for
+      // structural and CRC errors, including a PLTE that appears after IDAT.
+      if (color_type != 3 || saw_plte) idat.append(bytes, data_start, length);
     } else if (type == "IEND") {
       // 不可达：见到 IEND 的分支在下面直接 break。保留这句只为与 Java PngReader.java:263-265
     // 的判定一一对应（对齐留痕，不是活代码）。
