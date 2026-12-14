@@ -116,6 +116,8 @@ def _writer_layout_problem(data, width, height):
         elif text == "IDAT":
             idat.append(payload)
         elif text == "IEND":
+            if length != 0:
+                return "png: IEND must be empty"
             break
     if (depth, color) != (8, 6):
         return "png: bit depth/colour type " + str(depth) + "/" + str(color) + " != 8/6"
@@ -132,9 +134,12 @@ def _writer_layout_problem(data, width, height):
         return "png: unexpected chunk " + ",".join(chunks)
     stride = 1 + width * 4
     try:
-        rows = zlib.decompress(b"".join(idat))
+        inflater = zlib.decompressobj()
+        rows = inflater.decompress(b"".join(idat))
     except zlib.error as failure:
         return "png: idat does not inflate: " + str(failure)
+    if not inflater.eof or inflater.unused_data or inflater.unconsumed_tail:
+        return "png: IDAT must contain exactly one complete zlib stream"
     if len(rows) != stride * height:
         return "png: inflated " + str(len(rows)) + " bytes, expected " + str(stride * height)
     filters = {rows[index * stride] for index in range(height)}

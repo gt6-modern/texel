@@ -22,9 +22,32 @@ endif()
 run_cli(0 "^$" compile -o "${TEST_DIR}/build/images/out.png"
         --deps "${TEST_DIR}/build/deps/compile.tsv")
 run_cli(0 "^$" check --deps "${TEST_DIR}/check/deps/check.tsv")
-run_cli(0 "^$" check --deps -)
+execute_process(
+  COMMAND "${TEXEL_CLI}" check --deps - entry.pxl --asset-root "${ASSET_ROOT}"
+  RESULT_VARIABLE result OUTPUT_FILE "${TEST_DIR}/stdout.tsv" ERROR_VARIABLE stderr
+  ENCODING UTF8)
+if(NOT "${result}" STREQUAL "0" OR NOT "${stderr}" STREQUAL "")
+  message(FATAL_ERROR "Unexpected check --deps - result: ${result}; stderr=${stderr}")
+endif()
+file(READ "${TEST_DIR}/stdout.tsv" stdout HEX)
+file(READ "${TEST_DIR}/check/deps/check.tsv" manifest HEX)
+if(stdout STREQUAL "" OR NOT stdout STREQUAL manifest)
+  message(FATAL_ERROR "check --deps - must emit the same nonempty bytes as check --deps FILE")
+endif()
 run_cli(2 "CLI004: --deps 路径占用了内部文件的命名空间" check
         --deps "${TEST_DIR}/.texel-lock.reserved")
+run_cli(2 "CLI004: 输出路径占用了内部文件的命名空间" compile
+        -o "${TEST_DIR}/before-lock-dir/.texel-lock.reserved/out.png")
+run_cli(2 "CLI004: --deps 路径占用了内部文件的命名空间" compile
+        -o "${TEST_DIR}/before-png-dir/out.png"
+        --deps "${TEST_DIR}/before-deps-dir/.texel-lock.reserved/report.tsv")
+run_cli(2 "CLI004: --deps 路径占用了内部文件的命名空间" check
+        --deps "${TEST_DIR}/before-check-dir/old.texel-lock/report.tsv")
+foreach(parent before-lock-dir before-png-dir before-deps-dir before-check-dir)
+  if(EXISTS "${TEST_DIR}/${parent}")
+    message(FATAL_ERROR "Reserved path caused an output parent to be created: ${parent}")
+  endif()
+endforeach()
 run_cli(0 "^$" check --deps "${TEST_DIR}/report.texel-lock-notes.tsv")
 run_cli(0 "^$" compile -o "${TEST_DIR}/image.texel-lock-notes.png"
         --deps "${TEST_DIR}/accepted/accepted/report.texel-tmp.12-3.notes.tsv")

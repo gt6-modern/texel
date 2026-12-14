@@ -215,18 +215,17 @@ struct Ref {
 };
 
 struct Node {
-  Node(std::string path_in, std::string key_in, Doc doc_in)
-      : path(std::move(path_in)), key(std::move(key_in)), doc(std::move(doc_in)) {}
+  Node(std::string path_in, Doc doc_in)
+      : path(std::move(path_in)), doc(std::move(doc_in)) {}
 
   // 这棵子树完整遍历过的后代逻辑路径：缓存命中时用来判「祖先是否已在其中」。
   std::set<std::string> subtree;
-  // 直接子节点（按渲染节点身份）：重建引用链时按**真实边**下降，不能靠深度猜。
-  std::map<std::string, Node*> children;
+  // 已合并子树聚合量的直接子节点，按渲染节点身份去重。
+  std::set<const Node*> children;
   // 这棵子树的高度（自身算 1）。
   int height = 1;
 
   std::string path;
-  std::string key;
   Doc doc;
   std::map<std::string, Ref> refs;
   bool rendered = false;
@@ -487,7 +486,7 @@ class Session {
     // 节点：`-warm` 用例正是这种情况。此时不能新建第二个节点——emplace 会拒绝插入、
     // 新节点被销毁，随后拿它的裸指针写 subtree 就是悬垂写（旧实现的行为，靠运气不炸）。
     // 正确做法是复用表内那个对象：冷路径要的只是"重算这条路径的记账"。
-    std::unique_ptr<Node> created(new Node(logical_path, node_key, std::move(doc)));
+    std::unique_ptr<Node> created(new Node(logical_path, std::move(doc)));
     Node* node = created.get();
     owned_nodes_.push_back(std::move(created));
     // 冷路径必须用**新**节点替换同一身份的旧聚合：subtree / height是"这一次遍历"
@@ -600,10 +599,8 @@ class Session {
   // 让一千次引用重复做同一份合并。按子节点身份去重，而不是按逻辑路径——同一路径可以是
   // 不同绑定下的不同节点，那些必须各自合并。
   static void absorb(Node* node, Node* child) {
-    const auto known_child = node->children.find(child->key);
-    if (known_child != node->children.end() && known_child->second == child) return;
+    if (!node->children.insert(child).second) return;
     node->subtree.insert(child->subtree.begin(), child->subtree.end());
-    node->children.emplace(child->key, child);
     if (1 + child->height > node->height) node->height = 1 + child->height;
   }
 

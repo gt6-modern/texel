@@ -441,6 +441,28 @@ bool is_symlink_loop(const std::error_code& code) {
   return code == std::errc::too_many_symbolic_link_levels;
 }
 
+// Keep the original target diagnostics, including symlinks to regular files.
+int check_output_target(const std::filesystem::path& target, const char* label) {
+  std::error_code code;
+  const auto status = std::filesystem::symlink_status(target, code);
+  if (!code && std::filesystem::exists(status)) {
+    const auto kind = std::filesystem::status(target, code).type();
+    if (!code && kind == std::filesystem::file_type::directory) {
+      return usage(std::string(label) + "是一个目录: " + target.string());
+    }
+    if (!code && kind != std::filesystem::file_type::regular) {
+      return usage(std::string(label) + "是已存在的非常规文件: " + target.string());
+    }
+  }
+  if (is_symlink_loop(code)) {
+    return usage(std::string("CLI002: ") + label + "包含符号链接环: " + target.string());
+  }
+  if (code && code != std::errc::no_such_file_or_directory) {
+    return io_failure("CLI003", target.string() + ": 无法查询目标");
+  }
+  return 0;
+}
+
 void discard_staged(const Staged& staged) {
   // temp 为空表示**本次调用没有创建任何暂存文件**（八个候选名全被占用）：此时不能调用
   // remove，否则删掉的是别人的文件。
@@ -503,14 +525,6 @@ bool commit_staged(std::vector<Staged>& staged, std::string* failure) {
     *failure = std::move(message);  // 移动赋值不分配，不会再抛
     return false;
   };
-  // 目标已存在且是**目录**时必须在动任何东西之前拒绝：exists() 对目录也为真，
-  // 否则下一步会把目录改名成备份，再在原路径写一个文件——把用户的目录换成 PNG。
-  for (const Staged& item : staged) {
-    if (std::filesystem::is_directory(item.target, code) && !code) {
-      return rollback(item.target, "目标是一个目录");
-    }
-    code.clear();
-  }
   // 备份路径**先全部算好**再动任何目标：拼接这些字符串要分配内存，若在第一个目标已经
   // 被移走之后才抛 bad_alloc，就再没有任何代码能把它们恢复原位（旧实现正是如此）。
   // 名字还要**独占预留**：上次运行留下的同名备份（操作系统复用 PID 后 unique_suffix 会
@@ -603,8 +617,8 @@ bool replace_file(const std::filesystem::path& from, const std::filesystem::path
 #endif
 
 // Reserve internal file names, including the suffixes used by older builds.
-bool uses_internal_namespace(const std::string& path) {
-  const std::string name = comparable_spelling(std::filesystem::path(path).filename());
+bool is_internal_name(const std::filesystem::path& component) {
+  const std::string name = comparable_spelling(component);
   for (const char* prefix : { ".texel-lock.", ".texel-tmp.", ".texel-bak." }) {
     if (name.rfind(prefix, 0) == 0) return true;
   }
@@ -622,6 +636,13 @@ bool uses_internal_namespace(const std::string& path) {
         && name.find_first_not_of("0123456789", digits + 1) == std::string::npos) {
       return true;
     }
+  }
+  return false;
+}
+
+bool uses_internal_namespace(const std::filesystem::path& path) {
+  for (const auto& component : path.relative_path()) {
+    if (is_internal_name(component)) return true;
   }
   return false;
 }
@@ -666,6 +687,7 @@ int publish_manifest(const std::string& deps, const std::string& manifest, std::
   }
   PublishLock lock;
   if (!lock.acquire(lock_path(deps), failure)) return io_failure("CLI003", *failure);
+  if (const int result = check_output_target(deps, "--deps 路径"); result != 0) return result;
   if (!write_file_atomically(deps, manifest, failure)) {
     return io_failure("CLI003", *failure);
   }
@@ -816,49 +838,11 @@ int run_main(int argc, char** argv) {
           || strict_ancestor(options.deps, options.out))) {
     return io_failure("CLI003", "输出与清单路径不能互相嵌套");
   }
-  // 目标已存在且是目录：Java 在 Main.java:182-186 就按用法错误（exit 2）拒掉，
-  // 不能等到 commit 阶段——那时目录会被改名成备份，用户看到的是 I/O 失败。
-  // 不存在的目标可以新建；其他查询失败必须在暂存前报告，不能当作「不是目录」。
-  std::error_code probe_code;
   if (options.mode != "check") {
-    const auto status = std::filesystem::symlink_status(options.out, probe_code);
-    if (!probe_code && std::filesystem::exists(status)) {
-      const auto kind = std::filesystem::status(options.out, probe_code).type();
-      if (!probe_code && kind == std::filesystem::file_type::directory) {
-        // 目录保留专门的消息：那是早期就有的判据，测试与文档都按它写。
-        return usage("输出路径是一个目录: " + options.out);
-      }
-      if (!probe_code && kind != std::filesystem::file_type::regular) {
-        // 其余变动目标（FIFO、设备、套接字）：Java 同样拒绝（Main.java:426-429）。
-        // 放行的话提交阶段会把它改名成备份、装上 PNG、再删备份——原 FIFO 就此消失。
-        return usage("输出路径是已存在的非常规文件: " + options.out);
-      }
-    }
-    if (is_symlink_loop(probe_code)) {
-      return usage("CLI002: 输出路径包含符号链接环: " + options.out);
-    }
-    if (probe_code && probe_code != std::errc::no_such_file_or_directory) {
-      return io_failure("CLI003", options.out + ": 无法查询目标");
-    }
+    if (const int result = check_output_target(options.out, "输出路径"); result != 0) return result;
   }
-  probe_code.clear();
   if (writes_manifest) {
-    const auto status = std::filesystem::symlink_status(options.deps, probe_code);
-    if (!probe_code && std::filesystem::exists(status)) {
-      const auto kind = std::filesystem::status(options.deps, probe_code).type();
-      if (!probe_code && kind == std::filesystem::file_type::directory) {
-        return usage("--deps 路径是一个目录: " + options.deps);
-      }
-      if (!probe_code && kind != std::filesystem::file_type::regular) {
-        return usage("--deps 路径是已存在的非常规文件: " + options.deps);
-      }
-    }
-    if (is_symlink_loop(probe_code)) {
-      return usage("CLI002: --deps 路径包含符号链接环: " + options.deps);
-    }
-    if (probe_code && probe_code != std::errc::no_such_file_or_directory) {
-      return io_failure("CLI003", options.deps + ": 无法查询目标");
-    }
+    if (const int result = check_output_target(options.deps, "--deps 路径"); result != 0) return result;
   }
   if (writes_manifest) {
     const std::string clash =
@@ -930,6 +914,11 @@ int run_main(int argc, char** argv) {
   }
   if (writes_manifest && !stage_file(options.deps, manifest, &staged[1], &failure)) {
     return io_failure("CLI003", failure);
+  }
+  // The targets may have changed while waiting for the locks. Check both before replacing either.
+  if (const int result = check_output_target(options.out, "输出路径"); result != 0) return result;
+  if (writes_manifest) {
+    if (const int result = check_output_target(options.deps, "--deps 路径"); result != 0) return result;
   }
   if (!writes_manifest) {
     // 只有一个 PNG：一次原子替换即可。双阶段提交会先把旧 PNG 挪到备份再装新的，
