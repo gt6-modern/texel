@@ -539,7 +539,7 @@ class Session {
     for (Layer& layer : node->doc.layers) {
       auto& ops = layer.ops;
       const auto end = std::remove_if(ops.begin(), ops.end(), [&](const Op& op) {
-        return op.kind == "rect"
+        return (op.kind == "rect" || op.kind == "erase")
             && clip_area(node->doc.width, node->doc.height, op.x, op.y, op.w, op.h) == 0;
       });
       if (end != ops.end()) {

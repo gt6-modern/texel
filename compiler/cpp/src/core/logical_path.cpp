@@ -14,7 +14,7 @@ constexpr std::size_t kMaxSegment = 255;
 constexpr std::size_t kMaxTotal = 4096;
 
 // 诊断按 Java 的首个 UTF-16 码元打印。合法路径全是 ASCII，只对非 ASCII 字节解码。
-std::uint32_t next_utf16_unit(std::string_view text, std::size_t& index) {
+std::uint32_t next_utf16_unit(std::string_view text, std::size_t index) {
   const auto lead = static_cast<unsigned char>(text[index++]);
   std::uint32_t code = 0;
   std::size_t extra = 0;
@@ -104,10 +104,15 @@ void check_shape(const std::string& text) {
   if (text.empty()) {
     escape("逻辑路径为空");
   }
-  for (std::size_t index = 0; index < text.size();) {
-    const auto unit = next_utf16_unit(text, index);
-    if (!is_allowed(unit)) {
-      escape("逻辑路径出现非法字符 " + describe(unit) + "（只允许 a-z 0-9 - _ . /）");
+  for (std::size_t index = 0; index < text.size(); ++index) {
+    const auto byte = static_cast<unsigned char>(text[index]);
+    if (byte >= 0x80) {
+      const auto unit = next_utf16_unit(text, index);
+      escape("逻辑路径出现非法字节 0x" + hex4(byte).substr(2) + "（解码为 " + describe(unit)
+             + "；只允许 a-z 0-9 - _ . /）");
+    }
+    if (!is_allowed(byte)) {
+      escape("逻辑路径出现非法字符 " + describe(byte) + "（只允许 a-z 0-9 - _ . /）");
     }
   }
   if (text.front() == '/') {

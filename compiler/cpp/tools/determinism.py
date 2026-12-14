@@ -74,10 +74,11 @@ def observe(binary, case_dir, argv, out_path, extra_env):
 def check_case(binary, suite, case_dir, mode, tmpdir):
     document = corpus.document_of(case_dir)
     if document is None:
-        return "skipped", None
+        return 0, True, []
     deps = case_dir / "expected.dependencies.tsv"
     failures = []
-    for target, values in corpus.targets_of(case_dir):
+    targets = corpus.targets_of(case_dir)
+    for target, values in targets:
         label = suite + "/" + case_dir.name
         if target is not None:
             label += "#" + target
@@ -90,7 +91,7 @@ def check_case(binary, suite, case_dir, mode, tmpdir):
         second = observe(binary, case_dir, argv, Path(tmpdir) / (stamp + ".png"), HOSTILE_ENV)
         if first != second:
             failures.append((label, first, second))
-    return "run", failures
+    return len(targets), False, failures
 
 
 def main():
@@ -120,12 +121,10 @@ def main():
     skipped = 0
     failures = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        for status, local in pool.map(one, selected):
-            if status == "skipped":
-                skipped += 1
-                continue
-            targets += 1
-            failures.extend(local or [])
+        for compared, was_skipped, local in pool.map(one, selected):
+            skipped += was_skipped
+            targets += compared
+            failures.extend(local)
 
     print("targets " + str(targets) + ", skipped " + str(skipped) +
           ", nondeterministic " + str(len(failures)), flush=True)
@@ -133,6 +132,9 @@ def main():
         print("  " + label, flush=True)
         print("    run1 " + repr(first), flush=True)
         print("    run2 " + repr(second), flush=True)
+    if targets == 0:
+        print("determinism: no targets compared", file=sys.stderr)
+        return 1
     return 1 if failures else 0
 
 

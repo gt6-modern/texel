@@ -126,6 +126,8 @@ def _writer_layout_problem(data, width, height):
     # IHDR 必须第一、IEND 必须最后，两者之间只能是若干连续 IDAT（规范允许拆分）。
     if not chunks or chunks[0] != "IHDR" or chunks[-1] != "IEND":
         return "png: chunk order " + ",".join(chunks)
+    if offset != len(data):
+        return "png: IEND does not end at the file boundary"
     if any(name != "IDAT" for name in chunks[1:-1]):
         return "png: unexpected chunk " + ",".join(chunks)
     stride = 1 + width * 4

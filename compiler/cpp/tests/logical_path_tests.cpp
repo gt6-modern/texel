@@ -63,8 +63,10 @@ int main() {
         "logical: uppercase detail");
   check(detail_of("a\x01" "b", true) == "逻辑路径出现非法字符 控制字符 U+0001（只允许 a-z 0-9 - _ . /）",
         "logical: control detail");
-  check(detail_of("a\xC3\xA9" "b", true) == "逻辑路径出现非法字符 'é' (U+00E9)（只允许 a-z 0-9 - _ . /）",
-        "logical: non-ascii detail");
+  check(detail_of("a\xC3\xA9" "b", true) == "逻辑路径出现非法字节 0xC3（解码为 'é' (U+00E9)；只允许 a-z 0-9 - _ . /）",
+        "logical: non-ascii byte and decoded detail");
+  check(code_of("a\xC1\xA1" "b", true) == "PXL008",
+        "logical: reject overlong encoding of an allowed ASCII character");
   check(code_of(std::string(256, 'a'), true) == "PXL008", "logical: segment too long");
   check(code_of(std::string(255, 'a'), true).empty(), "logical: segment at limit");
   // 用 a/.. 而不是 a/../..：后者会先触发根越界，归一化后为空的拒绝分支就没被覆盖。
