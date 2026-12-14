@@ -120,6 +120,23 @@ int main() {
     check(resolver.resolve("link.pxl", "").status == texel::ResolveStatus::kEscape,
           "resolver: dangling external file link is still escape");
     check(resolver.resolve("alias.pxl", "").bytes == "hello", "resolver: reads internal alias");
+    const auto root = sandbox / "root";
+    fs::create_symlink("link.pxl", root / "outer.pxl");
+    fs::create_symlink("parts/absent/leaf.pxl", root / "missing.pxl");
+    fs::create_symlink("missing.pxl", root / "inner.pxl");
+    check(resolver.resolve("outer.pxl", "").status == texel::ResolveStatus::kEscape,
+          "resolver: indirect dangling external link is escape");
+    check(resolver.resolve("inner.pxl", "").status == texel::ResolveStatus::kMissing,
+          "resolver: indirect dangling internal link is missing");
+    fs::create_symlink("loop-b.pxl", root / "loop-a.pxl");
+    fs::create_symlink("loop-a.pxl", root / "loop-b.pxl");
+    bool loop_io = false;
+    try {
+      resolver.resolve("loop-a.pxl", "");
+    } catch (const texel::IoException&) {
+      loop_io = true;
+    }
+    check(loop_io, "resolver: link cycle is a bounded host I/O error");
     fs::remove(alias);
     write_file(alias, "replacement");
     check(!sources.empty() && sources.back().first == "alias.pxl"
@@ -132,6 +149,14 @@ int main() {
           "resolver: symlinked directory out of root is escape");
     check(resolver.resolve("outdir/absent.pxl", "").status == texel::ResolveStatus::kEscape,
           "resolver: outside leaf existence does not affect escape");
+    fs::create_directory_symlink(sandbox / "root" / "parts", sandbox / "outside" / "return");
+    check(resolver.resolve("outdir/return/blade.pxl", "").status == texel::ResolveStatus::kEscape,
+          "resolver: an external directory hop remains an escape");
+    if (file_link) {
+      fs::create_symlink("outdir/return/blade.pxl", sandbox / "root" / "roundtrip.pxl");
+      check(resolver.resolve("roundtrip.pxl", "").status == texel::ResolveStatus::kEscape,
+            "resolver: one link destination cannot leave and reenter root");
+    }
     fs::remove_all(sandbox / "outside");
     check(resolver.resolve("outdir/absent.pxl", "").status == texel::ResolveStatus::kEscape,
           "resolver: dangling external directory link is still escape");

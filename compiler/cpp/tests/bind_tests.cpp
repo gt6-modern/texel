@@ -167,7 +167,7 @@ int probe(int argc, char** argv) {
       const std::string pair = argv[++index];
       const std::size_t equals = pair.find(0x3d);
       if (equals == std::string::npos) return 2;
-      bindings.emplace(pair.substr(0, equals), binding_text(json(pair.substr(equals + 1))));
+      bindings[pair.substr(0, equals)] = binding_text(json(pair.substr(equals + 1)));
     } else if (argument == "--bindings-json" && has_value) {
       TypedBindings parsed;
       // 读不到指定的文件就是用法错误（退出 2）：否则探针会在没读绑定文件的情况下报 OK。

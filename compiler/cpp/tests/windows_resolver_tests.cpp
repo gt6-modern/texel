@@ -140,6 +140,23 @@ int main() {
           "windows: hardlink inside root reads through (parity with the Java resolver)");
   }
 
+  if (junction) {
+    const bool nested = make_junction(sandbox / "root" / "junc", sandbox / "root" / "nested");
+    check(nested, "windows: create nested junction fixture");
+    fs::remove_all(sandbox / "outside");
+    if (nested) {
+      check(resolver.resolve("nested/missing.pxl", "").status == texel::ResolveStatus::kEscape,
+            "windows: nested dangling junction to an external directory is escape");
+    }
+    const bool internal =
+        make_junction(sandbox / "root" / "absent", sandbox / "root" / "internal");
+    check(internal, "windows: create dangling internal junction fixture");
+    if (internal) {
+      check(resolver.resolve("internal/missing.pxl", "").status == texel::ResolveStatus::kMissing,
+            "windows: dangling internal junction is missing");
+    }
+  }
+
   fs::remove_all(sandbox, ignored);
   if (g_failures != 0) {
     std::printf("%d/%d windows resolver checks failed\n", g_failures, g_checks);

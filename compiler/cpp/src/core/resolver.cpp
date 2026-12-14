@@ -386,36 +386,114 @@ bool is_within(const fs::path& candidate, const fs::path& root) {
   return true;
 }
 
-bool escapes_root(const fs::path& path, const fs::path& root) {
-  std::error_code failure;
-  fs::path real = fs::canonical(path, failure);
-  if (!failure) return !is_within(real, root);
-  // canonical 失败有两种原因：目标不存在，或**某一跳链接解析不了**（多余的事务/悬空）。
-  // 后者不能一概说成"不越界"：一个指向 root 之外的 junction 只要末端不存在就会走到这里，
-  // 而调用方的悬空链接检查排在目录枚举之后，等它报出来时代码已经在错误的位置上了。
-  // 所以先解析**父目录**的真实路径，再判断它是否仍在 root 内——父目录存在时这一步有效，
-  // 不存在则退回"由调用方处理"。
-  failure.clear();
-  const fs::path parent = fs::weakly_canonical(path.parent_path(), failure);
-  if (failure) return false;
-  if (!is_within(parent, root)) return true;
-  // 父目录在 root 内：末端的缺失（或悬空）不是越界。
-  return false;
+// Resolve each link before consuming the remaining components. A final
+// canonical path alone loses both dangling links and hops that leave and reenter root.
+bool walk_inside(const fs::path& path, const fs::path& root, fs::path& current,
+                 unsigned& hops, bool& missing) {
+  auto part = path.begin();
+  if (path.is_absolute()) {
+    if (!is_within(path, root)) return false;
+    for (auto root_part = root.begin(); root_part != root.end(); ++root_part) ++part;
+    current = root;
+  } else if (path.has_root_path()) {
+    return false;
+  }
+  for (; part != path.end(); ++part) {
+    if (part->empty() || *part == ".") continue;
+    if (*part == "..") {
+      if (current == root) return false;
+      current = current.parent_path();
+      continue;
+    }
+    const fs::path next = current / *part;
+    if (!missing) {
+      std::error_code failure;
+      const auto status = fs::symlink_status(next, failure);
+      if (failure && !is_missing_error(failure)) {
+        throw_io("查询路径失败: " + next.string() + ": " + failure.message());
+      }
+      missing = !fs::exists(status);
+      bool link = fs::is_symlink(status);
+#ifdef _WIN32
+      // symlink_status does not expose every reparse tag. Inspect the entry
+      // itself; never follow an opaque name redirect whose hops cannot be checked.
+      if (!missing && !link) {
+        FileHandle entry;
+        entry.handle = CreateFileW(next.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        FILE_BASIC_INFO basic{};
+        if (!entry.valid() || !GetFileInformationByHandleEx(entry.handle, FileBasicInfo,
+                                                             &basic, sizeof(basic))) {
+          const DWORD code = GetLastError();
+          if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
+            missing = true;
+          } else {
+            throw_io("查询路径失败: " + next.string() + ": GetLastError=" + std::to_string(code));
+          }
+        } else if (basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+          FILE_ATTRIBUTE_TAG_INFO info{};
+          if (!GetFileInformationByHandleEx(entry.handle, FileAttributeTagInfo, &info, sizeof(info))) {
+            throw_io("查询重解析点失败: " + next.string() + ": GetLastError="
+                     + std::to_string(GetLastError()));
+          }
+          link = info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT
+              || info.ReparseTag == IO_REPARSE_TAG_SYMLINK;
+          if (!link && IsReparseTagNameSurrogate(info.ReparseTag)) return false;
+        }
+      }
+#endif
+      if (link) {
+        if (++hops > 40) throw_io("符号链接解析跳数超限: " + next.string());
+        fs::path target = fs::read_symlink(next, failure);
+        if (failure) {
+          if (!is_missing_error(failure)) {
+            throw_io("读取符号链接失败: " + next.string() + ": " + failure.message());
+          }
+          missing = true;
+        } else {
+#ifdef _WIN32
+          // A junction may return an NT substitute name rather than a DOS path.
+          auto native = target.native();
+          if (native.compare(0, 4, LR"(\??\)") == 0
+              || native.compare(0, 4, LR"(\\?\)") == 0) {
+            native.erase(0, 4);
+            if (native.compare(0, 4, LR"(UNC\)") == 0) native.replace(0, 4, LR"(\\)");
+            if (native.size() < 2 || (native[1] != L':' && native[1] != L'\\')) return false;
+            target = fs::path(native);
+          }
+          if (target.has_root_directory() && !target.has_root_name()) {
+            target = current.root_name() / target;
+          }
+#endif
+          if (!walk_inside(target, root, current, hops, missing)) return false;
+#ifdef _WIN32
+          // Check the actual destination as well: a reparse record can have
+          // separate print and substitute names.
+          const fs::path actual = fs::canonical(next, failure);
+          if (!failure && !is_within(actual, root)) return false;
+#endif
+          continue;
+        }
+      }
+    }
+    current = next;
+  }
+  return true;
 }
 
-// canonical cannot resolve a dangling link. Inspect its destination even when
-// the missing segment is a directory, so the outside leaf's existence is irrelevant.
-bool dangling_link_escapes(const fs::path& path, const fs::path& root) {
-  std::error_code error;
-  const fs::path target = fs::read_symlink(path, error);
-  return !error && escapes_root(target.is_absolute() ? target : path.parent_path() / target, root);
+bool escapes_root(const fs::path& path, const fs::path& root) {
+  fs::path current = root;
+  unsigned hops = 0;
+  bool missing = false;
+  return !walk_inside(path, root, current, hops, missing);
 }
 
 ResolveStatus match_segment(const fs::path& current, const fs::path& root,
                             const std::string& segment) {
   FileHandle dir;
   const auto missing = [&] {
-    return escapes_root(current, root) || dangling_link_escapes(current, root)
+    return escapes_root(current, root)
         ? ResolveStatus::kEscape : ResolveStatus::kMissing;
   };
 #ifdef _WIN32
@@ -533,7 +611,7 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
     throw_io("查询文件类型失败: " + current.string() + ": " + failure.message());
   }
   if (!regular || failure) {
-    if (escapes_root(current, root) || dangling_link_escapes(current, root)) {
+    if (escapes_root(current, root)) {
       return ResolveResult::of(ResolveStatus::kEscape);
     }
     return ResolveResult::of(ResolveStatus::kMissing);
@@ -547,7 +625,7 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
     case OpenOutcome::kOpened:
       break;
     case OpenOutcome::kMissing:
-      return ResolveResult::of(escapes_root(current, root) || dangling_link_escapes(current, root)
+      return ResolveResult::of(escapes_root(current, root)
                                    ? ResolveStatus::kEscape : ResolveStatus::kMissing);
     case OpenOutcome::kFailure:
       // 权限、锁、非常规文件：宿主 I/O 条件，按 CLI001/exit 4 传播，不折成 PXL009。

@@ -541,6 +541,17 @@ class Session {
     raster_budget_.add(internal_raster_work(node->doc), logical_path, stack_);
     // 走到这里说明确实要建节点；转发表只在这个分支里被 resolve_assets 消费。
     resolve_assets(node, source_kind_table(root));
+    for (Layer& layer : node->doc.layers) {
+      auto& ops = layer.ops;
+      const auto end = std::remove_if(ops.begin(), ops.end(), [&](const Op& op) {
+        return op.kind == "rect"
+            && clip_area(node->doc.width, node->doc.height, op.x, op.y, op.w, op.h) == 0;
+      });
+      if (end != ops.end()) {
+        ops.erase(end, ops.end());
+        ops.shrink_to_fit();
+      }
+    }
     // resolve_assets 是 Doc::assets 的唯一消费者（session.cpp:651）：每个 stamp 都已经换成
     // node->refs 里的 Ref，渲染只看 refs/layers/ops/sprites/palette。留着这张表会让每个节点
     // 各存一份声明（含已规范化的路径与 params），4096 个绑定不同的节点就是 4096 份。

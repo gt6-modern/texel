@@ -30,6 +30,7 @@
 #include "core/manifest.h"
 #include "core/resolver.h"
 #include "core/session.h"
+#include "core/sha256.h"
 #include "core/text.h"
 #include "png/writer.h"
 #include "raster/raster.h"
@@ -107,27 +108,39 @@ struct Staged {
 };
 
 // 暂存文件必须**独占创建**：输出目录可能对他人可写，攻击者可以预置一个
-// `out.png.texel-tmp.<pid>-<n>` 符号链接指向编译器有写权限的源文件；fopen"wb" 会跟随
+// `.texel-tmp.<pid>-<n>` 符号链接指向编译器有写权限的源文件；fopen"wb" 会跟随
 // 链接并把目标截断。独占创建对已存在路径直接失败（不跟随、不截断）。
-bool create_exclusive(const std::string& path, std::FILE** out) {
+bool create_exclusive(const std::filesystem::path& path, std::FILE** out) {
 #ifdef _WIN32
-  const HANDLE handle = CreateFileW(std::filesystem::path(path).wstring().c_str(), GENERIC_WRITE, 0,
+  const HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0,
                                     nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (handle == INVALID_HANDLE_VALUE) return false;
   const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_WRONLY | _O_BINARY);
   if (fd < 0) {
     CloseHandle(handle);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
     return false;
   }
   *out = _fdopen(fd, "wb");
   if (*out == nullptr) {
     _close(fd);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
     return false;
   }
   return true;
 #else
-  *out = std::fopen(path.c_str(), "wbx");
-  return *out != nullptr;
+  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (fd < 0) return false;
+  *out = ::fdopen(fd, "wb");
+  if (*out == nullptr) {
+    ::close(fd);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    return false;
+  }
+  return true;
 #endif
 }
 
@@ -141,8 +154,8 @@ bool stage_file(const std::filesystem::path& target, const std::string& bytes, S
   // 的正常暂存。换名字重试，仍冲突就受控失败。
   std::FILE* handle = nullptr;
   for (int attempt = 0; attempt < 8 && handle == nullptr; ++attempt) {
-    std::filesystem::path candidate = target.string() + ".texel-tmp." + unique_suffix();
-    if (create_exclusive(candidate.string(), &handle)) {
+    std::filesystem::path candidate = target.parent_path() / (".texel-tmp." + unique_suffix());
+    if (create_exclusive(candidate, &handle)) {
       // swap 不分配内存："文件已创建"到"所有权已登记"之间不存在会抛出的赋值。
       out->temp.swap(candidate);
       break;
@@ -172,7 +185,8 @@ bool stage_file(const std::filesystem::path& target, const std::string& bytes, S
   return true;
 }
 
-// 真实身份：先解析符号链接与 `..`，解析不了就退回词法归一（输出文件常常还不存在）。
+std::filesystem::path lock_path(const std::filesystem::path& target);
+
 // 整组发布（PNG + 清单）必须跨进程互斥：唯一临时名只能防单个文件写坏，防不住
 // 「PNG 来自 A、清单来自 B」这种混用。用输出旁的锁文件做，不依赖平台原生锁语义。
 class PublishLock {
@@ -185,7 +199,7 @@ class PublishLock {
   ~PublishLock() { release(); }
 
   bool acquire(const std::filesystem::path& target, std::string* failure) {
-    path_ = target.string() + ".texel-lock";
+    path_ = lock_path(target);
     // 用**操作系统级建议锁**而不是"建文件 + 删文件"：后者有一个真实的 TOCTOU——
     // A、B 同时判定旧锁陈旧，A 删掉并重新加锁，B 随后按路径删掉的其实是 A 的新锁，
     // 互斥就没了。句柄锁由内核在进程退出时释放，不存在"陈旧锁"这个概念，也就不需要
@@ -200,12 +214,12 @@ class PublishLock {
       if (result == LockResult::kFailure) {
         // 打不开锁文件（只读目录、路径上是目录、权限不足）与"被别人持有"是两件事：
         // 混成一句"被另一个进程占用"会把可修复的配置错误报成并发冲突。
-        *failure = path_ + ": 无法打开锁文件: " + why;
+        *failure = path_.string() + ": 无法打开锁文件: " + why;
         return false;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    *failure = path_ + ": 输出目标被另一个进程占用（锁等待超时）";
+    *failure = path_.string() + ": 输出目标被另一个进程占用（锁等待超时）";
     return false;
   }
 
@@ -215,7 +229,7 @@ class PublishLock {
   LockResult try_lock(std::string* why) {
 #ifdef _WIN32
     // dwShareMode=0：别人已经打开它时打开失败（ERROR_SHARING_VIOLATION）。
-    handle_ = CreateFileW(std::filesystem::path(path_).wstring().c_str(),
+    handle_ = CreateFileW(path_.c_str(),
                           GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
                           FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle_ == INVALID_HANDLE_VALUE) {
@@ -278,7 +292,7 @@ class PublishLock {
     held_ = false;
   }
 
-  std::string path_;
+  std::filesystem::path path_;
   bool held_ = false;
 #ifdef _WIN32
   HANDLE handle_ = INVALID_HANDLE_VALUE;
@@ -379,6 +393,13 @@ std::string comparable_spelling(const std::filesystem::path& path) {
 
 std::string comparable(const std::filesystem::path& path) {
   return comparable_spelling(realish(path));
+}
+
+std::filesystem::path lock_path(const std::filesystem::path& target) {
+  // The lock lives in the target directory, so parent aliases already share it.
+  // Hash only the final name: rename replaces that directory entry, even if it is a link.
+  return target.parent_path() /
+      (".texel-lock." + texel::sha256_hex(comparable_spelling(target.filename())));
 }
 
 bool same_target(const std::filesystem::path& first, const std::filesystem::path& second) {
@@ -486,9 +507,9 @@ bool commit_staged(std::vector<Staged>& staged, std::string* failure) {
   for (Staged& item : staged) {
     bool reserved = false;
     for (int attempt = 0; attempt < 8 && !reserved; ++attempt) {
-      item.backup = item.target.string() + ".texel-bak." + unique_suffix();
+      item.backup = item.target.parent_path() / (".texel-bak." + unique_suffix());
       std::FILE* probe = nullptr;
-      if (!create_exclusive(item.backup.string(), &probe)) {
+      if (!create_exclusive(item.backup, &probe)) {
         continue;
       }
       std::fclose(probe);
@@ -569,23 +590,23 @@ bool replace_file(const std::filesystem::path& from, const std::filesystem::path
 }
 #endif
 
-// 内部后缀：PublishLock 的 `<目标>.texel-lock`、暂存的 `.texel-tmp.<pid>-<n>`、
-// 备份的 `.texel-bak.<n>`。业务输出命中任何一个都会与内部文件互踩（见调用处的注释）。
-bool uses_internal_namespace(const std::string& path) {
-  // 锁文件是**追加**在目标后面（<目标>.texel-lock），暂存与备份则是夹在中间的
-  // （<目标>.texel-tmp.<pid>-<n>、<目标>.texel-bak.<n>）——后者后面还有编号，按"结尾匹配"
-  // 永远不命中。但也不能按全路径子串判：目录名里出现 `.texel-lock` 是用户合法的命名，
-  // 拿它当冲突会把 `build/.texel-lock-notes/out.png` 这种正常输出拒掉。
-  // 只看**最后一级文件名**：锁、暂存、备份都以目标文件名为基础派生（`<目标>.texel-lock`、
-  // `<目标>.texel-tmp.<pid>-<n>`、`<目标>.texel-bak.<n>`），从不出现在目录名上。
-  // 目录名里带 `.texel-lock` 属于用户自己的命名（`build/.texel-lock-notes/out.png`），
-  // 按它判冲突会拒掉合法输出。
-  const std::size_t sep = path.find_last_of("/\\");
-  const std::string name = sep == std::string::npos ? path : path.substr(sep + 1);
-  for (const char* marker : { ".texel-lock", ".texel-tmp.", ".texel-bak." }) {
-    if (name.find(marker) != std::string::npos) return true;
+// Reserve internal file names, including the suffixes used by older builds.
+bool uses_internal_namespace(const std::string& path, bool include_legacy = true) {
+  const std::string name = comparable_spelling(std::filesystem::path(path).filename());
+  for (const char* prefix : { ".texel-lock.", ".texel-tmp.", ".texel-bak." }) {
+    if (name.rfind(prefix, 0) == 0) return true;
   }
-  return false;
+  return include_legacy && (name.find(".texel-lock") != std::string::npos
+      || name.find(".texel-tmp.") != std::string::npos || name.find(".texel-bak.") != std::string::npos);
+}
+
+int ensure_output_parent(const std::filesystem::path& target) {
+  const auto parent = target.parent_path();
+  if (parent.empty()) return 0;
+  std::error_code code;
+  std::filesystem::create_directories(parent, code);
+  if (code) return io_failure("CLI003", parent.string() + ": 无法创建输出目录: " + code.message());
+  return 0;
 }
 
 bool write_file_atomically(const std::filesystem::path& path, const std::string& bytes,
@@ -781,9 +802,9 @@ int run_main(int argc, char** argv) {
     if (uses_internal_namespace(options.out)) {
       return usage("输出路径占用了内部文件的命名空间: " + options.out);
     }
-    if (writes_manifest && uses_internal_namespace(options.deps)) {
-      return usage("--deps 路径占用了内部文件的命名空间: " + options.deps);
-    }
+  }
+  if (writes_manifest && uses_internal_namespace(options.deps, options.mode != "check")) {
+    return usage("--deps 路径占用了内部文件的命名空间: " + options.deps);
   }
   // 目标已存在且是目录：Java 在 Main.java:182-186 就按用法错误（exit 2）拒掉，
   // 不能等到 commit 阶段——那时目录会被改名成备份，用户看到的是 I/O 失败。
@@ -850,9 +871,15 @@ int run_main(int argc, char** argv) {
     //              共享模式禁止这种替换，rename 必然失败；
     //   POSIX   —— rename 会**替换 inode**，我们持有的 fd 指向旧 inode，之后另一个进程
     //              加锁落在新 inode 上，互斥从那一刻起真的失效。
-    if (writes_manifest && comparable(options.deps) == comparable(options.out + ".texel-lock")) {
+    if (writes_manifest && comparable(options.deps) == comparable(lock_path(options.out))) {
       return usage("CLI002: 清单路径与内部锁文件相同: " + options.deps);
     }
+  }
+  if (options.mode != "check") {
+    if (const int result = ensure_output_parent(options.out); result != 0) return result;
+  }
+  if (writes_manifest) {
+    if (const int result = ensure_output_parent(options.deps); result != 0) return result;
   }
   if (options.mode == "check") {
     // check 不产出 PNG，清单就是它唯一的产物（集成层靠 check --deps 收集依赖）。
