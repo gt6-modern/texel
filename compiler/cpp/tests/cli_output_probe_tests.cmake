@@ -28,11 +28,11 @@ file(CREATE_LINK "loop" "${TEST_DIR}/loop" SYMBOLIC RESULT link_result)
 if(link_result STREQUAL "0")
   file(WRITE "${TEST_DIR}/existing.png" "original output")
   file(WRITE "${TEST_DIR}/existing.tsv" "original manifest")
-  run_cli(4 "CLI003: I/O 失败: .*无法查询目标" compile -o "${TEST_DIR}/loop"
+  run_cli(2 "CLI002: 输出路径包含符号链接环" compile -o "${TEST_DIR}/loop"
           --deps "${TEST_DIR}/existing.tsv")
-  run_cli(4 "CLI003: I/O 失败: .*无法查询目标" compile -o "${TEST_DIR}/existing.png"
+  run_cli(2 "CLI002: --deps 路径包含符号链接环" compile -o "${TEST_DIR}/existing.png"
           --deps "${TEST_DIR}/loop")
-  run_cli(4 "CLI003: I/O 失败: .*无法查询目标" check --deps "${TEST_DIR}/loop")
+  run_cli(2 "CLI002: --deps 路径包含符号链接环" check --deps "${TEST_DIR}/loop")
   file(READ "${TEST_DIR}/existing.png" output)
   file(READ "${TEST_DIR}/existing.tsv" manifest)
   if(NOT output STREQUAL "original output" OR NOT manifest STREQUAL "original manifest"
@@ -45,6 +45,29 @@ if(link_result STREQUAL "0")
   endif()
 else()
   message(STATUS "Symlink assertions skipped: ${link_result}")
+endif()
+
+# A non-directory parent is a host query error on POSIX.
+if(NOT WIN32)
+  run_cli(4 "CLI003: I/O 失败: .*无法查询目标" compile -o "${TEST_DIR}/new.png/child")
+  run_cli(4 "CLI003: I/O 失败: .*无法查询目标" check --deps "${TEST_DIR}/new.tsv/child")
+endif()
+
+# A logical entry alias still protects the physical source from either output.
+file(MAKE_DIRECTORY "${TEST_DIR}/assets")
+configure_file("${ASSET_ROOT}/entry.pxl" "${TEST_DIR}/assets/source.pxl" COPYONLY)
+set(ASSET_ROOT "${TEST_DIR}/assets")
+file(CREATE_LINK "source.pxl" "${ASSET_ROOT}/entry.pxl" SYMBOLIC RESULT alias_result)
+if(alias_result STREQUAL "0")
+  file(SHA256 "${ASSET_ROOT}/source.pxl" original)
+  run_cli(2 "CLI002: 输出路径与源文件相同" compile -o "${ASSET_ROOT}/source.pxl")
+  run_cli(2 "CLI002: --deps 路径与源文件相同" check --deps "${ASSET_ROOT}/source.pxl")
+  file(SHA256 "${ASSET_ROOT}/source.pxl" current)
+  if(NOT current STREQUAL original)
+    message(FATAL_ERROR "Publication changed the physical source")
+  endif()
+else()
+  message(STATUS "Entry alias assertions skipped: ${alias_result}")
 endif()
 
 file(REMOVE_RECURSE "${TEST_DIR}")

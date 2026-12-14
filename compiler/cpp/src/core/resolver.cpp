@@ -1,7 +1,9 @@
 #include "core/resolver.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -12,7 +14,6 @@
 #include <windows.h>
 #else
 #include <cerrno>
-#include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -180,15 +181,18 @@ OpenOutcome open_for_read(const fs::path& path, FileHandle* out, std::string* wh
   return OpenOutcome::kFailure;
 }
 
+std::string descriptor_path(const FileHandle& file) {
+  return "/proc/self/fd/" + std::to_string(file.fd);
+}
+
 bool handle_real_path(const FileHandle& file, fs::path* out, std::string* why) {
   char link[4096];
-  const std::string via = "/proc/self/fd/" + std::to_string(file.fd);
-  const ssize_t length = ::readlink(via.c_str(), link, sizeof(link) - 1);
-  if (length <= 0) {
+  const std::string via = descriptor_path(file);
+  const ssize_t length = ::readlink(via.c_str(), link, sizeof(link));
+  if (length <= 0 || static_cast<std::size_t>(length) == sizeof(link)) {
     *why = "无法从句柄取真实路径";
     return false;
   }
-  link[length] = 0;
   *out = fs::path(std::string(link, static_cast<std::size_t>(length)));
   return true;
 }
@@ -399,9 +403,93 @@ bool escapes_root(const fs::path& path, const fs::path& root) {
   return false;
 }
 
+// canonical cannot resolve a dangling link. Inspect its destination even when
+// the missing segment is a directory, so the outside leaf's existence is irrelevant.
+bool dangling_link_escapes(const fs::path& path, const fs::path& root) {
+  std::error_code error;
+  const fs::path target = fs::read_symlink(path, error);
+  return !error && escapes_root(target.is_absolute() ? target : path.parent_path() / target, root);
+}
+
+ResolveStatus match_segment(const fs::path& current, const fs::path& root,
+                            const std::string& segment) {
+  FileHandle dir;
+  const auto missing = [&] {
+    return escapes_root(current, root) || dangling_link_escapes(current, root)
+        ? ResolveStatus::kEscape : ResolveStatus::kMissing;
+  };
+#ifdef _WIN32
+  dir.handle = CreateFileW(current.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (!dir.valid()) {
+    const DWORD code = GetLastError();
+    if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND
+        || code == ERROR_DIRECTORY) return missing();
+    throw_io("打开目录失败: " + current.string() + ": GetLastError=" + std::to_string(code));
+  }
+#else
+  dir.fd = ::open(current.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (!dir.valid()) {
+    const int code = errno;
+    if (code == ENOENT || code == ENOTDIR) return missing();
+    throw_io("打开目录失败: " + current.string() + ": " + std::strerror(code));
+  }
+#endif
+  fs::path real;
+  std::string why;
+  if (!handle_real_path(dir, &real, &why)) throw_io(why + ": " + current.string());
+  if (!is_within(real, root)) return ResolveStatus::kEscape;
+
+  bool folded = false;
+  const std::string folded_segment = ascii_lower(segment);
+  const auto match = [&](const fs::path& filename) {
+    const std::string name = to_bytes(filename);
+    if (name == segment) return true;
+    folded = folded || ascii_lower(name) == folded_segment;
+    return false;
+  };
+#ifdef _WIN32
+  FILE_STANDARD_INFO info{};
+  if (!GetFileInformationByHandleEx(dir.handle, FileStandardInfo, &info, sizeof(info))) {
+    throw_io("查询目录类型失败: " + current.string());
+  }
+  if (!info.Directory) return ResolveStatus::kMissing;
+
+  alignas(FILE_ID_BOTH_DIR_INFO) unsigned char buffer[4096];
+  while (GetFileInformationByHandleEx(dir.handle, FileIdBothDirectoryInfo, buffer,
+                                     sizeof(buffer))) {
+    for (std::size_t offset = 0;;) {
+      FILE_ID_BOTH_DIR_INFO entry{};
+      constexpr std::size_t header_size = offsetof(FILE_ID_BOTH_DIR_INFO, FileName);
+      std::memcpy(&entry, buffer + offset, header_size);
+      std::wstring name(entry.FileNameLength / sizeof(wchar_t), L'\0');
+      std::memcpy(name.data(), buffer + offset + header_size, entry.FileNameLength);
+      if (match(fs::path(name))) return ResolveStatus::kOk;
+      if (entry.NextEntryOffset == 0) break;
+      offset += entry.NextEntryOffset;
+    }
+  }
+  const DWORD code = GetLastError();
+  if (code != ERROR_NO_MORE_FILES) {
+    throw_io("枚举目录失败: " + current.string() + ": GetLastError=" + std::to_string(code));
+  }
+#else
+  // /proc/self/fd/N resolves to the open directory, even if its original name is replaced.
+  std::error_code failure;
+  fs::directory_iterator iterator(descriptor_path(dir), failure);
+  const fs::directory_iterator end;
+  for (; !failure && iterator != end; iterator.increment(failure)) {
+    if (match(iterator->path().filename())) return ResolveStatus::kOk;
+  }
+  if (failure) throw_io("枚举目录失败: " + current.string() + ": " + failure.message());
+#endif
+  return folded ? ResolveStatus::kCaseMismatch : ResolveStatus::kMissing;
+}
+
 }  // namespace
 
-FileResolver FileResolver::rooted_at(const std::string& root) {
+FileResolver FileResolver::rooted_at(const std::string& root, ReadSources* sources) {
   std::error_code failure;
   fs::path absolute = fs::absolute(fs::path(root), failure);
   if (failure) {
@@ -414,7 +502,7 @@ FileResolver FileResolver::rooted_at(const std::string& root) {
   if (failure) {
     throw_io("asset root 真实路径不可解析: " + absolute.string());
   }
-  return FileResolver(real.string());
+  return FileResolver(real.string(), sources);
 }
 
 ResolveResult FileResolver::resolve(const std::string& logical_path,
@@ -428,36 +516,8 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
     if (segment.empty() || segment == "." || segment == "..") {
       return ResolveResult::of(ResolveStatus::kEscape);
     }
-    // (1) 逐段校验实际拼写：目录里必须有逐字节相同的名字，不能靠 File.exists 之类的大小写折叠。
-    bool exact = false;
-    bool folded = false;
-    std::error_code failure;
-    fs::directory_iterator iterator(current, failure);
-    if (failure) {
-      // 只有"确实不存在"才折成 MISSING；目录可搜索但不可读（权限/锁）是宿主 I/O 条件，
-      // 折算成 MISSING 会被会话转成 PXL009、CLI 以 exit 3 结束，而规范要求单独传播
-      // （spec/PXL.md:1503-1504：权限、锁与读取失败不得折算成 MISSING 或文档超限）。
-      // ENOTDIR 仍算 MISSING：中间段是普通文件时，该路径确实不存在。
-      if (is_missing_error(failure)) {
-        return ResolveResult::of(ResolveStatus::kMissing);
-      }
-      throw_io("枚举目录失败: " + current.string() + ": " + failure.message());
-    }
-    for (const fs::directory_entry& entry : iterator) {
-      // .string() 在 Windows 上遇到无法用当前代码页表示的目录项会抛转换异常；而"名字不可
-      // 表示"只意味着它不匹配逻辑路径，不该让整个查找失败。to_bytes() 走 UTF-8，不抛。
-      const std::string name = to_bytes(entry.path().filename());
-      if (name == segment) {
-        exact = true;
-        break;
-      }
-      if (ascii_lower(name) == ascii_lower(segment)) {
-        folded = true;
-      }
-    }
-    if (!exact) {
-      return ResolveResult::of(folded ? ResolveStatus::kCaseMismatch : ResolveStatus::kMissing);
-    }
+    const ResolveStatus spelling = match_segment(current, root, segment);
+    if (spelling != ResolveStatus::kOk) return ResolveResult::of(spelling);
     fs::path next = current / segment;
     // 越界必须在枚举下一段之前判掉，否则外部目录的存在性会泄露成 PXL009。
     if (escapes_root(next, root)) {
@@ -473,19 +533,8 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
     throw_io("查询文件类型失败: " + current.string() + ": " + failure.message());
   }
   if (!regular || failure) {
-    // 悬空的外链仍必须报 ESCAPE，与目标存在时相同。
-    std::error_code link_failure;
-    if (fs::is_symlink(current, link_failure)) {
-      fs::path target = fs::read_symlink(current, link_failure);
-      if (!link_failure) {
-        fs::path absolute_target = target.is_absolute() ? target : (current.parent_path() / target);
-        // lexically_normal 只做词法折叠，不解析路径中**已存在**的重解析点：一个
-        // junction 指向根外、而它的末端恰好不存在时，词法结果是根内，ESCAPE 就被漏掉了。
-        // 与 escapes_root 用同一口径——解析父目录的真实路径再判包含。
-        if (escapes_root(absolute_target, root)) {
-          return ResolveResult::of(ResolveStatus::kEscape);
-        }
-      }
+    if (escapes_root(current, root) || dangling_link_escapes(current, root)) {
+      return ResolveResult::of(ResolveStatus::kEscape);
     }
     return ResolveResult::of(ResolveStatus::kMissing);
   }
@@ -498,7 +547,8 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
     case OpenOutcome::kOpened:
       break;
     case OpenOutcome::kMissing:
-      return ResolveResult::of(ResolveStatus::kMissing);
+      return ResolveResult::of(escapes_root(current, root) || dangling_link_escapes(current, root)
+                                   ? ResolveStatus::kEscape : ResolveStatus::kMissing);
     case OpenOutcome::kFailure:
       // 权限、锁、非常规文件：宿主 I/O 条件，按 CLI001/exit 4 传播，不折成 PXL009。
       throw_io(handle_why + ": " + current.string());
@@ -543,6 +593,7 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
     case ReadOutcome::kComplete:
       break;
   }
+  if (sources_ != nullptr) sources_->emplace_back(logical_path, std::move(real));
   return ResolveResult::ok(std::move(bytes));
 }
 

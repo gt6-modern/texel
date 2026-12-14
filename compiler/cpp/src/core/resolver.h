@@ -1,6 +1,9 @@
 #pragma once
 
+#include <filesystem>
 #include <map>
+#include <utility>
+#include <vector>
 #include <string>
 
 namespace texel {
@@ -47,7 +50,9 @@ class MemoryResolver : public AssetResolver {
 class FileResolver : public AssetResolver {
  public:
   // root 不存在或不是目录时抛 IoException。
-  static FileResolver rooted_at(const std::string& root);
+  using ReadSources = std::vector<std::pair<std::string, std::filesystem::path>>;
+  // Optional caller-owned log of logical names and handle-confirmed read paths.
+  static FileResolver rooted_at(const std::string& root, ReadSources* sources = nullptr);
 
   ResolveResult resolve(const std::string& logical_path,
                         const std::string& expected_kind) const override;
@@ -55,8 +60,10 @@ class FileResolver : public AssetResolver {
   const std::string& root() const { return root_; }
 
  private:
-  explicit FileResolver(std::string root) : root_(std::move(root)) {}
+  FileResolver(std::string root, ReadSources* sources)
+      : root_(std::move(root)), sources_(sources) {}
   std::string root_;
+  ReadSources* sources_;
 };
 
 bool looks_like_png(const std::string& head_bytes);

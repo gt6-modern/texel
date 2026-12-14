@@ -33,7 +33,6 @@ int main() {
   rows.push_back({"dependency", "pxl", "parts/blade.pxl",
                   texel::sha256_hex(read_text(case_dir + "parts/blade.pxl"))});
   // 乱序插入 + 重复路径：排序与去重都必须与规范输出一致。
-  std::vector<texel::Dependency> shuffled = {rows[1], rows[0], rows[1]};
   check(texel::format_manifest(rows) == read_text(case_dir + "expected.dependencies.tsv"),
         "manifest: matches corpus expected.dependencies.tsv byte for byte");
   // 与**独立写出的期望文本**比，不要和 format_manifest(rows) 比：那样两侧都由被测函数生成，
@@ -43,10 +42,11 @@ int main() {
   const std::string y = "dependency\tpxl\tparts/zulu.pxl\tZ\n";
   const std::string b = "dependency\tpxl\tparts/beta.pxl\tB\n";
   std::vector<texel::Dependency> unordered = {
+      {"dependency", "png", "entry.pxl", "ignored"},
       {"entry", "pxl", "entry.pxl", "E"},
       {"dependency", "pxl", "parts/zulu.pxl", "Z"},
       {"dependency", "pxl", "parts/beta.pxl", "B"},
-      {"dependency", "pxl", "parts/zulu.pxl", "Z"},
+      {"dependency", "pxl", "parts/zulu.pxl", "ignored"},
   };
   check(texel::format_manifest(unordered) == e + b + y,
         "manifest: entry first, then dependencies sorted by path, duplicates dropped");

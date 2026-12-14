@@ -68,6 +68,7 @@ int main() {
   bool dir_link = false;
   try {
     fs::create_symlink(sandbox / "outside" / "secret.pxl", sandbox / "root" / "link.pxl");
+    fs::create_symlink("parts/blade.pxl", sandbox / "root" / "alias.pxl");
     file_link = true;
   } catch (const fs::filesystem_error& failure) {
     if (!is_permission_error(failure)) {
@@ -78,6 +79,7 @@ int main() {
   }
   try {
     fs::create_directory_symlink(sandbox / "outside", sandbox / "root" / "outdir");
+    fs::create_directory_symlink("parts", sandbox / "root" / "indir");
     dir_link = true;
   } catch (const fs::filesystem_error& failure) {
     if (!is_permission_error(failure)) {
@@ -88,7 +90,8 @@ int main() {
   }
   const bool symlinks = file_link && dir_link;
 
-  texel::FileResolver resolver = texel::FileResolver::rooted_at((sandbox / "root").string());
+  texel::FileResolver::ReadSources sources;
+  const auto resolver = texel::FileResolver::rooted_at((sandbox / "root").string(), &sources);
 
   auto ok = resolver.resolve("parts/blade.pxl", "");
   check(ok.status == texel::ResolveStatus::kOk && ok.bytes == "hello", "resolver: exact spelling");
@@ -108,11 +111,34 @@ int main() {
         "memory resolver: missing");
   check(resolver.resolve("../outside/secret.pxl", "").status == texel::ResolveStatus::kEscape,
         "resolver: dotdot segment is escape");
-  if (symlinks) {
+  if (file_link) {
     check(resolver.resolve("link.pxl", "").status == texel::ResolveStatus::kEscape,
           "resolver: symlink out of root is escape");
+    const auto blade = fs::canonical(sandbox / "root" / "parts" / "blade.pxl");
+    const auto alias = sandbox / "root" / "alias.pxl";
+    fs::remove(sandbox / "outside" / "secret.pxl");
+    check(resolver.resolve("link.pxl", "").status == texel::ResolveStatus::kEscape,
+          "resolver: dangling external file link is still escape");
+    check(resolver.resolve("alias.pxl", "").bytes == "hello", "resolver: reads internal alias");
+    fs::remove(alias);
+    write_file(alias, "replacement");
+    check(!sources.empty() && sources.back().first == "alias.pxl"
+              && sources.back().second == blade,
+          "resolver: read log keeps physical path after logical path changes");
+  }
+  if (dir_link) {
+    write_file(sandbox / "outside" / "secret.pxl", "secret");
     check(resolver.resolve("outdir/secret.pxl", "").status == texel::ResolveStatus::kEscape,
           "resolver: symlinked directory out of root is escape");
+    check(resolver.resolve("outdir/absent.pxl", "").status == texel::ResolveStatus::kEscape,
+          "resolver: outside leaf existence does not affect escape");
+    fs::remove_all(sandbox / "outside");
+    check(resolver.resolve("outdir/absent.pxl", "").status == texel::ResolveStatus::kEscape,
+          "resolver: dangling external directory link is still escape");
+    check(resolver.resolve("indir/blade.pxl", "").status == texel::ResolveStatus::kOk,
+          "resolver: follows internal directory link");
+    check(resolver.resolve("indir/Blade.pxl", "").status == texel::ResolveStatus::kCaseMismatch,
+          "resolver: exact spelling through internal directory link");
   }
 
   // 段级包含：Windows 上大小写不敏感、POSIX 上敏感。真机 Windows 门禁之外，

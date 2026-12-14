@@ -325,8 +325,8 @@ std::string fold_case(const std::string& unit) {
 }
 #endif
 
-std::string comparable(const std::filesystem::path& path) {
-  std::string text = realish(path).generic_string();
+std::string comparable_spelling(const std::filesystem::path& path) {
+  std::string text = path.generic_u8string();
 #ifdef _WIN32
   // Windows 上两个路径是否指向同一文件由**文件系统命名规则**决定，而不是字节相等：
   // 大小写不敏感（含非 ASCII 的 Unicode 折叠），且文件名末尾的点与空格会被 Win32 去掉
@@ -377,6 +377,10 @@ std::string comparable(const std::filesystem::path& path) {
 #endif
 }
 
+std::string comparable(const std::filesystem::path& path) {
+  return comparable_spelling(realish(path));
+}
+
 bool same_target(const std::filesystem::path& first, const std::filesystem::path& second) {
   std::error_code code;
   return comparable(first) == comparable(second)
@@ -384,23 +388,24 @@ bool same_target(const std::filesystem::path& first, const std::filesystem::path
 }
 
 // 输出/清单不得覆盖任何**源文件**（入口或依赖）：写完 PNG 就把 .pxl 顶掉，命令还报成功。
-// 判据与 Java PxlCompiler.conflictingSource 一致，顺序也一致：先入口，再依赖。
+// 只解析发布目标；源路径是在读取时从已打开的句柄取得的。
 std::string conflicting_source(const std::filesystem::path& target,
-                               const std::filesystem::path& root,
-                               const std::vector<texel::Dependency>& dependencies,
-                               const std::string& entry_logical_path) {
+                               const texel::FileResolver::ReadSources& sources) {
   const std::string wanted = comparable(target);
-  std::vector<std::string> sources;
-  sources.push_back(entry_logical_path);
-  for (const texel::Dependency& dependency : dependencies) {
-    sources.push_back(dependency.logical_path);
-  }
-  for (const std::string& logical : sources) {
-    if (comparable(root / logical) == wanted) {
+  for (const auto& [logical, physical] : sources) {
+    if (comparable_spelling(physical) == wanted) {
       return logical;
     }
   }
   return std::string();
+}
+
+bool is_symlink_loop(const std::error_code& code) {
+#ifdef _WIN32
+  if (code.category() == std::system_category()
+      && code.value() == ERROR_CANT_RESOLVE_FILENAME) return true;
+#endif
+  return code == std::errc::too_many_symbolic_link_levels;
 }
 
 void discard_staged(const Staged& staged) {
@@ -741,13 +746,9 @@ int run_main(int argc, char** argv) {
   // 三相位编译（Extension §9/§10）：依赖图、会话预算与光栅化都在 core/session 里，入口也由它
   // 经 resolver 读入——这样「声明 pxl、实际是 PNG」这类类型不符才能先于 JSON 解析报出。
   texel::Compiled compiled;
-  // 冲突检查必须用**读取时那一份**已规范化的根：若编译期间 --asset-root 指向的路径改到别处，
-  // 用 options.asset_root 重新构造出的根会指向新目录，入口/依赖的比对就落在错误的位置上，
-  // 输出可能把已读取的入口覆盖掉却仍报成功。根只在开始时解析一次，此后一律复用它。
-  std::string resolved_root;
+  texel::FileResolver::ReadSources sources;
   try {
-    const texel::FileResolver resolver = texel::FileResolver::rooted_at(options.asset_root);
-    resolved_root = resolver.root();
+    const auto resolver = texel::FileResolver::rooted_at(options.asset_root, &sources);
     compiled = texel::session_compile(options.entry, resolver, binds);
   } catch (const texel::PxlException& error) {
     return format_failure(error.error);
@@ -772,7 +773,6 @@ int run_main(int argc, char** argv) {
 
   // 三个输出冲突必须在**写任何文件之前**判掉（Java Main.java:1130-1162 的同一条判据）：
   // 覆盖入口或依赖会把源文件顶掉却仍报成功；输出与清单同路径会互相覆盖。
-  const std::filesystem::path root(resolved_root);
   const bool writes_manifest = !options.deps.empty() && options.deps != "-";
   // 内部命名空间（锁、暂存、备份）不能被业务输出占用：B 用 -o out.png.texel-lock 就能把
   // A 正在持有的锁文件替换掉——POSIX 上 A 的锁绑在旧 inode，C 随后锁住新 inode，两个发布
@@ -803,12 +803,12 @@ int run_main(int argc, char** argv) {
         return usage("输出路径是已存在的非常规文件: " + options.out);
       }
     }
+    if (is_symlink_loop(probe_code)) {
+      return usage("CLI002: 输出路径包含符号链接环: " + options.out);
+    }
     if (probe_code && probe_code != std::errc::no_such_file_or_directory) {
       return io_failure("CLI003", options.out + ": 无法查询目标");
     }
-  }
-  if (probe_code && probe_code != std::errc::no_such_file_or_directory) {
-    return io_failure("CLI003", options.out + ": 无法查询目标");
   }
   probe_code.clear();
   if (writes_manifest) {
@@ -822,20 +822,23 @@ int run_main(int argc, char** argv) {
         return usage("--deps 路径是已存在的非常规文件: " + options.deps);
       }
     }
-  }
-  if (probe_code && probe_code != std::errc::no_such_file_or_directory) {
-    return io_failure("CLI003", options.deps + ": 无法查询目标");
+    if (is_symlink_loop(probe_code)) {
+      return usage("CLI002: --deps 路径包含符号链接环: " + options.deps);
+    }
+    if (probe_code && probe_code != std::errc::no_such_file_or_directory) {
+      return io_failure("CLI003", options.deps + ": 无法查询目标");
+    }
   }
   if (writes_manifest) {
     const std::string clash =
-        conflicting_source(options.deps, root, compiled.dependencies, options.entry);
+        conflicting_source(options.deps, sources);
     if (!clash.empty()) {
       return usage("CLI002: --deps 路径与源文件相同: " + options.deps + "（" + clash + "）");
     }
   }
   if (options.mode != "check") {
     const std::string clash =
-        conflicting_source(options.out, root, compiled.dependencies, options.entry);
+        conflicting_source(options.out, sources);
     if (!clash.empty()) {
       return usage("CLI002: 输出路径与源文件相同: " + options.out + "（" + clash + "）");
     }
