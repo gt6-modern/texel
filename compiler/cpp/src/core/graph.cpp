@@ -25,11 +25,11 @@ std::int64_t abs_diff(int left, int right) {
 Budget::Budget(std::string label, std::int64_t limit)
     : label_(std::move(label)), limit_(limit) {}
 
-void Budget::add(std::int64_t amount, const std::string& where, const std::string& chain) {
+void Budget::add(std::int64_t amount, const std::string& where, const std::vector<std::string>& stack) {
   value_ += amount;
   if (failing_path_.empty() && value_ > limit_) {
     failing_path_ = where;
-    failing_chain_ = chain;
+    failing_chain_ = chain_of(stack, where);
   }
 }
 

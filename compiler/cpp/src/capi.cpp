@@ -105,8 +105,8 @@ struct UsageError {
 // 入口绑定：JSON 对象 → **强类型**值表。
 //
 // 直接保留 JsonValue，不降成 CLI 文本：字符串 "1" 与数字 1 是两种不同的绑定，
-// 降成文本后二者不可区分。数字的原始词法仍随 JsonValue::text 保留，所以 "01"、
-// "1e41" 这类非规范拼写照样按 PXL012 拒绝。
+// 降成文本后二者不可区分。合法 JSON 数字的原始词法随 JsonValue::text 保留：
+// {"n":1e1} 不符合整数词法，报 PXL012；{"n":01} 不是合法 JSON，返回用法错误 2。
 std::map<std::string, texel::JsonValue> bindings_of(const char* bindings_json) {
   std::map<std::string, texel::JsonValue> out;
   if (bindings_json == nullptr || bindings_json[0] == 0) {

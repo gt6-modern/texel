@@ -250,7 +250,7 @@ def cases(suites):
     walking the tree is the only way to gate them without trusting an index column.
     """
     out = []
-    for suite in suites:
+    for suite in dict.fromkeys(suites):
         base = CONF / "cases" if suite == "base" else CONF / "v1" / "cases"
         if not base.is_dir():
             # os.walk 对不存在的目录直接产出空序列：不拦住的话，--conformance-dir 指错

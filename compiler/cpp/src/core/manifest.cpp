@@ -1,6 +1,8 @@
 #include "core/manifest.h"
 
 #include <algorithm>
+#include <string_view>
+#include <unordered_set>
 
 #include "core/codes.h"
 #include "core/error.h"
@@ -10,12 +12,11 @@ namespace texel {
 std::string format_manifest(const std::vector<Dependency>& rows) {
   const Dependency* entry = nullptr;
   std::vector<const Dependency*> rest;
-  std::vector<std::string> seen;
+  std::unordered_set<std::string_view> seen;
   for (const Dependency& row : rows) {
-    if (std::find(seen.begin(), seen.end(), row.logical_path) != seen.end()) {
+    if (!seen.insert(row.logical_path).second) {
       continue;
     }
-    seen.push_back(row.logical_path);
     if (row.role == "entry") {
       entry = &row;
     } else {

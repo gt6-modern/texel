@@ -446,7 +446,7 @@ class Session {
       }
       // 字节预算只对**唯一**路径计一次（pxl_counted_ 保证），缓存命中时不再重复计入。
       if (pxl_counted_.insert(logical_path).second) {
-        byte_budget_.add(static_cast<std::int64_t>(raw.size()), logical_path, chain(logical_path));
+        byte_budget_.add(static_cast<std::int64_t>(raw.size()), logical_path, stack_);
       }
       doc_bytes = raw.size();
       parsed = std::make_shared<const JsonValue>(parse_json(raw));
@@ -537,8 +537,8 @@ class Session {
     node->subtree.insert(logical_path);
     node->min_depth[logical_path] = 0;
     node->min_order[logical_path] = order_seq_++;
-    node_budget_.add(1, logical_path, chain(logical_path));
-    raster_budget_.add(internal_raster_work(node->doc), logical_path, chain(logical_path));
+    node_budget_.add(1, logical_path, stack_);
+    raster_budget_.add(internal_raster_work(node->doc), logical_path, stack_);
     // 走到这里说明确实要建节点；转发表只在这个分支里被 resolve_assets 消费。
     resolve_assets(node, source_kind_table(root));
     // resolve_assets 是 Doc::assets 的唯一消费者（session.cpp:651）：每个 stamp 都已经换成
@@ -650,7 +650,7 @@ class Session {
       // §10.3：父文档里的每个 asset stamp 按**实际裁剪后**的写入面积计一次；同一依赖被多次
       // stamp 时每次都计（缓存命中不减免语义预算）。
       raster_budget_.add(clip_area(doc.width, doc.height, op->x, op->y, ref.width, ref.height),
-                         node->path, chain(node->path));
+                         node->path, stack_);
     }
   }
 
@@ -698,7 +698,7 @@ class Session {
       }
       const PngHeader header = read_png_header(png);
       pixel_budget_.add(static_cast<std::int64_t>(header.width) * header.height, child_path,
-                        chain(child_path));
+                        stack_);
       if (pixel_budget_.exceeded()) {
         // 本次计入后超预算：不解码，阶段 B 会报 PXL011。
         Ref ref;
@@ -737,7 +737,7 @@ class Session {
       }
       // §10.2 的口径是**唯一实际源文件数**，不是读取次数。
       if (files_.insert(logical_path).second) {
-        file_budget_.add(1, logical_path, chain(logical_path));
+        file_budget_.add(1, logical_path, stack_);
       }
       // 预算已超时这一次必然不会被写入清单（紧接着就抛 PXL011），摘要就是白算：
       // 一个数十 MiB 的 PNG 只为了一个立刻被丢弃的 SHA-256 也要整份散列一遍。

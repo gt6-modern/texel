@@ -70,6 +70,18 @@ int main() {
   // 用 a/.. 而不是 a/../..：后者会先触发根越界，归一化后为空的拒绝分支就没被覆盖。
   check(code_of("a/..", true) == "PXL008", "logical: normalized empty is escape");
 
+  std::string at_limit = "a";
+  for (int i = 0; i < 15; ++i) at_limit += "/" + std::string(255, 'a');
+  at_limit += "/" + std::string(254, 'b');
+  check(texel::logical_path_normalize(at_limit) == at_limit,
+        "logical: normalized path at 4096 bytes");
+  check(code_of(at_limit + "b", true) == "PXL008",
+        "logical: normalized path above 4096 bytes");
+  check(texel::logical_path_normalize(std::string(255, 'c') + "/../" + at_limit) == at_limit,
+        "logical: raw path above 4096 bytes can normalize to the limit");
+  check(detail_of("../a//b", true) == "逻辑路径含空段: ../a//b",
+        "logical: shape errors precede normalization errors");
+
   // syntax_only 不做根逃逸判定：规范 §11.2 的 R1 只查形状。
   check(texel::logical_path_syntax_only("../x.png") == "../x.png", "logical: syntax_only allows dotdot");
   check(code_of("../x.png", false).empty(), "logical: syntax_only no escape");

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/error.h"
@@ -12,50 +13,30 @@ namespace {
 constexpr std::size_t kMaxSegment = 255;
 constexpr std::size_t kMaxTotal = 4096;
 
-// 规范按 Java 的 char（UTF-16 码元）逐位判定，非法字符的诊断文本也按码元打印。
-// 因此这里先把 UTF-8 解成码元序列，而不是直接遍历字节，否则星平面字符的消息会分叉。
-std::vector<std::uint32_t> utf16_units(const std::string& text) {
-  std::vector<std::uint32_t> units;
-  std::size_t index = 0;
-  while (index < text.size()) {
-    unsigned char lead = static_cast<unsigned char>(text[index]);
-    std::uint32_t code = 0;
-    int extra = 0;
-    if (lead < 0x80) {
-      code = lead;
-    } else if ((lead & 0xE0) == 0xC0) {
-      code = lead & 0x1F;
-      extra = 1;
-    } else if ((lead & 0xF0) == 0xE0) {
-      code = lead & 0x0F;
-      extra = 2;
-    } else if ((lead & 0xF8) == 0xF0) {
-      code = lead & 0x07;
-      extra = 3;
-    } else {
-      // 输入的 UTF-8 合法性已由 JSON 层保证；这里按替换字符兜底，不让诊断路径崩。
-      units.push_back('?');
-      ++index;
-      continue;
-    }
-    if (extra > 0 && index + static_cast<std::size_t>(extra) >= text.size()) {
-      units.push_back('?');
-      ++index;
-      continue;
-    }
-    for (int step = 1; step <= extra; ++step) {
-      code = (code << 6) | (static_cast<unsigned char>(text[index + static_cast<std::size_t>(step)]) & 0x3F);
-    }
-    index += static_cast<std::size_t>(extra) + 1;
-    if (code >= 0x10000) {
-      code -= 0x10000;
-      units.push_back(0xD800 + (code >> 10));
-      units.push_back(0xDC00 + (code & 0x3FF));
-    } else {
-      units.push_back(code);
-    }
+// 诊断按 Java 的首个 UTF-16 码元打印。合法路径全是 ASCII，只对非 ASCII 字节解码。
+std::uint32_t next_utf16_unit(std::string_view text, std::size_t& index) {
+  const auto lead = static_cast<unsigned char>(text[index++]);
+  std::uint32_t code = 0;
+  std::size_t extra = 0;
+  if (lead < 0x80) {
+    return lead;
+  } else if ((lead & 0xE0) == 0xC0) {
+    code = lead & 0x1F;
+    extra = 1;
+  } else if ((lead & 0xF0) == 0xE0) {
+    code = lead & 0x0F;
+    extra = 2;
+  } else if ((lead & 0xF8) == 0xF0) {
+    code = lead & 0x07;
+    extra = 3;
+  } else {
+    return '?';
   }
-  return units;
+  if (extra > text.size() - index) return '?';
+  for (std::size_t step = 0; step < extra; ++step) {
+    code = (code << 6) | (static_cast<unsigned char>(text[index++]) & 0x3F);
+  }
+  return code >= 0x10000 ? 0xD800 + ((code - 0x10000) >> 10) : code;
 }
 
 bool is_allowed(std::uint32_t unit) {
@@ -112,11 +93,19 @@ std::string describe(std::uint32_t unit) {
 
 [[noreturn]] void escape(const std::string& message) { fail("PXL008", message); }
 
-std::vector<std::string> check_shape(const std::string& text) {
+std::string_view next_segment(std::string_view& remaining) {
+  const std::size_t slash = remaining.find('/');
+  const std::string_view segment = remaining.substr(0, slash);
+  remaining.remove_prefix(slash == std::string_view::npos ? remaining.size() : slash + 1);
+  return segment;
+}
+
+void check_shape(const std::string& text) {
   if (text.empty()) {
     escape("逻辑路径为空");
   }
-  for (std::uint32_t unit : utf16_units(text)) {
+  for (std::size_t index = 0; index < text.size();) {
+    const auto unit = next_utf16_unit(text, index);
     if (!is_allowed(unit)) {
       escape("逻辑路径出现非法字符 " + describe(unit) + "（只允许 a-z 0-9 - _ . /）");
     }
@@ -127,37 +116,27 @@ std::vector<std::string> check_shape(const std::string& text) {
   if (text.back() == '/') {
     escape("逻辑路径不得以 / 结尾: " + text);
   }
-  std::vector<std::string> segments;
-  std::string current;
-  for (char ch : text) {
-    if (ch == '/') {
-      segments.push_back(current);
-      current.clear();
-      continue;
-    }
-    current.push_back(ch);
-  }
-  segments.push_back(current);
-  for (const std::string& segment : segments) {
+  for (std::string_view remaining = text; !remaining.empty();) {
+    const std::string_view segment = next_segment(remaining);
     if (segment.empty()) {
       escape("逻辑路径含空段: " + text);
     }
     if (segment.size() > kMaxSegment) {
-      escape("路径段超过 " + std::to_string(kMaxSegment) + " 字节: " + segment);
+      escape("路径段超过 " + std::to_string(kMaxSegment) + " 字节: " + std::string(segment));
     }
     if (segment == ".") {
       escape("逻辑路径不得出现 . 段: " + text);
     }
   }
-  return segments;
 }
 
 }  // namespace
 
 std::string logical_path_normalize(const std::string& text) {
-  std::vector<std::string> segments = check_shape(text);
-  std::vector<std::string> stack;
-  for (const std::string& segment : segments) {
+  check_shape(text);
+  std::vector<std::string_view> stack;
+  for (std::string_view remaining = text; !remaining.empty();) {
+    const std::string_view segment = next_segment(remaining);
     if (segment == "..") {
       if (stack.empty()) {
         escape("逻辑路径规范化时弹出根（字符串层逃逸）: " + text);
@@ -170,15 +149,18 @@ std::string logical_path_normalize(const std::string& text) {
   if (stack.empty()) {
     escape("逻辑路径规范化后为空: " + text);
   }
+  std::size_t size = stack.size() - 1;
+  for (const auto segment : stack) size += segment.size();
+  if (size > kMaxTotal) {
+    escape("逻辑路径超过 " + std::to_string(kMaxTotal) + " 字节: " + std::to_string(size));
+  }
   std::string normalized;
+  normalized.reserve(size);
   for (std::size_t index = 0; index < stack.size(); ++index) {
     if (index > 0) {
       normalized.push_back('/');
     }
     normalized += stack[index];
-  }
-  if (normalized.size() > kMaxTotal) {
-    escape("逻辑路径超过 " + std::to_string(kMaxTotal) + " 字节: " + std::to_string(normalized.size()));
   }
   return normalized;
 }

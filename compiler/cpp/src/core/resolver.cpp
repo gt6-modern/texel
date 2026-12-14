@@ -50,6 +50,12 @@ namespace {
 // 会让「没有读权限」变成 PXL009（exit 3），而规范要求宿主读取失败单独传播。
 // 这个枚举必须在平台分支**之外**：两个分支都要用它，写进 #ifdef 里 Linux 侧就编不过。
 enum class OpenOutcome { kOpened, kMissing, kFailure };
+enum class ReadOutcome { kComplete, kOverLimit, kFailure };
+
+// Read one extra byte to detect growth past the limit, without appending it.
+std::size_t read_count(std::size_t chunk_size, std::size_t limit, std::size_t read) {
+  return limit == 0 ? chunk_size : std::min<std::size_t>(chunk_size, limit - read + 1);
+}
 
 #ifdef _WIN32
 struct FileHandle {
@@ -122,19 +128,21 @@ bool handle_head(const FileHandle& file, std::string* out, std::size_t want) {
   return SetFilePointerEx(file.handle, zero, nullptr, FILE_BEGIN) != 0;
 }
 
-bool handle_read_all(const FileHandle& file, std::string* out) {
+ReadOutcome handle_read_all(const FileHandle& file, std::size_t limit, std::string* out) {
   char chunk[65536];
   DWORD got = 0;
   out->clear();
   for (;;) {
-    if (!ReadFile(file.handle, chunk, sizeof(chunk), &got, nullptr)) {
+    const auto want = static_cast<DWORD>(read_count(sizeof(chunk), limit, out->size()));
+    if (!ReadFile(file.handle, chunk, want, &got, nullptr)) {
       // 正常 EOF（ERROR_HANDLE_EOF）与真失败要分开：混在一起会把宿主的读取失败
       // 当成一份被截断的文档，进而报成格式错误（PXL001/PXL006）而不是 I/O 错误。
       const DWORD code = GetLastError();
-      if (code == ERROR_HANDLE_EOF || code == ERROR_BROKEN_PIPE) return true;
-      return false;
+      if (code == ERROR_HANDLE_EOF || code == ERROR_BROKEN_PIPE) return ReadOutcome::kComplete;
+      return ReadOutcome::kFailure;
     }
-    if (got == 0) return true;
+    if (got == 0) return ReadOutcome::kComplete;
+    if (limit != 0 && got > limit - out->size()) return ReadOutcome::kOverLimit;
     out->append(chunk, static_cast<std::size_t>(got));
   }
 }
@@ -204,16 +212,18 @@ bool handle_head(const FileHandle& file, std::string* out, std::size_t want) {
   return true;
 }
 
-bool handle_read_all(const FileHandle& file, std::string* out) {
+ReadOutcome handle_read_all(const FileHandle& file, std::size_t limit, std::string* out) {
   char chunk[65536];
   out->clear();
   while (true) {
-    const ssize_t got = ::read(file.fd, chunk, sizeof(chunk));
-    if (got < 0) return false;
-    if (got == 0) break;
+    const ssize_t got = ::read(file.fd, chunk, read_count(sizeof(chunk), limit, out->size()));
+    if (got < 0) return ReadOutcome::kFailure;
+    if (got == 0) return ReadOutcome::kComplete;
+    if (limit != 0 && static_cast<std::size_t>(got) > limit - out->size()) {
+      return ReadOutcome::kOverLimit;
+    }
     out->append(chunk, static_cast<std::size_t>(got));
   }
-  return true;
 }
 #endif
 
@@ -511,30 +521,27 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
       throw_io("读取文件失败: " + real.string());
     }
     const bool png = looks_like_png(head);
-    // 声明的 kind 与真实字节不符时，类型不符（PXL009）优先于 64 MiB 的文档字节边界：
-    // Extension §11.1 说的是「声明 kind 与实际资源不符」，而 64 MiB 限的是 PXL **文档**。
-    // 两侧顺序反过来就会出现「声明 png、实际是任意二进制、且超过 64 MiB」→ 报 PXL002 的分歧。
-    if ("pxl" == expected_kind && png) {
+    // 先按签名判类型，再报 PXL 文档的字节上限（Extension §11.1）。
+    if (expected_kind == "pxl" || !png) {
       ResolveResult result = ResolveResult::of(ResolveStatus::kOk);
-      result.too_large = true;
-      result.over_limit = true;
-      return result;
-    }
-    if ("png" == expected_kind && !png) {
-      ResolveResult result = ResolveResult::of(ResolveStatus::kOk);
-      result.too_large = true;
-      return result;
-    }
-    if (!png) {
-      ResolveResult result = ResolveResult::of(ResolveStatus::kOk);
-      result.too_large = false;
-      result.over_limit = true;
+      result.too_large = (expected_kind == "pxl" && png) || expected_kind == "png";
+      result.over_limit = expected_kind != "png";
       return result;
     }
   }
   std::string bytes;
-  if (!handle_read_all(file, &bytes)) {
-    throw_io("读取文件失败: " + real.string());
+  // 文件可能在取大小后继续增长。PXL 最多读上限加一个探测字节，PNG 不受此限制。
+  switch (handle_read_all(file, expected_kind == "pxl" ? kMaxDocBytes : 0, &bytes)) {
+    case ReadOutcome::kFailure:
+      throw_io("读取文件失败: " + real.string());
+    case ReadOutcome::kOverLimit: {
+      ResolveResult result = ResolveResult::of(ResolveStatus::kOk);
+      result.too_large = looks_like_png(bytes);
+      result.over_limit = true;
+      return result;
+    }
+    case ReadOutcome::kComplete:
+      break;
   }
   return ResolveResult::ok(std::move(bytes));
 }

@@ -696,7 +696,7 @@ int run_main(int argc, char** argv) {
         // --deps」在这里不可区分，结果是不写清单却退出 0——调用方以为拿到了依赖表。
         // 省略 --deps 与 `--deps -` 的行为不变。
         if (value.empty()) {
-          return usage("--deps 需要非空路径（省略或写 - 表示不写清单）");
+          return usage("--deps 需要非空路径（省略 --deps 不写清单，--deps - 写到标准输出）");
         }
         options.deps = value;
       } else if (argument == "-o" || argument == "--out") {

@@ -47,15 +47,29 @@ void write_file(const fs::path& path, const std::string& bytes) {
 std::wstring wide(const fs::path& path) { return path.wstring(); }
 
 // 开发者模式只放行**带标志**的非提权符号链接；MSVC STL 不传这个标志。
-bool make_file_symlink(const fs::path& target, const fs::path& link) {
+DWORD make_file_symlink(const fs::path& target, const fs::path& link) {
   return CreateSymbolicLinkW(wide(link).c_str(), wide(target).c_str(),
-                             SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) != 0;
+                             SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)
+      ? ERROR_SUCCESS : GetLastError();
 }
 
-bool make_directory_symlink(const fs::path& target, const fs::path& link) {
+DWORD make_directory_symlink(const fs::path& target, const fs::path& link) {
   return CreateSymbolicLinkW(wide(link).c_str(), wide(target).c_str(),
                              SYMBOLIC_LINK_FLAG_DIRECTORY
-                                 | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) != 0;
+                                 | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)
+      ? ERROR_SUCCESS : GetLastError();
+}
+
+bool symlink_created(DWORD error, const char* kind) {
+  if (error == ERROR_SUCCESS) return true;
+  const std::string detail = std::string(kind) + " symlink fixture: GetLastError="
+      + std::to_string(error);
+  if (error == ERROR_PRIVILEGE_NOT_HELD || error == ERROR_ACCESS_DENIED) {
+    std::printf("SKIP %s\n", detail.c_str());
+  } else {
+    check(false, detail);
+  }
+  return false;
 }
 
 // junction：不需要任何权限，是最容易被忽略的逃逸面（std::filesystem 的 is_symlink 对它返回 false）。
@@ -79,8 +93,10 @@ int main() {
   write_file(sandbox / "root" / "Parts" / "blade.pxl", "hello");
   write_file(sandbox / "outside" / "secret.pxl", "secret");
 
-  const bool file_link = make_file_symlink(sandbox / "outside" / "secret.pxl", sandbox / "root" / "link.pxl");
-  const bool dir_link = make_directory_symlink(sandbox / "outside", sandbox / "root" / "outdir");
+  const bool file_link = symlink_created(
+      make_file_symlink(sandbox / "outside" / "secret.pxl", sandbox / "root" / "link.pxl"), "file");
+  const bool dir_link = symlink_created(
+      make_directory_symlink(sandbox / "outside", sandbox / "root" / "outdir"), "directory");
   const bool junction = make_junction(sandbox / "outside", sandbox / "root" / "junc");
   const bool hardlink = make_hardlink(sandbox / "outside" / "secret.pxl", sandbox / "root" / "hard.pxl");
   std::printf("links: file=%d dir=%d junction=%d hardlink=%d\n", file_link, dir_link, junction, hardlink);
@@ -110,10 +126,12 @@ int main() {
     check(resolver.resolve("outdir/secret.pxl", "").status == texel::ResolveStatus::kEscape,
           "windows: directory symlink out of root is escape");
   }
+  check(junction, "windows: create junction fixture");
   if (junction) {
     check(resolver.resolve("junc/secret.pxl", "").status == texel::ResolveStatus::kEscape,
           "windows: junction out of root is escape");
   }
+  check(hardlink, "windows: create hardlink fixture");
   if (hardlink) {
     // 硬链接指向的是同一份文件数据，规范化路径仍在根内，所以**没有路径越界**可判。
     // 参考实现 FileAssetResolver 同样不查 nlink，这里如实断言当前语义而不是假装防住了。

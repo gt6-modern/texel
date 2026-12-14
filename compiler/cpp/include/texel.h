@@ -89,8 +89,8 @@ TEXEL_API const char* texel_capabilities_json(void);
  * （成员名 → 值），NULL 或空串表示没有绑定。
  *
  * 值按 **JSON 类型**判定（Extension §6.3 的强类型语义）：字符串 "1" 与数字 1 是两种
- * 不同的绑定，类型不符报 PXL012。数字的**原始词法**保留，所以 "01"、"1e41" 这类非规范
- * 拼写照样按 PXL012 拒绝。
+ * 不同的绑定，类型不符报 PXL012。合法 JSON 数字保留原始词法：整数参数收到
+ * {"n":1e1} 时报告 PXL012；{"n":01} 是 JSON 语法错误，返回用法错误 2。
  * CLI 的 `--bind name=value` 走的是文本入口，那里无法区分 "true" 与 true——这是 CLI 的
  * 既有语义（对齐 Java），不是 ABI 的。 */
 TEXEL_API int texel_compile(const char* entry_path,

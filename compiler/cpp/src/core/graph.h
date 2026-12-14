@@ -16,7 +16,7 @@ class Budget {
  public:
   Budget(std::string label, std::int64_t limit);
 
-  void add(std::int64_t amount, const std::string& where, const std::string& chain);
+  void add(std::int64_t amount, const std::string& where, const std::vector<std::string>& stack);
 
   bool exceeded() const { return value_ > limit_; }
 

@@ -14,6 +14,7 @@ still uninformative.
 import argparse
 import hashlib
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -66,8 +67,8 @@ def main():
         # 相对路径在父进程解析一次、在子进程 cwd 下再解析一次，两次落在不同位置。
         corpus.CONF = corpus.CONF.resolve()
     # 两个 CLI 也都在 cwd=case_dir 下启动，相对路径必须先绝对化。
-    args.cpp = str(Path(args.cpp).resolve())
-    args.java = str(Path(args.java).resolve())
+    args.cpp = str(Path(shutil.which(args.cpp) or args.cpp).resolve())
+    args.java = str(Path(shutil.which(args.java) or args.java).resolve())
 
     pixel_mismatches = []
     pixel_compared = 0
