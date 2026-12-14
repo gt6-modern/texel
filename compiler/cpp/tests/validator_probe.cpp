@@ -1,4 +1,4 @@
-// 探针：把一份文档按 parse_document 走一遍，只报告结果。
+// 探针：把一份文档按版本分派和绑定流程走一遍，只报告结果。
 // 成功一行 OK（退出 0）；失败一行 "<CODE>: <detail>"（退出 3），供语料门禁逐行比对。
 #include <cstdio>
 #include <string>
@@ -41,12 +41,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   try {
-    // 字节上限、JSON 语法、对象性、format 与**版本分派**都与编译器共用 parse_document 的
-    // 前半段：探针自己 parse_json 会跳过版本分派，把 version:0 的文档带进绑定阶段，而
-    // 编译器在那里之前就报 PXL007。version == 1 时 parse_document 会继续做结构校验，
-    // 那一步允许占位值通过（会把「没有 params 却用 $n」报成 OK），所以探针在它之后**再走**
-    // 一次完整绑定：首错顺序因此与编译器一致，而不是被结构校验抢占。
-    const texel::Doc structured = texel::parse_document(bytes);
+    // 先做字节上限、JSON 与版本分派。阶段 P 必须先于顶层成员等结构校验。
     const std::shared_ptr<const texel::JsonValue> tree = texel::parse_document_header(bytes);
     texel::bind_document(bytes.size(), *tree, {}, "");
   } catch (const texel::PxlException& failure) {

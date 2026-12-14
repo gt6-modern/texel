@@ -219,9 +219,6 @@ struct Node {
 
   // 这棵子树完整遍历过的后代逻辑路径：缓存命中时用来判「祖先是否已在其中」。
   std::set<std::string> subtree;
-  // 后代逻辑路径 → 从本节点出发的最小/最大边距，以及冷遍历顺序号（越小越先被访问）。
-  std::map<std::string, int> min_depth;
-  std::map<std::string, int> min_order;
   // 直接子节点（按渲染节点身份）：重建引用链时按**真实边**下降，不能靠深度猜。
   std::map<std::string, Node*> children;
   // 这棵子树的高度（自身算 1）。
@@ -515,7 +512,7 @@ class Session {
         }
       }
     }
-    if (cached != nullptr) return reuse(cached, logical_path);
+    if (cached != nullptr) return cached;
 
     // 只有真正要新建节点时才构建并校验具体文档。
     Doc doc = typed_entry
@@ -530,13 +527,11 @@ class Session {
     std::unique_ptr<Node> created(new Node(logical_path, node_key, std::move(doc)));
     Node* node = created.get();
     owned_nodes_.push_back(std::move(created));
-    // 冷路径必须用**新**节点替换同一身份的旧聚合：subtree / min-max 深度是"这一次遍历"
+    // 冷路径必须用**新**节点替换同一身份的旧聚合：subtree / height是"这一次遍历"
     // 看到的聚合量，沿用旧值就会让 -warm 用例漏掉环与深度超限。旧节点留在 owned_nodes_
     // 里，因此先前的 AssetRef 裸指针仍然有效。
     nodes_[node_key] = node;
     node->subtree.insert(logical_path);
-    node->min_depth[logical_path] = 0;
-    node->min_order[logical_path] = order_seq_++;
     node_budget_.add(1, logical_path, stack_);
     raster_budget_.add(internal_raster_work(node->doc), logical_path, stack_);
     // 走到这里说明确实要建节点；转发表只在这个分支里被 resolve_assets 消费。
@@ -561,52 +556,12 @@ class Session {
     // 但每个节点都会在 Doc::sprites 里留下一份完整正文。4096 个不同绑定的节点指向同一份
     // 含 60 MiB 未使用 sprite 的子文档时，这一项就是数百 GiB 里的另一半。
     drop_unused_sprites(node->doc);
-    // 替换后的 JSON 树只有 Asset::params 一个消费者，而它在上一步就用完了（每个节点只解析
-    // 一次资产，reuse() 不会再走这里）。释放它是安全的，也很值得：4096 个不同绑定的节点
+    // 替换后的 JSON 树只有 Asset::params 一个消费者，而它在上一步就用完了（缓存命中时不会再解析资产）。释放它是安全的，也很值得：4096 个不同绑定的节点
     // 各留一份树时，仅未使用的大 sprite 正文就是数百 GiB（审查者的推算）。渲染只用
     // layers / ops / sprites / palette，不需要这棵树。
     node->doc.tree.reset();
     return node;
   }
-
-  // 同一渲染节点第二次被引用：不重解析、不重复计内部工作量（§10.3 第 1 条）。但**当前上下文**
-  // 的校验不能省——深度是相对入口算的，循环是相对路径算的，两者都要在这里重判。
-  Node* reuse(Node* cached, const std::string& logical_path) {
-    // 冷遍历先撞到什么就报什么：把「回到某个祖先」与「某个后代超过深度上限」都换算成
-    // **冷遍历顺序号**，序号小的先发生（只用最短祖先距离不够：先超深的分支会被误报成循环）。
-    int cycle_order = kUnreached;
-    int cycle_ancestor = -1;
-    for (std::size_t index = 0; index + 1 < stack_.size(); ++index) {
-      const auto offset = cached->min_depth.find(stack_[index]);
-      const auto order = cached->min_order.find(stack_[index]);
-      if (offset != cached->min_depth.end() && order != cached->min_order.end()
-          && order->second < cycle_order) {
-        cycle_order = order->second;
-        cycle_ancestor = static_cast<int>(index);
-      }
-    }
-    // 深度与环在进入这里之前就判过了：调用方用 cached->height 挡掉了"可能超深"的子树，
-    // 用 cached->subtree 挡掉了"子树含当前祖先"。所以这里只需要按实际访问顺序报首个错误，
-    // 不必再对 max_depth 做一遍全表扫描——那段扫描算出的结论与入参处的判据等价。
-    if (cycle_ancestor >= 0) {
-      fail_chained(codes::k010,
-                   "循环引用: " + chain(logical_path) + " -> " + stack_[cycle_ancestor]);
-    }
-    const int depth = static_cast<int>(stack_.size()) + cached->height - 1;
-    if (depth > kMaxDepth) {
-      fail_chained(codes::k011, "PXL 引用深度 " + std::to_string(depth) + " 超过 "
-                                 + std::to_string(kMaxDepth) + "（经已缓存的子树 " + logical_path
-                                 + "）");
-    }
-    for (std::size_t index = 0; index + 1 < stack_.size(); ++index) {
-      if (cached->subtree.count(stack_[index]) != 0) {
-        fail_chained(codes::k010,
-                     "循环引用: " + chain(logical_path) + " -> " + stack_[index]);
-      }
-    }
-    return cached;
-  }
-
 
   Node* find_node(const std::string& key) {
     const auto found = nodes_.find(key);
@@ -665,7 +620,7 @@ class Session {
     }
   }
 
-  // 把子树的聚合量并进父节点：缓存命中时靠这些量还原「冷遍历会在第几层撞上什么」。
+  // 把子树的聚合量并进父节点：缓存准入时用它们判定是否需要冷遍历。
   // 同一个已完成子节点只并一次：它的子树聚合是**不变的**，重复并入不会改变结果，只会
   // 让一千次引用重复做同一份合并。按子节点身份去重，而不是按逻辑路径——同一路径可以是
   // 不同绑定下的不同节点，那些必须各自合并。
@@ -674,19 +629,6 @@ class Session {
     if (known_child != node->children.end() && known_child->second == child) return;
     node->subtree.insert(child->subtree.begin(), child->subtree.end());
     node->children.emplace(child->key, child);
-    for (const auto& step : child->min_depth) {
-      const int candidate = step.second + 1;
-      const auto known = node->min_depth.find(step.first);
-      if (known == node->min_depth.end() || candidate < known->second) {
-        node->min_depth[step.first] = candidate;
-      }
-    }
-    for (const auto& step : child->min_order) {
-      const auto known = node->min_order.find(step.first);
-      if (known == node->min_order.end() || step.second < known->second) {
-        node->min_order[step.first] = step.second;
-      }
-    }
     if (1 + child->height > node->height) node->height = 1 + child->height;
   }
 
@@ -832,7 +774,6 @@ class Session {
     }
   }
 
-  static constexpr int kUnreached = 2147483647;
 
   const AssetResolver& resolver_;
   std::vector<std::string> stack_;
@@ -856,7 +797,6 @@ class Session {
   Budget byte_budget_;
   Budget pixel_budget_;
   Budget raster_budget_;
-  int order_seq_ = 0;
   bool typed_entry_ = false;
 };
 

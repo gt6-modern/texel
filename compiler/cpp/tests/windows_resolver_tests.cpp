@@ -131,6 +131,42 @@ int main() {
     check(resolver.resolve("junc/secret.pxl", "").status == texel::ResolveStatus::kEscape,
           "windows: junction out of root is escape");
   }
+  const bool alias = make_junction(sandbox / "ROOT" / "Parts", sandbox / "root" / "alias");
+  check(alias, "windows: create junction with a case alias for the root");
+  if (alias) {
+    check(resolver.resolve("alias/blade.pxl", "").status == texel::ResolveStatus::kOk,
+          "windows: a case alias for the same root directory stays inside");
+  }
+
+  // Enabling case sensitivity can require WSL support and host permissions.
+  const fs::path sensitive = sandbox / "sensitive";
+  fs::create_directory(sensitive);
+  const HANDLE directory = CreateFileW(sensitive.c_str(), FILE_WRITE_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  DWORD case_sensitive = 1;  // FILE_CS_FLAG_CASE_SENSITIVE_DIR
+  // Use the wire value for FileCaseSensitiveInfo for older Windows SDK headers.
+  const bool enabled = directory != INVALID_HANDLE_VALUE
+      && SetFileInformationByHandle(directory, static_cast<FILE_INFO_BY_HANDLE_CLASS>(23),
+                                    &case_sensitive, sizeof(case_sensitive));
+  if (directory != INVALID_HANDLE_VALUE) CloseHandle(directory);
+  if (enabled) {
+    write_file(sensitive / "root" / "asset.pxl", "inside");
+    write_file(sensitive / "ROOT" / "asset.pxl", "outside");
+    const bool sibling = make_junction(sensitive / "ROOT", sensitive / "root" / "sibling");
+    check(sibling, "windows: create junction to distinct case-sensitive sibling");
+    if (sibling) {
+      const auto sensitive_resolver = texel::FileResolver::rooted_at((sensitive / "root").string());
+      check(sensitive_resolver.resolve("asset.pxl", "").bytes == "inside",
+            "windows: exact root works under a case-sensitive parent");
+      check(sensitive_resolver.resolve("sibling/asset.pxl", "").status
+                == texel::ResolveStatus::kEscape,
+            "windows: a case-sensitive sibling is outside the root");
+    }
+  } else {
+    std::puts("SKIP case-sensitive directory unavailable");
+  }
+
   check(hardlink, "windows: create hardlink fixture");
   if (hardlink) {
     // 硬链接指向的是同一份文件数据，规范化路径仍在根内，所以**没有路径越界**可判。

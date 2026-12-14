@@ -70,6 +70,29 @@ struct FileHandle {
   bool valid() const { return handle != INVALID_HANDLE_VALUE; }
 };
 
+// Inspect the named entry itself when proving identity; a new link is not
+// evidence that the checked path still names the same object.
+void open_identity(const fs::path& path, FileHandle* out) {
+  out->handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+}
+
+bool same_identity(const FileHandle& a, const FileHandle& b) {
+  FILE_ATTRIBUTE_TAG_INFO attributes{};
+  FILE_ID_INFO left{}, right{};
+  return a.valid() && b.valid()
+      && GetFileInformationByHandleEx(b.handle, FileAttributeTagInfo,
+                                      &attributes, sizeof(attributes))
+      && (!(attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+          || !IsReparseTagNameSurrogate(attributes.ReparseTag))
+      && GetFileInformationByHandleEx(a.handle, FileIdInfo, &left, sizeof(left))
+      && GetFileInformationByHandleEx(b.handle, FileIdInfo, &right, sizeof(right))
+      && left.VolumeSerialNumber == right.VolumeSerialNumber
+      && std::memcmp(left.FileId.Identifier, right.FileId.Identifier,
+                     sizeof(left.FileId.Identifier)) == 0;
+}
+
 OpenOutcome open_for_read(const fs::path& path, FileHandle* out, std::string* why) {
   out->handle = CreateFileW(path.wstring().c_str(), GENERIC_READ,
                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -249,7 +272,7 @@ std::string ascii_lower(std::string text) {
 
 // 段比较必须按**原生表示**做，且只折叠 ASCII 字母。`fs::path::string()` 在 Windows 上
 // 按活动代码页把宽字符转成窄字符，非 ASCII 名字会退化成 '?' 或替换字符——两个**不同**的
-// 目录因此折成同一串，`is_within` 就会把根外的目标当成根内，越界判定直接失效。
+// 目录因此折成同一串。这个纯字符串辅助函数不用于真实文件系统的越界判定。
 // 用 string_type（Windows 上是 wstring）比较就没有这个转换。
 fs::path::string_type fold_native(const fs::path::string_type& text) {
   fs::path::string_type folded = text;
@@ -359,31 +382,53 @@ std::vector<std::string> split_segments(const std::string& logical_path) {
 
 [[noreturn]] void throw_io(const std::string& detail) { throw IoException{detail}; }
 
-// 本平台的文件系统是否大小写不敏感。Java 的 Path.startsWith 用的是文件系统语义：
-// 在 Windows 上 'C:\ROOT\x' 属于根 'C:\root'，在 Linux 上不属于。
-constexpr bool kCaseInsensitiveFs =
+// Compare whole components. On Windows two spellings can denote either the
+// same directory or two distinct directories, depending on the parent.
+bool is_within(const fs::path& candidate, const fs::path& root) {
+  auto part = candidate.begin();
 #ifdef _WIN32
-    true;
+  fs::path prefix, base_prefix;
+#endif
+  for (auto base = root.begin(); base != root.end(); ++base, ++part) {
+    if (part == candidate.end() || *part == "." || *part == "..") return false;
+#ifdef _WIN32
+    prefix /= *part;
+    base_prefix /= *base;
+    // A drive name alone or a UNC path without its share cannot be opened.
+    const bool unc_server = base_prefix.root_name().native().size() > 2
+        && !base_prefix.has_relative_path();
+    if (!unc_server && prefix.is_absolute() && base_prefix.is_absolute()
+        && prefix != base_prefix) {
+      FileHandle a, b;
+      open_identity(prefix, &a);
+      open_identity(base_prefix, &b);
+      if (!same_identity(a, b)) return false;
+    }
 #else
-    false;
+    if (*part != *base) return false;
+#endif
+  }
+#ifdef _WIN32
+  if (!prefix.is_absolute()) return false;
+#endif
+  return true;
+}
+
+#ifndef _WIN32
+void open_identity(const fs::path& path, FileHandle* out) {
+  out->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+}
 #endif
 
-// 段级包含判断：'/a/bc' 不是 '/a/b' 的子路径，字符串前缀比较会误判。
-bool is_within(const fs::path& candidate, const fs::path& root) {
-  auto candidate_it = candidate.begin();
-  for (auto root_it = root.begin(); root_it != root.end(); ++root_it, ++candidate_it) {
-    if (candidate_it == candidate.end()) {
-      return false;
-    }
-    if (kCaseInsensitiveFs) {
-      if (fold_native(candidate_it->native()) != fold_native(root_it->native())) {
-        return false;
-      }
-    } else if (*candidate_it != *root_it) {
-      return false;
-    }
-  }
-  return true;
+bool matches_validated_file(const FileHandle& file, const FileHandle& expected) {
+#ifdef _WIN32
+  return same_identity(file, expected);
+#else
+  struct stat opened {}, validated {};
+  return expected.valid() && ::fstat(file.fd, &opened) == 0
+      && ::fstat(expected.fd, &validated) == 0 && S_ISREG(validated.st_mode)
+      && opened.st_dev == validated.st_dev && opened.st_ino == validated.st_ino;
+#endif
 }
 
 // Resolve each link before consuming the remaining components. A final
@@ -471,7 +516,15 @@ bool walk_inside(const fs::path& path, const fs::path& root, fs::path& current,
           // Check the actual destination as well: a reparse record can have
           // separate print and substitute names.
           const fs::path actual = fs::canonical(next, failure);
-          if (!failure && !is_within(actual, root)) return false;
+          if (failure) {
+            if (!missing || !is_missing_error(failure)) return false;
+          } else {
+            if (!is_within(actual, root)) return false;
+            FileHandle destination, checked;
+            open_identity(actual, &destination);
+            open_identity(current, &checked);
+            if (!same_identity(destination, checked)) return false;
+          }
 #endif
           continue;
         }
@@ -516,7 +569,7 @@ ResolveStatus match_segment(const fs::path& current, const fs::path& root,
 #endif
   fs::path real;
   std::string why;
-  if (!handle_real_path(dir, &real, &why)) throw_io(why + ": " + current.string());
+  if (!handle_real_path(dir, &real, &why)) return ResolveStatus::kEscape;
   if (!is_within(real, root)) return ResolveStatus::kEscape;
 
   bool folded = false;
@@ -590,6 +643,7 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
   }
   const fs::path root(root_);
   fs::path current = root;
+  fs::path checked;
   for (const std::string& segment : split_segments(logical_path)) {
     if (segment.empty() || segment == "." || segment == "..") {
       return ResolveResult::of(ResolveStatus::kEscape);
@@ -598,7 +652,10 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
     if (spelling != ResolveStatus::kOk) return ResolveResult::of(spelling);
     fs::path next = current / segment;
     // 越界必须在枚举下一段之前判掉，否则外部目录的存在性会泄露成 PXL009。
-    if (escapes_root(next, root)) {
+    checked = root;
+    unsigned hops = 0;
+    bool missing = false;
+    if (!walk_inside(next, root, checked, hops, missing)) {
       return ResolveResult::of(ResolveStatus::kEscape);
     }
     current = next;
@@ -618,8 +675,10 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
   }
   // (2)(3) 包含判定必须落在**实际打开的那个对象**上：上面的路径级检查只是提前拒绝，
   // 从"检查通过"到"按路径打开"之间存在窗口（中间目录被换成指向根外的符号链接）。
-  // 先打开，再从句柄取真实路径，再判包含——此后读的也是同一个句柄，窗口消失。
-  FileHandle file;
+  // 先固定校验所得目标的身份，再从实际读取句柄检查真实路径和文件身份。
+  // 此后的字节读取只通过已经校验的句柄。
+  FileHandle expected, file;
+  open_identity(checked, &expected);
   std::string handle_why;
   switch (open_for_read(current, &file, &handle_why)) {
     case OpenOutcome::kOpened:
@@ -632,10 +691,8 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
       throw_io(handle_why + ": " + current.string());
   }
   fs::path real;
-  if (!handle_real_path(file, &real, &handle_why)) {
-    throw_io(handle_why + ": " + current.string());
-  }
-  if (!is_within(real, root)) {
+  if (!handle_real_path(file, &real, &handle_why) || !is_within(real, root)
+      || !matches_validated_file(file, expected)) {
     return ResolveResult::of(ResolveStatus::kEscape);
   }
   // 先看大小再读：超大文件在整块读取之前就必须被分类。

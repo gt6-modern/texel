@@ -71,6 +71,7 @@ def main():
     args.java = str(Path(shutil.which(args.java) or args.java).resolve())
 
     pixel_mismatches = []
+    decode_failures = []
     pixel_compared = 0
     # 不用 tempfile：Windows 上 mkdtemp 建出的目录带受保护 DACL（不继承父目录），
     # 被测 CLI 作为子进程写它会 EACCES，两个实现会一起报 CLI003——那是环境假失败。
@@ -116,17 +117,11 @@ def main():
                     try:
                         width, height, rgba = corpus.png_ref.decode_rgba8(out_png.read_bytes())
                         observed.append((width, height, hashlib.sha256(rgba).hexdigest()))
-                    except Exception as exc:  # noqa: BLE001 - 解码失败本身就是要报的差异
-                        # 解码失败必须占**同一个位置**，并与成功值同形：这条元组会与另一侧的
-                        # 元组直接比较，也会被 PIXEL MISMATCH 打印成 repr。用二维元组混进三维的
-                        # 列表里，"一侧解码失败"就会被显示成一个只有两项的怪东西，读者无从判断
-                        # 是哪一侧坏了。首项标记成 decode，另两项留空，形状始终是三维。
-                        # 异常文本是 str（normalize/preview 只吃 bytes），但行尾仍要归一：解码器的
-                        # 报错里可能带路径，两侧的路径分隔符不同，不归一会把环境差异当成实现差异。
-                        message = str(exc).replace("\\r\\n", "\\n")
-                        observed.append(("decode", message, ""))
+                    except Exception as exc:
+                        decode_failures.append((label, tag, str(exc)))
+                        observed.append(None)
                 pixel_compared += 1
-                if observed[0] != observed[1]:
+                if None not in observed and observed[0] != observed[1]:
                     pixel_mismatches.append((label, observed[0], observed[1]))
 
     for label, ours, theirs in mismatches[:20]:
@@ -139,9 +134,11 @@ def main():
         print("PIXEL MISMATCH " + label, flush=True)
         print("  cpp  " + repr(ours), flush=True)
         print("  java " + repr(theirs), flush=True)
+    for label, tag, message in decode_failures[:10]:
+        print("PIXEL DECODE FAILURE " + label + " (" + tag + "): " + repr(message), flush=True)
     print("compared " + str(compared) + ", mismatches " + str(len(mismatches)), flush=True)
     if args.pixels:
-        print("pixels compared " + str(pixel_compared) + ", mismatches " + str(len(pixel_mismatches)),
+        print("pixels compared " + str(pixel_compared) + ", mismatches " + str(len(pixel_mismatches)) + ", decode failures " + str(len(decode_failures)),
               flush=True)
     # 一个用例都没比对时不能报成功：那等于「两个实现一致」这个结论没有证据。
     # 保留「确实比对过且没有差异」返回 0 的行为。
@@ -149,7 +146,7 @@ def main():
         print("differential: 没有可比对的用例（compared " + str(compared)
               + ", pixels " + str(pixel_compared) + "）", file=sys.stderr, flush=True)
         return 2
-    return 1 if (mismatches or pixel_mismatches) else 0
+    return 1 if (mismatches or pixel_mismatches or decode_failures) else 0
 
 
 if __name__ == "__main__":
