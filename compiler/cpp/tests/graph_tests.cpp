@@ -399,6 +399,12 @@ void test_node_budget_counts_distinct_bindings() {
   check(!out.ok && out.code == "PXL011", "nodes: 唯一渲染节点数越界是 PXL011");
   check(out.detail.find("唯一渲染节点数") != std::string::npos,
         "nodes: 不同绑定算不同节点（4097 个）");
+
+  // Replace the binding for 1 with -0. Reusing the 0 node now fits the 4096-node budget.
+  const std::string one = R"("k":1})";
+  entry.assets.replace(entry.assets.find(one), one.size(), R"("k":-0})");
+  const Outcome reused = run(Files{{"entry.pxl", document(entry)}, {"child.pxl", document(child)}});
+  check(reused.ok, "nodes: -0 reuses the 0 render node");
 }
 
 }  // namespace

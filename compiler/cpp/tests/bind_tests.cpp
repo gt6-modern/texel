@@ -343,6 +343,16 @@ int main(int argc, char** argv) {
     check_equal(texel::canonical_bindings_key(canonical), "a=5,b=0,c=FF0000FF", "identity: -0 is 0 and names ascending");
   }
 
+  {
+    const std::string body = doc(R"(,"params":{"n":{"type":"integer","default":-0}})" + kSlotRef);
+    const auto root = json(body);
+    for (const auto& result : {bound(body, {}), bound(body, text("n", "-0")),
+                               texel::bind_document_typed(body.size(), root, typed("n", "-0"), "")}) {
+      const auto& op = result.tree->member("layers")->items.front().member("ops")->items.front();
+      check_equal(op.member("slot")->text.get(), "0", "substitution: zero matches cache identity");
+    }
+  }
+
   if (failures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", failures);
     return 1;

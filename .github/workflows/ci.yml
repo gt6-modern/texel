@@ -215,7 +215,15 @@ jobs:
           # --config 对单配置生成器（Make/Ninja）是空操作，对多配置（MSVC）才是选中 Release；
           # 写成同一行，两个平台共用一条命令。
           cmake --build build/cpp --config Release --parallel
+      - name: 在 Windows CI 上允许创建符号链接
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" /v AllowDevelopmentWithoutDevLicense /t REG_DWORD /d 1 /f
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: 单元测试与 ABI smoke
+        env:
+          TEXEL_REQUIRE_SYMLINKS: "1"
         shell: bash
         run: ctest --test-dir build/cpp -C Release --output-on-failure
       - name: 语料门禁

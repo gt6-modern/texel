@@ -151,9 +151,7 @@ JsonValue literal(const std::string& name, ParamType type, const std::string& te
     if (!is_canonical_integer(text)) {
       fail(codes::k012, "参数 \"" + name + "\" 的整数形式非法: " + text);
     }
-    // `-0` 与 `0` 是**同一个整数**（§6.4：身份是数学值，不是字符串）。保留原文会让
-    // 同一绑定的规范文本不同，进而算出不同的节点键——同一份文档变成两个渲染节点。
-    return make_number(text == "-0" ? std::string("0") : text);
+    return make_number(text);
   }
   if (type == ParamType::kBoolean) {
     if (text != "true" && text != "false") {
@@ -220,21 +218,17 @@ std::vector<std::string> integer_members(const std::string& kind) {
 
 // 取一条绑定并按**位置需要的类型**判定：缺失、声明类型不符、JSON 形状不符都是 PXL012。
 // 声明类型也是判据——sprite 与 asset 都是字符串，只看 JSON 形状分不开。
-// 替换会把参引展开成完整字面量：1 MiB 的整数默认值被 4096 条 op 引用时，具体文档里的
-// 字面量总量约 4 GiB，而源文档只有 1.1 MiB。所以在**类型检查通过之后**累计展开量，
-// 超过文档字节预算就报 PXL002——先验类型再计量，否则 palette 里引用 integer 参数这种
-// 「本该 PXL012」的输入会被 PXL002 抢答。
-// 只统计**不同**的字面量：同一条 1 MiB 的 sprite 名被 65 条 stamp 引用时，源文档只有约
-// 2 MiB，反复复制不是"文档字节数"——规范 Core §5.0.2 限的是输入文档的 UTF-8 字节数，
-// 把它按复制次数累加会拒绝合法文档。真实的内存耗尽仍由 bad_alloc 按宿主错误报告。
+// 类型检查通过后才计量。每个共享词法块只计一次；这是替换预算，源 PXL 的
+// UTF-8 字节数仍按原始输入独立校验。
 struct ExpansionBudget {
   std::size_t total = 0;
-  std::set<const void*> seen;
+  std::set<const std::string*> seen;
 };
 
 void charge_expansion(ExpansionBudget& budget, const JsonValue& value) {
-  if (!budget.seen.insert(&value).second) return;
-  budget.total += value.text.size();
+  const std::string& text = value.text.get();
+  if (!budget.seen.insert(&text).second) return;
+  budget.total += text.size();
   if (budget.total > static_cast<std::size_t>(kMaxDocBytes)) {
     fail(codes::k002, "替换后字面量总字节数 "
                           + syntax::number_text(static_cast<std::int64_t>(budget.total)) + " 超过 "
@@ -453,6 +447,12 @@ JsonValue substitute(const JsonValue& root, const Canonical& values,
   return make_object(std::move(members));
 }
 
+// §6.4：规范整数中只有 -0 需要改写；形状与类型仍由绑定校验负责。
+const std::string& canonical_text(const JsonValue& value) {
+  static const std::string kZero = "0";
+  return value.is_number() && value.text == "-0" ? kZero : value.text.get();
+}
+
 // ---------------------------------------------------------------- 六步流水线
 
 template <typename Given, typename Convert>
@@ -489,12 +489,12 @@ Doc bind_and_substitute(std::size_t doc_bytes, const JsonValue& root, const Give
     }
     canonical.emplace(name, *declaration.fallback);
   }
+  for (auto& entry : canonical) {
+    JsonValue& value = entry.second;
+    const std::string& text = canonical_text(value);
+    if (&text != &value.text.get()) value.text = text;
+  }
   validate_symbol_values(canonical, phase.declarations, root);
-
-  // 替换会把每个参引展开成**完整字面量**：一个 1 MiB 的整数默认值被 4096 条 op 引用时，
-  // 具体文档里的字面量总量约 4 GiB，而源文档只有 1.1 MiB——尚未报出任何诊断就会出现
-  // 内存放大。先算展开量，超过文档字节预算就以 PXL002 拒绝（未使用的大默认值仍合法：
-  // 只计它被引用的次数 × 字面量长度，与"文档太大"是同一口径）。
 
   // 4：替换。声明数上限（§10.1）不在这里判——它属于阶段 6 的文档级数值域，
   // 必须在阶段 3/4/5 之后；交给第 6 步的 validate_document（带上替换前的树）。
@@ -521,21 +521,6 @@ JsonValue typed_binding(const std::string& name, const Decl& declaration,
   return given;
 }
 
-// §6.4：整数的身份是数学值，所以 -0 与 0 是同一条绑定；非数值原样返回。
-std::string identity_text(const JsonValue& value) {
-  if (!value.is_number()) return value.text;
-  const std::string& text = value.text;
-  const bool negative = !text.empty() && text[0] == 0x2d;
-  const std::string digits = negative ? text.substr(1) : text;
-  bool all_zero = !digits.empty();
-  for (const char ch : digits) {
-    if (ch != 0x30) {
-      all_zero = false;
-      break;
-    }
-  }
-  return negative && all_zero ? std::string("0") : text;
-}
 
 }  // namespace
 
@@ -597,7 +582,7 @@ std::string canonical_bindings_key(const std::map<std::string, JsonValue>& canon
     if (!out.empty()) out.push_back(0x2c);
     out += entry.first;
     out.push_back(0x3d);
-    out += identity_text(entry.second);
+    out += canonical_text(entry.second);
   }
   return out;
 }
