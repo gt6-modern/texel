@@ -71,6 +71,8 @@ def main():
     args.java = str(Path(shutil.which(args.java) or args.java).resolve())
 
     pixel_mismatches = []
+    compile_mismatches = []
+    error_compared = 0
     decode_failures = []
     pixel_compared = 0
     if args.pixels:
@@ -121,9 +123,19 @@ def main():
                     except Exception as exc:
                         decode_failures.append((label, tag, str(exc)))
                         observed.append(None)
-                pixel_compared += 1
-                if None not in observed and observed[0] != observed[1]:
-                    pixel_mismatches.append((label, observed[0], observed[1]))
+                left, right = observed
+                if left is None or right is None:
+                    continue  # A decode failure is already reported separately.
+                left_error, right_error = left[0] == "exit", right[0] == "exit"
+                if left_error or right_error:
+                    if left_error and right_error:
+                        error_compared += 1
+                    if left != right:
+                        compile_mismatches.append((label, left, right))
+                else:
+                    pixel_compared += 1
+                    if left != right:
+                        pixel_mismatches.append((label, left, right))
 
     for label, ours, theirs in mismatches[:20]:
         print("MISMATCH " + label, flush=True)
@@ -135,19 +147,28 @@ def main():
         print("PIXEL MISMATCH " + label, flush=True)
         print("  cpp  " + repr(ours), flush=True)
         print("  java " + repr(theirs), flush=True)
+    for label, ours, theirs in compile_mismatches[:10]:
+        print("COMPILE MISMATCH " + label, flush=True)
+        print("  cpp  " + repr(ours), flush=True)
+        print("  java " + repr(theirs), flush=True)
     for label, tag, message in decode_failures[:10]:
         print("PIXEL DECODE FAILURE " + label + " (" + tag + "): " + repr(message), flush=True)
     print("compared " + str(compared) + ", mismatches " + str(len(mismatches)), flush=True)
     if args.pixels:
-        print("pixels compared " + str(pixel_compared) + ", mismatches " + str(len(pixel_mismatches)) + ", decode failures " + str(len(decode_failures)),
-              flush=True)
+        if pixel_compared:
+            print(f"pixels compared {pixel_compared}, mismatches {len(pixel_mismatches)}",
+                  flush=True)
+        else:
+            print("no pixel comparisons performed", flush=True)
+        print(f"compile errors compared {error_compared}, compile mismatches "
+              f"{len(compile_mismatches)}, decode failures {len(decode_failures)}", flush=True)
     # 一个用例都没比对时不能报成功：那等于「两个实现一致」这个结论没有证据。
     # 保留「确实比对过且没有差异」返回 0 的行为。
     if compared == 0 and (not args.pixels or pixel_compared == 0):
         print("differential: 没有可比对的用例（compared " + str(compared)
               + ", pixels " + str(pixel_compared) + "）", file=sys.stderr, flush=True)
         return 2
-    return 1 if (mismatches or pixel_mismatches or decode_failures) else 0
+    return 1 if (mismatches or pixel_mismatches or compile_mismatches or decode_failures) else 0
 
 
 if __name__ == "__main__":

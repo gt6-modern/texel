@@ -151,9 +151,7 @@ JsonValue literal(const std::string& name, ParamType type, const std::string& te
     if (!is_canonical_integer(text)) {
       fail(codes::k012, "参数 \"" + name + "\" 的整数形式非法: " + text);
     }
-    // `-0` 与 `0` 是**同一个整数**（§6.4：身份是数学值，不是字符串）。保留原文会让
-    // 同一绑定的规范文本不同，进而算出不同的节点键——同一份文档变成两个渲染节点。
-    return make_number(text == "-0" ? std::string("0") : text);
+    return make_number(text);
   }
   if (type == ParamType::kBoolean) {
     if (text != "true" && text != "false") {
@@ -220,10 +218,8 @@ std::vector<std::string> integer_members(const std::string& kind) {
   return {};
 }
 
-// 取一条绑定并按**位置需要的类型**判定：缺失、声明类型不符、JSON 形状不符都是 PXL012。
-// 声明类型也是判据——sprite 与 asset 都是字符串，只看 JSON 形状分不开。
 // 把一份字面量挂到具体文档的位置上：复制 JsonValue 时**共享**词法块，不深拷贝。
-// 替换的放大正是来自这里——1 MiB 默认值挂 4096 次，值语义会造出 4 GiB 的副本。
+// 共享块不计入文档 UTF-8 字节上限，内存分配失败仍由宿主处理。
 JsonValue shared_literal(const JsonValue& value) {
   JsonValue out;
   out.kind = value.kind;
@@ -234,6 +230,8 @@ JsonValue shared_literal(const JsonValue& value) {
   return out;
 }
 
+// 取一条绑定并按**位置需要的类型**判定：缺失、声明类型不符、JSON 形状不符都是 PXL012。
+// 声明类型也是判据——sprite 与 asset 都是字符串，只看 JSON 形状分不开。
 const JsonValue& require_reference(const Canonical& values, const Declarations& declarations,
                                    const std::string& reference, ParamType type) {
   const std::string name = reference.substr(1);
@@ -421,6 +419,12 @@ JsonValue substitute(const JsonValue& root, const Canonical& values,
   return make_object(std::move(members));
 }
 
+// §6.4：规范整数中只有 -0 需要改写；形状与类型仍由绑定校验负责。
+const std::string& canonical_text(const JsonValue& value) {
+  static const std::string kZero = "0";
+  return value.is_number() && value.text == "-0" ? kZero : value.text.get();
+}
+
 // ---------------------------------------------------------------- 六步流水线
 
 template <typename Given, typename Convert>
@@ -457,6 +461,11 @@ Doc bind_and_substitute(std::size_t doc_bytes, const JsonValue& root, const Give
     }
     canonical.emplace(name, *declaration.fallback);
   }
+  for (auto& entry : canonical) {
+    JsonValue& value = entry.second;
+    const std::string& text = canonical_text(value);
+    if (&text != &value.text.get()) value.text = text;
+  }
   validate_symbol_values(canonical, phase.declarations, root);
 
   // 4：替换。声明数上限（§10.1）不在这里判——它属于阶段 6 的文档级数值域，
@@ -483,22 +492,6 @@ JsonValue typed_binding(const std::string& name, const Decl& declaration,
                         const JsonValue& given) {
   check_kind(name, declaration.analyzed.type, given);
   return given;
-}
-
-// §6.4：整数的身份是数学值，所以 -0 与 0 是同一条绑定；非数值原样返回。
-std::string identity_text(const JsonValue& value) {
-  if (!value.is_number()) return value.text;
-  const std::string& text = value.text;
-  const bool negative = !text.empty() && text[0] == 0x2d;
-  const std::string digits = negative ? text.substr(1) : text;
-  bool all_zero = !digits.empty();
-  for (const char ch : digits) {
-    if (ch != 0x30) {
-      all_zero = false;
-      break;
-    }
-  }
-  return negative && all_zero ? std::string("0") : text;
 }
 
 }  // namespace
@@ -586,7 +579,7 @@ std::string canonical_bindings_key(const std::map<std::string, JsonValue>& canon
     if (!out.empty()) out.push_back(0x2c);
     out += entry.first;
     out.push_back(0x3d);
-    out += identity_text(entry.second);
+    out += canonical_text(entry.second);
   }
   return out;
 }

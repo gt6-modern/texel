@@ -148,3 +148,14 @@ add_test(NAME cli_output_probe_tests COMMAND ${CMAKE_COMMAND}
   "-DASSET_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/../../spec/conformance/v1/cases/single-fill-4x4"
   "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/cli-output-probe-tests"
   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_output_probe_tests.cmake")
+
+add_executable(cli_output_symlink_fixture tests/cli_output_symlink_fixture.cpp)
+target_compile_options(cli_output_symlink_fixture PRIVATE ${TEXEL_WARNINGS})
+add_test(NAME cli_output_symlink_tests COMMAND ${CMAKE_COMMAND}
+  "-DTEXEL_CLI=$<TARGET_FILE:texel-compiler-cpp>"
+  "-DSYMLINK_FIXTURE=$<TARGET_FILE:cli_output_symlink_fixture>"
+  "-DASSET_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/../../spec/conformance/v1/cases/single-fill-4x4"
+  "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/cli-output-symlink-tests"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_output_symlink_tests.cmake")
+set_tests_properties(cli_output_symlink_tests PROPERTIES
+  SKIP_REGULAR_EXPRESSION "TEXEL_SYMLINK_PRIVILEGE_UNAVAILABLE")
