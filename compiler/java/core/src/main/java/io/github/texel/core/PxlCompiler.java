@@ -720,10 +720,8 @@ public final class PxlCompiler {
          *   <li><b>有签名但结构非法</b>——v0 §8.5 的任何一条：{@code PXL006}（与 Importer 同一 decoder）。</li>
          * </ul>
          *
-         * <p>预算口径（§10.2 / §10.3）：像素数在**读到 IHDR 时**就计入并即时判断，超限即**不再
-         * 解码**后续 PNG——否则"累计 PNG 解码像素数"只约束了内存里的唯一文件数，不约束解码工作量
-         * （审查 R4-02：32 张 2048² 会全部解完才报错，4096 张先 OOM）。判读仍在相位 B（§11.2
-         * R4），所以「依赖缺失」（PXL009）依旧优先于本预算。
+         * <p>像素数在读到 IHDR 时计入；超限后，后续 PNG 只检查签名，不再解析结构（§11.2）。
+         * 预算错误仍在相位 B（R4）报告，依赖缺失和类型不符（PXL009）依旧优先。
          */
         private Ref loadPng(String childPath) throws PxlFormatException {
             try {
@@ -732,11 +730,13 @@ public final class PxlCompiler {
                     // §11.1：PXL009 含「声明类型与实际资源不符」。链由外层 withChain 补。
                     throw fail(Codes.PXL009, "asset 声明为 png，但实际字节不是 PNG: " + childPath);
                 }
+                if (pixelBudget.exceeded()) {
+                    return new Ref(null, null, 0, 0);
+                }
                 PngReader.Header header = PngReader.readHeader(png);
                 pixelBudget.add((long) header.width * (long) header.height, childPath,
                         chainOf(childPath));
                 if (pixelBudget.exceeded()) {
-                    // 已超预算:后面的 PNG 一律不再解码(仍继续解析,让 R2 的 PXL009/PXL008 优先)。
                     // 光栅化只在相位 B 通过后才发生,所以这里不需要像素;
                     // 万一走到相位 C,attachAssets 会以 IllegalStateException 暴露这条不变量被破坏。
                     return new Ref(null, null, header.width, header.height);

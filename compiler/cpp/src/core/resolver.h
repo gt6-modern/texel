@@ -35,6 +35,8 @@ class AssetResolver {
   virtual ~AssetResolver() = default;
   virtual ResolveResult resolve(const std::string& logical_path,
                                const std::string& expected_kind) const = 0;
+  // Preserve path and I/O diagnostics while retaining only the PNG signature prefix.
+  virtual ResolveResult resolve_png_for_diagnostics(const std::string& logical_path) const;
 };
 
 class MemoryResolver : public AssetResolver {
@@ -57,9 +59,14 @@ class FileResolver : public AssetResolver {
   ResolveResult resolve(const std::string& logical_path,
                         const std::string& expected_kind) const override;
 
+  ResolveResult resolve_png_for_diagnostics(const std::string& logical_path) const override;
+
   const std::string& root() const { return root_; }
 
  private:
+  ResolveResult resolve_file(const std::string& logical_path, const std::string& expected_kind,
+                             bool prefix_only) const;
+
   FileResolver(std::string root, ReadSources* sources)
       : root_(std::move(root)), sources_(sources) {}
   std::string root_;

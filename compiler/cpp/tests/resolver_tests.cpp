@@ -93,6 +93,19 @@ int main() {
   texel::FileResolver::ReadSources sources;
   const auto resolver = texel::FileResolver::rooted_at((sandbox / "root").string(), &sources);
 
+  const std::string signature = "\x89PNG\r\n\x1a\n";
+  const std::string png = signature + std::string(150000, 'a');
+  write_file(sandbox / "root" / "large.png", png);
+  const auto prefix = resolver.resolve_png_for_diagnostics("large.png");
+  check(prefix.status == texel::ResolveStatus::kOk && prefix.bytes == signature,
+        "resolver: PNG diagnostic read retains only the signature");
+  check(resolver.resolve("large.png", "png").bytes == png,
+        "resolver: normal PNG read retains all bytes");
+  check(resolver.resolve_png_for_diagnostics("parts/blade.pxl").bytes == "hello",
+        "resolver: diagnostic read preserves short files for kind checking");
+  check(resolver.resolve_png_for_diagnostics("Large.png").status == texel::ResolveStatus::kCaseMismatch,
+        "resolver: diagnostic read checks path spelling");
+
   auto ok = resolver.resolve("parts/blade.pxl", "");
   check(ok.status == texel::ResolveStatus::kOk && ok.bytes == "hello", "resolver: exact spelling");
   check(resolver.resolve("Parts/blade.pxl", "").status == texel::ResolveStatus::kCaseMismatch,
