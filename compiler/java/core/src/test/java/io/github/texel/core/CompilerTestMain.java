@@ -1369,24 +1369,20 @@ public final class CompilerTestMain {
         });
         run("v1.png-pixel-budget-stops-decoding", new Body() {
             public void run() throws Exception {
-                // §10.2「累计 PNG 解码像素数」按名字就该约束**解码工作量**（审查 R4-02）：
-                // 32 张互不相同的 2048x2048，预算 2^24 只容得下 4 张，第 5 张起必须**不解码**。
-                //
-                // 判据是结构性的，既不靠计时也不靠计数器：第 5 张起只有 签名+IHDR（没有
-                // IDAT/IEND），一旦被解码就必报 PXL006「缺少 IEND」；正确实现只读头部，
-                // 于是报 PXL011。改回"全部解码完再判预算"时这条立刻变红。
-                long started = System.nanoTime();
+                // 前 4 张恰好用完预算。第 5 张只有合法的 IHDR，读取后超限，不应尝试解码。
+                // 第 6 张的 IHDR CRC 错误，超限后连头部也不应解析（§11.2）。
+                Map<String, byte[]> files = manyDistinctPngs(6, 4);
+                String lastPath = "art/p0005.png";
+                byte[] badHeader = files.get(lastPath).clone();
+                badHeader[badHeader.length - 1] ^= 1;
+                files.put(lastPath, badHeader);
                 PxlFormatException failure = expectCompileFailure("entry.pxl",
-                        manyDistinctPngs(32, 4), Codes.PXL011, "32 张 2048^2 越过累计像素预算");
-                long millis = (System.nanoTime() - started) / 1000000L;
+                        files, Codes.PXL011, "超限后不再解析 PNG 头部");
                 contains(failure.getMessage(), "累计 PNG 解码像素数", "必须是像素预算");
-                contains(failure.getMessage(), "134217728", "32 x 2048 x 2048 的累加值");
-                // 墙钟只打印、**不判定**：只解 4 张约 0.4s，32 张全解约 1.2s（审查实测），
-                // 但共享 CI 上"只解 4 张"也可能超过任何固定阈值 —— 那种门禁不可判定，
-                // 慢机上会假红、快机上又挡不住。判据已由上面的结构性断言给出：
-                // 第 5 张起只有 IHDR，一旦解码必 PXL006，所以走到 PXL011 就等于"没有解码"。
-                System.out.println("[INFO] 像素预算判定耗时=" + millis + "ms（参考：只解 4 张约 0.4s，"
-                        + "32 张全解约 1.2s；本门禁以结构性断言判定，不用计时）");
+                contains(failure.getMessage(), "20971520", "只累计前 5 张 2048 x 2048");
+
+                files.put(lastPath, new byte[0]);
+                expectCompileFailure("entry.pxl", files, Codes.PXL009, "超限后仍须检查 PNG 签名");
             }
         });
         run("v1.asset-stamp-area-only-in-session-budget", new Body() {
