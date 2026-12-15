@@ -463,10 +463,10 @@ void phase_params(const JsonValue& root, syntax::Skeleton& doc) {
       doc.params.push_back(std::move(param));
     }
   }
-  check_symbol_defaults(root, doc.params);
   std::string where;
   std::vector<std::string> parts;
   scan_references(root, where, parts, "");
+  check_symbol_defaults(root, doc.params);
 }
 
 // Extension §10.1 的每文档声明数上限。doc.h 只公开了它们未覆盖的那批硬上限，

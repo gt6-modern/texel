@@ -69,10 +69,12 @@ python spec/conformance/tools/gen_cases.py --all
 python compiler/cpp/tools/conformance.py --binary build/cpp/texel-compiler-cpp
 ```
 
+The project minimum remains CMake 3.20 for compatible generators; the `Visual Studio 17 2022` generator requires CMake 3.21 or later.
+
 With a multi-config generator such as Visual Studio, use the Release subdirectory for the conformance runner: `--binary build/cpp/Release/texel-compiler-cpp.exe` on Windows (omit `.exe` on other platforms).
 
 On Windows the same checks run under MSVC (`-G "Visual Studio 17 2022"`) and additionally exercise `windows_resolver_tests`: junctions, hardlinks, and NTFS case folding have no `std::filesystem` entry point, so that gate builds them with Win32 calls and asserts the resolver's verdicts. Junctions and hardlinks need no privilege; `CreateSymbolicLinkW` is still attempted with `SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE` because MSVC's `create_symlink` never passes that flag and therefore fails even with Developer Mode on, which is why `resolver_tests` reports Skipped there instead of red.
 
-The C++ conformance runner classifies every corpus directory by its artifacts (expected pixels, expected error, dependency manifest) rather than by an index column, and skips the importer-only cases explicitly. On mounted or network volumes pass `--conformance-dir` a container-local copy: the runner spawns one process per case and 9p/SMB metadata makes the corpus walk itself the bottleneck.
+The C++ conformance runner classifies every corpus directory by its artifacts (expected pixels, expected error, dependency manifest) rather than by an index column, checks accepted `input.png` files with the sibling `png_probe` executable, and skips cases that only test importer behavior explicitly. On mounted or network volumes pass `--conformance-dir` a container-local copy: the runner spawns one process per case and 9p/SMB metadata makes the corpus walk itself the bottleneck.
 
 The Java discipline gate checks every class major version and production module dependency. Platform-specific symlink, junction, hardlink, file-lock, and atomic-write gates must run on the platforms to which their claims apply.

@@ -123,7 +123,7 @@ target_compile_options(bind_tests PRIVATE ${TEXEL_WARNINGS})
 add_test(NAME bind_tests COMMAND bind_tests)
 
 # png_probe 是手工探针（decode/header/roundtrip），不自己判期望值：真实的像素校验在语料门禁里
-# （每个 PNG 都经 compile 路径比 digest）。这里登记一条 smoke，保证它本身不会在 CI 里腐烂。
+# （对每个正例的 input.png 比较解码尺寸和 RGBA8 摘要）。这里另登记一条 smoke。
 add_executable(png_probe tests/png_probe.cpp)
 target_link_libraries(png_probe PRIVATE texel_core_cpp)
 target_compile_options(png_probe PRIVATE ${TEXEL_WARNINGS})

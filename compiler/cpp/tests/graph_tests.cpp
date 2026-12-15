@@ -414,6 +414,29 @@ void test_global_raster_budget_counts_every_stamp() {
   check(below.ok, "raster: 两次 stamp 未越界，应编译成功");
 }
 
+void test_png_target_repeats_current_document_in_chain() {
+  const Files files = {{"entry.pxl",
+      stamp_entry(1, 1, "\"asset\":\"img\",\"x\":0,\"y\":0",
+                   R"({"img":{"kind":"png","path":"entry.pxl"}})")}};
+  const Outcome out = run(files);
+  check(out.code == "PXL009" && has_chain(out.detail, "entry.pxl -> entry.pxl"),
+        "PNG declaration targeting current PXL still adds a chain hop");
+}
+
+void test_reference_syntax_precedes_invalid_symbol_default() {
+  DocSpec spec;
+  spec.params = R"({"a":{"type":"asset","default":"missing"}})";
+  const Outcome invalid_default = run({{"entry.pxl", document(spec)}});
+  check(invalid_default.code == "PXL012" && invalid_default.detail.find("default") != std::string::npos,
+        "invalid symbol default retains its diagnostic");
+  std::string invalid_reference = document(spec);
+  const std::string width = R"("width":1)";
+  invalid_reference.replace(invalid_reference.find(width), width.size(), R"("width":"$a")");
+  const Outcome both = run({{"entry.pxl", invalid_reference}});
+  check(both.code == "PXL012" && both.detail.find("width") != std::string::npos,
+        "reference in width is reported before the invalid symbol default");
+}
+
 void test_node_budget_counts_distinct_bindings() {
   DocSpec child = solid(1, 1);
   child.params = "{\"k\":{\"type\":\"integer\"}}";
@@ -432,6 +455,11 @@ void test_node_budget_counts_distinct_bindings() {
     assets += "\"" + name + "\":{\"kind\":\"pxl\",\"path\":\"child.pxl\",\"params\":{\"k\":"
         + std::to_string(index) + "}}";
   }
+  // Remove one stamp and declaration to test the exact limit.
+  const auto last_op = ops.rfind(",{");
+  const auto last_asset = assets.rfind(",\"a");
+  const std::string boundary_ops = ops.substr(0, last_op) + "]";
+  const std::string boundary_assets = assets.substr(0, last_asset) + "}";
   ops += "]";
   assets += "}";
   entry.ops = ops;
@@ -443,10 +471,52 @@ void test_node_budget_counts_distinct_bindings() {
         "nodes: 不同绑定算不同节点（4097 个）");
 
   // Replace the binding for 1 with -0. Reusing the 0 node now fits the 4096-node budget.
+  DocSpec rebound = entry;
   const std::string one = R"("k":1})";
-  entry.assets.replace(entry.assets.find(one), one.size(), R"("k":-0})");
-  const Outcome reused = run(Files{{"entry.pxl", document(entry)}, {"child.pxl", document(child)}});
+  rebound.assets.replace(rebound.assets.find(one), one.size(), R"("k":-0})");
+  const Outcome reused = run(Files{{"entry.pxl", document(rebound)}, {"child.pxl", document(child)}});
   check(reused.ok, "nodes: -0 reuses the 0 render node");
+
+  entry.ops = boundary_ops;
+  entry.assets = boundary_assets;
+  check(run({{"entry.pxl", document(entry)}, {"child.pxl", document(child)}}).ok,
+        "nodes: exactly 4096 nodes are allowed");
+
+  // z sorts after a* and is the first node beyond the limit.
+  entry.ops.pop_back();
+  entry.assets.pop_back();
+  entry.ops += R"(,{"op":"stamp","asset":"z","x":0,"y":0}])";
+  entry.assets += R"(,"z":{"kind":"pxl","path":"branch.pxl"}})";
+  const auto branch = [](const std::string& path) {
+    return stamp_entry(1, 1, R"("asset":"dep","x":0,"y":0)",
+                       R"({"dep":{"kind":"pxl","path":")" + path + R"("}})");
+  };
+  Files after_limit = {{"entry.pxl", document(entry)}, {"child.pxl", document(child)},
+                       {"branch.pxl", branch("missing.pxl")}};
+  const Outcome missing = run(after_limit);
+  check(missing.code == "PXL009"
+            && has_chain(missing.detail, "entry.pxl -> branch.pxl -> missing.pxl"),
+        "nodes: R2 dependency checks continue beyond the node budget");
+  after_limit["branch.pxl"] = branch("entry.pxl");
+  check(run(after_limit).code == "PXL010", "nodes: cycles still take priority over the node budget");
+
+  class DiagnosticResolver : public texel::MemoryResolver {
+   public:
+    texel::ResolveResult resolve_png_for_diagnostics(const std::string& path) const override {
+      ++diagnostic_reads;
+      return texel::AssetResolver::resolve_png_for_diagnostics(path);
+    }
+
+    mutable int diagnostic_reads = 0;
+  } resolver;
+  resolver.add("entry.pxl", after_limit.at("entry.pxl"));
+  resolver.add("child.pxl", after_limit.at("child.pxl"));
+  resolver.add("branch.pxl", stamp_entry(1, 1, R"("asset":"img","x":0,"y":0)",
+                                        R"({"img":{"kind":"png","path":"img.png"}})"));
+  resolver.add("img.png", "\x89PNG\r\n\x1a\n");  // Signature only: invalid before the limit.
+  const Outcome png = compile_with(resolver);
+  check(png.code == "PXL011" && resolver.diagnostic_reads == 1,
+        "nodes: PNGs after the node budget use the signature-only resolver");
 }
 
 }  // namespace
@@ -470,6 +540,8 @@ int main() {
   test_reference_depth_budget();
   test_global_raster_budget_counts_every_stamp();
   test_node_budget_counts_distinct_bindings();
+  test_png_target_repeats_current_document_in_chain();
+  test_reference_syntax_precedes_invalid_symbol_default();
   if (g_failures != 0) {
     std::printf("%d graph checks failed\n", g_failures);
     return 1;

@@ -186,6 +186,148 @@ bool stage_file(const std::filesystem::path& target, const std::string& bytes, S
   return true;
 }
 
+// Bind all publish operations to a single directory instance. The original
+// spelling is only used for the precommit identity check.
+class PublishDirectory {
+ public:
+  PublishDirectory() = default;
+  PublishDirectory(const PublishDirectory&) = delete;
+  PublishDirectory& operator=(const PublishDirectory&) = delete;
+  ~PublishDirectory() {
+#ifdef _WIN32
+    for (HANDLE handle : handles_) {
+      if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    }
+    if (initial_ != INVALID_HANDLE_VALUE) CloseHandle(initial_);
+#else
+    if (fd_ >= 0) ::close(fd_);
+#endif
+  }
+
+  bool pin(const std::filesystem::path& target, std::string* failure) {
+    original_ = target.parent_path();
+    if (original_.empty()) original_ = ".";
+    if (pin()) return true;
+    *failure = original_.string() + ": 无法固定输出目录";
+    return false;
+  }
+
+  std::filesystem::path target(const std::filesystem::path& path) const {
+    auto leaf = path.filename();
+#ifdef _WIN32
+    // The pinned path uses Win32's extended syntax, which otherwise preserves
+    // suffixes that ordinary DOS paths strip.
+    if (path.native().compare(0, 4, LR"(\\?\)") != 0) {
+      auto spelling = leaf.native();
+      const auto last = spelling.find_last_not_of(L". ");
+      if (last != std::wstring::npos) leaf = spelling.substr(0, last + 1);
+    }
+#endif
+    return pinned_ / leaf;
+  }
+
+  bool verify(std::string* failure) const {
+#ifdef _WIN32
+    const HANDLE current = open_dir(original_, false);
+    const bool same = same_directory(initial_, current);
+    if (current != INVALID_HANDLE_VALUE) CloseHandle(current);
+#else
+    const int current = ::open(original_.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+    const bool same = same_directory(fd_, current);
+    if (current >= 0) ::close(current);
+#endif
+    if (same) return true;
+    *failure = original_.string() + ": 输出目录在发布前已更换或无法验证";
+    return false;
+  }
+
+ private:
+#ifdef _WIN32
+  static HANDLE open_dir(const std::filesystem::path& path, bool freeze) {
+    const DWORD share = freeze ? FILE_SHARE_READ
+                               : FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    // Attribute-only access does not enforce sharing. Listing access makes
+    // the pinned handles deny conflicting write and delete opens.
+    const DWORD access = FILE_READ_ATTRIBUTES | (freeze ? FILE_LIST_DIRECTORY : 0);
+    return CreateFileW(path.c_str(), access, share, nullptr, OPEN_EXISTING,
+                       FILE_FLAG_BACKUP_SEMANTICS | (freeze ? FILE_FLAG_OPEN_REPARSE_POINT : 0),
+                       nullptr);
+  }
+
+  static bool same_directory(HANDLE first, HANDLE second) {
+    FILE_ID_INFO a{}, b{};
+    return first != INVALID_HANDLE_VALUE && second != INVALID_HANDLE_VALUE
+        && GetFileInformationByHandleEx(first, FileIdInfo, &a, sizeof(a))
+        && GetFileInformationByHandleEx(second, FileIdInfo, &b, sizeof(b))
+        && a.VolumeSerialNumber == b.VolumeSerialNumber
+        && std::memcmp(a.FileId.Identifier, b.FileId.Identifier, sizeof(a.FileId.Identifier)) == 0;
+  }
+
+  bool pin() {
+    initial_ = open_dir(original_, false);
+    if (initial_ == INVALID_HANDLE_VALUE) return false;
+    wchar_t buffer[32768];
+    DWORD size = GetFinalPathNameByHandleW(initial_, buffer, 32768, VOLUME_NAME_GUID);
+    if (size == 0) {
+      // Remote shares do not have a local volume GUID.
+      size = GetFinalPathNameByHandleW(initial_, buffer, 32768, VOLUME_NAME_DOS);
+    }
+    if (size == 0 || size >= 32768) return false;
+    const std::wstring name(buffer, size);
+    const bool unc = name.compare(0, 8, LR"(\\?\UNC\)") == 0;
+    auto end = name.find(L'\\', 4);
+    // UNC root includes the server and share. Local paths must use a volume
+    // GUID so that drive-letter mappings cannot redirect the held path.
+    if (unc) {
+      end = name.find(L'\\', 8);
+      if (end == std::wstring::npos) return false;
+      end = name.find(L'\\', end + 1);
+    } else if (name.compare(0, 11, LR"(\\?\Volume{)") != 0 || end == std::wstring::npos) {
+      return false;
+    }
+    if (end != std::wstring::npos) ++end;  // include the root's trailing slash
+    // Open ancestors top down, without delete/write sharing, and reject any
+    // reparse point installed between path discovery and pinning.
+    for (;;) {
+      const std::filesystem::path prefix(name.substr(0, end));
+      handles_.push_back(INVALID_HANDLE_VALUE);
+      const HANDLE handle = handles_.back() = open_dir(prefix, true);
+      FILE_ATTRIBUTE_TAG_INFO info{};
+      if (handle == INVALID_HANDLE_VALUE
+          || !GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &info, sizeof(info))
+          || !(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+          || (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+      if (end >= name.size()) break;
+      end = name.find(L'\\', prefix.native().back() == L'\\' ? end : end + 1);
+    }
+    if (!same_directory(initial_, handles_.back())) return false;
+    pinned_ = name;
+    return true;
+  }
+
+  HANDLE initial_ = INVALID_HANDLE_VALUE;
+  std::vector<HANDLE> handles_;
+#else
+  static bool same_directory(int first, int second) {
+    struct stat a {}, b {};
+    return first >= 0 && second >= 0 && ::fstat(first, &a) == 0 && ::fstat(second, &b) == 0
+        && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+  }
+
+  bool pin() {
+    fd_ = ::open(original_.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (fd_ < 0) return false;
+    // Linux resolves this magic link to the open directory even after a rename.
+    pinned_ = "/proc/self/fd/" + std::to_string(fd_);
+    return true;
+  }
+
+  int fd_ = -1;
+#endif
+  std::filesystem::path original_;
+  std::filesystem::path pinned_;
+};
+
 // 整组发布（PNG + 清单）必须跨进程互斥：唯一临时名只能防单个文件写坏，防不住
 // 「PNG 来自 A、清单来自 B」这种混用。用输出旁的锁文件做，不依赖平台原生锁语义。
 class PublishLock {
@@ -230,7 +372,7 @@ class PublishLock {
     // dwShareMode=0：别人已经打开它时打开失败（ERROR_SHARING_VIOLATION）。
     handle_ = CreateFileW(path_.c_str(),
                           GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
-                          FILE_ATTRIBUTE_NORMAL, nullptr);
+                          FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (handle_ == INVALID_HANDLE_VALUE) {
       const DWORD code = GetLastError();
       if (code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION) {
@@ -239,14 +381,22 @@ class PublishLock {
       *why = "GetLastError=" + std::to_string(static_cast<unsigned long>(code));
       return LockResult::kFailure;
     }
+    FILE_ATTRIBUTE_TAG_INFO info{};
+    if (!GetFileInformationByHandleEx(handle_, FileAttributeTagInfo, &info, sizeof(info))
+        || (info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+      CloseHandle(handle_);
+      handle_ = INVALID_HANDLE_VALUE;
+      *why = "锁路径不是常规文件";
+      return LockResult::kFailure;
+    }
     return LockResult::kAcquired;
 #else
     // O_NONBLOCK 必须有：锁路径上若是**没有写端的 FIFO**，O_RDONLY 打开会一直等写端，
     // 后面的 LOCK_NB 与有限重试根本执行不到（Linux 的 FIFO 打开规则允许这种阻塞）。
-    fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_NONBLOCK, 0666);
+    fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0666);
     if (fd_ < 0) {
       // 只读共享目录里，锁文件可能已由别人建成 0644：flock 用只读 fd 同样能加独占锁。
-      fd_ = ::open(path_.c_str(), O_RDONLY | O_NONBLOCK);
+      fd_ = ::open(path_.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
       if (fd_ < 0) {
         *why = std::strerror(errno);
         return LockResult::kFailure;
@@ -489,7 +639,8 @@ class StagedGuard {
 };
 
 // 提交一组 staged 文件：先把已有目标挪到备份，再逐个换上；中途失败全部回滚。
-bool commit_staged(std::vector<Staged>& staged, std::string* failure) {
+bool commit_staged(std::vector<Staged>& staged, const PublishDirectory& out_dir,
+                   const PublishDirectory& deps_dir, std::string* failure) {
   std::error_code code;
   auto rollback = [&staged, failure](const std::filesystem::path& target, const char* detail) {
     // **先恢复、再拼诊断**：拼字符串要分配内存，若在这里抛 bad_alloc，恢复循环一次都不会
@@ -547,6 +698,7 @@ bool commit_staged(std::vector<Staged>& staged, std::string* failure) {
       return rollback(item.target, "无法预留备份文件名");
     }
   }
+  if (!out_dir.verify(failure) || !deps_dir.verify(failure)) return false;
   const std::filesystem::path* current = nullptr;
   try {
     for (Staged& item : staged) {
@@ -656,13 +808,14 @@ int ensure_output_parent(const std::filesystem::path& target) {
   return 0;
 }
 
-bool write_file_atomically(const std::filesystem::path& path, const std::string& bytes,
-                           std::string* failure) {
+bool write_file_atomically(const PublishDirectory& directory, const std::filesystem::path& path,
+                           const std::string& bytes, std::string* failure) {
   Staged staged;
   if (!stage_file(path, bytes, &staged, failure)) {
     return false;
   }
   StagedGuard guard(staged);
+  if (!directory.verify(failure)) return false;
   std::string why;
   if (!replace_file(staged.temp, path, &why)) {
     *failure = path.string() + ": " + why;
@@ -685,10 +838,13 @@ int publish_manifest(const std::string& deps, const std::string& manifest, std::
     }
     return 0;
   }
+  PublishDirectory directory;
+  if (!directory.pin(deps, failure)) return io_failure("CLI003", *failure);
+  const auto target = directory.target(deps);
   PublishLock lock;
-  if (!lock.acquire(lock_path(deps), failure)) return io_failure("CLI003", *failure);
-  if (const int result = check_output_target(deps, "--deps 路径"); result != 0) return result;
-  if (!write_file_atomically(deps, manifest, failure)) {
+  if (!lock.acquire(lock_path(target), failure)) return io_failure("CLI003", *failure);
+  if (const int result = check_output_target(target, "--deps 路径"); result != 0) return result;
+  if (!write_file_atomically(directory, target, manifest, failure)) {
     return io_failure("CLI003", *failure);
   }
   return 0;
@@ -882,10 +1038,17 @@ int run_main(int argc, char** argv) {
   // PNG 与清单**一组提交**：先各自 stage，再一起 commit。分开做的话，清单写失败会在
   // 磁盘上留下「新 PNG + 旧清单」，而调用方只看到一个退出码 4。
   // 锁必须覆盖"两个目标都提交完"这一段；提前拿、commit 之后自然析构释放。
-  auto first_lock_path = lock_path(options.out);
+  PublishDirectory out_dir, deps_dir;
+  if (!out_dir.pin(options.out, &failure)
+      || (writes_manifest && !deps_dir.pin(options.deps, &failure))) {
+    return io_failure("CLI003", failure);
+  }
+  const auto out_target = out_dir.target(options.out);
+  const auto deps_target = writes_manifest ? deps_dir.target(options.deps) : std::filesystem::path();
+  auto first_lock_path = lock_path(out_target);
   std::filesystem::path second_lock_path;
   if (writes_manifest) {
-    second_lock_path = lock_path(options.deps);
+    second_lock_path = lock_path(deps_target);
     // Ordering by lock identity also handles invocations that swap the targets.
     if (comparable(second_lock_path) < comparable(first_lock_path)) {
       std::swap(first_lock_path, second_lock_path);
@@ -909,22 +1072,23 @@ int run_main(int argc, char** argv) {
     }
   } cleanup{staged, all_committed};
   staged.resize(writes_manifest ? 2 : 1);
-  if (!stage_file(options.out, png, &staged[0], &failure)) {
+  if (!stage_file(out_target, png, &staged[0], &failure)) {
     return io_failure("CLI003", failure);
   }
-  if (writes_manifest && !stage_file(options.deps, manifest, &staged[1], &failure)) {
+  if (writes_manifest && !stage_file(deps_target, manifest, &staged[1], &failure)) {
     return io_failure("CLI003", failure);
   }
   // The targets may have changed while waiting for the locks. Check both before replacing either.
-  if (const int result = check_output_target(options.out, "输出路径"); result != 0) return result;
+  if (const int result = check_output_target(out_target, "输出路径"); result != 0) return result;
   if (writes_manifest) {
-    if (const int result = check_output_target(options.deps, "--deps 路径"); result != 0) return result;
+    if (const int result = check_output_target(deps_target, "--deps 路径"); result != 0) return result;
   }
   if (!writes_manifest) {
+    if (!out_dir.verify(&failure)) return io_failure("CLI003", failure);
     // 只有一个 PNG：一次原子替换即可。双阶段提交会先把旧 PNG 挪到备份再装新的，
     // 两步之间读侧看不到文件，进程此时退出还会把旧 PNG 留在备份路径。
     std::string why;
-    if (!replace_file(staged[0].temp, options.out, &why)) {
+    if (!replace_file(staged[0].temp, out_target, &why)) {
       return io_failure("CLI003", options.out + ": " + why);
     }
     all_committed = true;
@@ -932,7 +1096,7 @@ int run_main(int argc, char** argv) {
     // 只表示「不写清单文件」）。漏掉这一句会让命令返回 0 却什么都不输出。
     return publish_manifest(options.deps, manifest, &failure);
   }
-  if (!commit_staged(staged, &failure)) {
+  if (!commit_staged(staged, out_dir, deps_dir, &failure)) {
     return io_failure("CLI003", failure);
   }
   all_committed = true;

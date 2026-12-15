@@ -7,7 +7,7 @@ missing column cannot silently drop a case out of the gate. Modes:
   negative  entry.pxl + expected.error          -> check must exit 3 with that code
   compile   entry.pxl + expected.pixels.sha256  -> compile, digest of row-major RGBA8
   single    expected.pxl + expected.pixels.sha256 -> same, entry is expected.pxl
-  importer  input.png only                      -> out of scope for the compiler side
+  decode    accepted input.png                  -> C++ decoder vs. Importer reference
 
 With expected.dependencies.tsv present the --deps output must match byte for byte.
 PNG decoding uses the reference decoder so the gate never trusts the code under test.
@@ -202,7 +202,10 @@ def targets_of(case_dir):
     if not isinstance(loaded, dict):
         raise SystemExit("bindings.json is not an object: " + str(path))
     if "targets" in loaded:
-        return [(item.get("name"), item.get("bindings") or {}) for item in loaded["targets"]]
+        targets = loaded["targets"]
+        if not isinstance(targets, list) or not targets:
+            raise ValueError("bindings.json targets must be a nonempty list: " + str(path))
+        return [(item.get("name"), item.get("bindings") or {}) for item in targets]
     return [(None, loaded)]
 
 
@@ -247,6 +250,8 @@ def classify(case_dir):
         # 强行映射会得到 exit 0 的假失败。
         if expected_code(case_dir / "expected.error") == "PXL006":
             return "png"
+    if (case_dir / "input.png").is_file() and not has_error:
+        return "decode"
     return "importer"
 
 
@@ -267,7 +272,7 @@ def cases(suites):
             dirnames.sort()
             case_dir = Path(dirpath)
             names = set(filenames)
-            if not (names & set(DOCUMENT_NAMES) or "expected.error" in names):
+            if not (names & (set(DOCUMENT_NAMES) | {"input.png", "expected.error"})):
                 continue
             out.append((suite, case_dir, classify(case_dir)))
     return out
@@ -345,6 +350,22 @@ def check_png_case(binary, suite, case_dir, report, tmpdir):
     if not check_detail(report, name, err, case_dir / "expected.error"):
         return
     report.pass_()
+
+
+def check_png_decode(probe, case_dir, name, report):
+    # Same independent oracle used by the Importer round-trip verification.
+    try:
+        width, height, rgba = png_ref.decode_rgba8((case_dir / "input.png").read_bytes())
+    except png_ref.PngRefError as error:
+        report.fail(name, "reference cannot decode input.png: " + str(error))
+        return False
+    want = [f"{width} {height}", hashlib.sha256(rgba).hexdigest()]
+    code, out, err = run(probe, ["decode", "input.png"], str(case_dir))
+    if code or out.splitlines() != want:
+        report.fail(name, "input.png decode: expected " + " / ".join(want)
+                    + ", got " + (err if code else out).strip().replace("\n", " / "))
+        return False
+    return True
 
 
 def check_case(binary, suite, case_dir, mode, report, tmpdir):
@@ -461,6 +482,7 @@ def main():
         print("total " + str(len(selected)) + " " + json.dumps(counts, sort_keys=True))
         return 0
 
+    probe = str(Path(args.binary).with_name("png_probe.exe" if os.name == "nt" else "png_probe"))
     report = Report()
     runnable = []
     for suite, case_dir, mode in selected:
@@ -481,10 +503,19 @@ def main():
         def one(item):
             suite, case_dir, mode = item
             local = Report()
-            if mode == "png":
-                check_png_case(args.binary, suite, case_dir, local, tmpdir)
-            else:
-                check_case(args.binary, suite, case_dir, mode, local, tmpdir)
+            name = suite + "/" + case_dir.name
+            try:
+                if not (case_dir / "expected.error").exists() and (case_dir / "input.png").is_file():
+                    if not check_png_decode(probe, case_dir, name, local):
+                        return local
+                if mode == "decode":
+                    local.pass_()
+                elif mode == "png":
+                    check_png_case(args.binary, suite, case_dir, local, tmpdir)
+                else:
+                    check_case(args.binary, suite, case_dir, mode, local, tmpdir)
+            except (OSError, ValueError) as error:
+                local.fail(name, str(error))
             return local
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:

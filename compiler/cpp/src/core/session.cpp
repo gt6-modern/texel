@@ -381,7 +381,7 @@ class Session {
                   const std::map<std::string, std::string>& bindings,
                   const std::map<std::string, JsonValue>& typed_bindings,
                   const std::map<std::string, std::string>* source_kinds) {
-    // 预算内复用原始解析树。超限后新树只用于当前节点的诊断，不再进入缓存。
+    // 节点数和累计字节均在预算内才缓存新解析树，超限后仅用于当前节点的诊断。
     ParsedDocument temporary;
     const auto found = parsed_docs_.find(logical_path);
     ParsedDocument* parsed = found == parsed_docs_.end() ? &temporary : &found->second;
@@ -398,12 +398,12 @@ class Session {
                                    + max_doc_bytes_text());
       }
       // 字节预算只对**唯一**路径计一次（pxl_counted_ 保证），缓存命中时不再重复计入。
-      if (pxl_counted_.insert(logical_path).second) {
+      if (!node_budget_.exceeded() && pxl_counted_.insert(logical_path).second) {
         byte_budget_.add(static_cast<std::int64_t>(raw.size()), logical_path, stack_);
       }
       temporary.bytes = raw.size();
       temporary.tree = std::make_shared<const JsonValue>(parse_json(raw));
-      if (!byte_budget_.exceeded()) {
+      if (!node_budget_.exceeded() && !byte_budget_.exceeded()) {
         parsed = &parsed_docs_.emplace(logical_path, std::move(temporary)).first->second;
       }
     }
@@ -471,10 +471,18 @@ class Session {
                                         parsed != &temporary ? &parsed->row_cache : nullptr)
                   : bind_document(parsed->bytes, root, bindings, logical_path, &params);
 
-    // 走到这里说明**没有使用**缓存（深度或环的判据把它排除了），但表里可能仍有同一身份的
-    // 节点：`-warm` 用例正是这种情况。此时不能新建第二个节点——emplace 会拒绝插入、
-    // 新节点被销毁，随后拿它的裸指针写 subtree 就是悬垂写（旧实现的行为，靠运气不炸）。
-    // 正确做法是复用表内那个对象：冷路径要的只是"重算这条路径的记账"。
+    const auto forwarded = source_kind_table(root);
+    // 不让诊断用的原始树随依赖递归留在栈上。
+    temporary = ParsedDocument{};
+    if (!node_budget_.exceeded()) node_budget_.add(1, logical_path, stack_);
+    if (node_budget_.exceeded()) {
+      // §11.2: keep walking for dependency, cycle and depth errors, but retain
+      // no more render nodes. The temporary state is bounded by DFS depth.
+      Node transient_node(logical_path, std::move(doc));
+      resolve_assets(&transient_node, forwarded);
+      return nullptr;
+    }
+
     std::unique_ptr<Node> created(new Node(logical_path, std::move(doc)));
     Node* node = created.get();
     owned_nodes_.push_back(std::move(created));
@@ -483,13 +491,14 @@ class Session {
     // 里，因此先前的 AssetRef 裸指针仍然有效。
     nodes_[node_key] = node;
     node->subtree.insert(logical_path);
-    node_budget_.add(1, logical_path, stack_);
     raster_budget_.add(internal_raster_work(node->doc), logical_path, stack_);
     // 走到这里说明确实要建节点；转发表只在这个分支里被 resolve_assets 消费。
-    const auto forwarded = source_kind_table(root);
-    // 不让诊断用的原始树随依赖递归留在栈上。
-    temporary = ParsedDocument{};
     resolve_assets(node, forwarded);
+    if (node_budget_.exceeded()) {
+      // This node did not finish its render graph; do not reuse it.
+      nodes_.erase(node_key);
+      return nullptr;
+    }
     for (Layer& layer : node->doc.layers) {
       auto& ops = layer.ops;
       const auto end = std::remove_if(ops.begin(), ops.end(), [&](const Op& op) {
@@ -564,20 +573,23 @@ class Session {
             ref = cached->second;
           } else {
             ref = load_png(child_path);
-            png_cache_.emplace(child_path, ref);
+            if (!node_budget_.exceeded()) png_cache_.emplace(child_path, ref);
           }
         } else {
           const std::map<std::string, JsonValue> typed = typed_bindings_of(decl->second.params);
           const auto kinds = forwarded.find(op->asset);
           Node* child = load_graph(child_path, false, std::map<std::string, std::string>(), typed,
                                    kinds == forwarded.end() ? nullptr : &kinds->second);
-          absorb(node, child);
-          ref.node = child;
-          ref.width = child->doc.width;
-          ref.height = child->doc.height;
+          if (!node_budget_.exceeded()) {
+            absorb(node, child);
+            ref.node = child;
+            ref.width = child->doc.width;
+            ref.height = child->doc.height;
+          }
         }
         node->refs.emplace(op->asset, ref);
       }
+      if (node_budget_.exceeded()) continue;
       const Ref& ref = node->refs.at(op->asset);
       // §10.3：父文档里的每个 asset stamp 按**实际裁剪后**的写入面积计一次；同一依赖被多次
       // stamp 时每次都计（缓存命中不减免语义预算）。
@@ -599,10 +611,11 @@ class Session {
   // 读入并解码一个 PNG 叶节点。两个码的边界（§11.1，两个实现必须同码）：没有签名（含短于
   // 8 字节）是 PXL009；有签名但结构非法是 PXL006。
   Ref load_png(const std::string& child_path) {
+    const auto asset_chain = [&] { return chain(stack_.back()) + " -> " + child_path; };
     try {
       // 阶段 B 已超预算时只看签名，这份 PNG 不会进清单（紧接着就抛 PXL011），
       // 仍读到文件末尾以捕获宿主 I/O 错误，但只保留签名所需的字节。
-      const bool over_budget = pixel_budget_.exceeded();
+      const bool over_budget = node_budget_.exceeded() || pixel_budget_.exceeded();
       const std::string png = read(child_path, "png", "dependency", over_budget);
       if (!has_png_signature(png)) {
         fail_chained(codes::k009, "asset 声明为 png，但实际字节不是 PNG: " + child_path);
@@ -610,7 +623,7 @@ class Session {
       // 预算已经超了就不再解析**任何**后续 PNG 的结构：否则一个坏 IHDR 的 CRC 会抢在
       // 阶段 B 的 PXL011 之前报出 PXL006，而超预算是更早发生的既成事实。签名检查仍在前，
       // 因为「声明 png 实际不是 PNG」是 §11.1 R2 的类型问题，先于 R4 的预算。
-      if (pixel_budget_.exceeded()) {
+      if (over_budget) {
         return Ref();
       }
       const PngHeader header = read_png_header(png);
@@ -630,11 +643,11 @@ class Session {
       ref.image = std::make_shared<const PngImage>(std::move(image));
       return ref;
     } catch (ChainedError& failure) {
-      throw with_chain(std::move(failure), chain(child_path));
+      throw with_chain(std::move(failure), asset_chain());
     } catch (const PxlException& failure) {
       // 解码器（png/reader.cpp）直接抛 PxlException（PXL006）。它不在引用栈上，链的最后一跳
       // 必须在这里补上，否则失败文件会被记成入口（§9.3：链指向**实际失败的文件**）。
-      throw with_chain(ChainedError{failure.error, std::string()}, chain(child_path));
+      throw with_chain(ChainedError{failure.error, std::string()}, asset_chain());
     }
   }
 
@@ -653,12 +666,12 @@ class Session {
         fail_chained(codes::k002, "文档超过 " + max_doc_bytes_text() + " 字节上限: " + logical_path);
       }
       // §10.2 的口径是**唯一实际源文件数**，不是读取次数。
-      if (files_.insert(logical_path).second) {
+      if (!node_budget_.exceeded() && files_.insert(logical_path).second) {
         file_budget_.add(1, logical_path, stack_);
       }
       // 预算已超时这一次必然不会被写入清单（紧接着就抛 PXL011），摘要就是白算：
       // 一个数十 MiB 的 PNG 只为了一个立刻被丢弃的 SHA-256 也要整份散列一遍。
-      if (!diagnostic_png) record_file(role, kind, logical_path, result.bytes);
+      if (!diagnostic_png && !node_budget_.exceeded()) record_file(role, kind, logical_path, result.bytes);
       return std::move(result.bytes);
     }
     if (result.status == ResolveStatus::kMissing) {

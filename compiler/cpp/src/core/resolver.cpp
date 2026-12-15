@@ -83,10 +83,11 @@ struct FileHandle {
 
 // Inspect the named entry itself when proving identity; a new link is not
 // evidence that the checked path still names the same object.
-void open_identity(const fs::path& path, FileHandle* out) {
+DWORD open_identity(const fs::path& path, FileHandle* out) {
   out->handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
       FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  return out->valid() ? ERROR_SUCCESS : GetLastError();
 }
 
 bool same_identity(const FileHandle& a, const FileHandle& b) {
@@ -428,10 +429,27 @@ bool is_within(const fs::path& candidate, const fs::path& root) {
 }
 
 #ifndef _WIN32
-void open_identity(const fs::path& path, FileHandle* out) {
+int open_identity(const fs::path& path, FileHandle* out) {
   out->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+  return out->valid() ? 0 : errno;
 }
 #endif
+
+// The path was already checked: disappearance or a new link is a replacement,
+// whereas permissions and other host failures must keep their I/O diagnostic.
+bool open_checked_identity(const fs::path& path, FileHandle* out) {
+  const auto code = open_identity(path, out);
+  if (code == 0) return true;
+#ifdef _WIN32
+  if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND
+      || code == ERROR_DIRECTORY || code == ERROR_CANT_RESOLVE_FILENAME) return false;
+  const std::string why = "GetLastError=" + std::to_string(code);
+#else
+  if (code == ENOENT || code == ENOTDIR || code == ELOOP) return false;
+  const std::string why = std::strerror(code);
+#endif
+  throw_io("打开已验证路径失败: " + path.string() + ": " + why);
+}
 
 bool matches_validated_object(const FileHandle& file, const FileHandle& expected) {
 #ifdef _WIN32
@@ -609,8 +627,9 @@ ResolveStatus match_segment(const fs::path& current, const fs::path& root,
   if (!info.Directory) return ResolveStatus::kMissing;
 #endif
   FileHandle expected;
-  open_identity(checked, &expected);
-  if (!matches_validated_object(dir, expected)) return ResolveStatus::kEscape;
+  if (!open_checked_identity(checked, &expected) || !matches_validated_object(dir, expected)) {
+    return ResolveStatus::kEscape;
+  }
 
 #ifdef _WIN32
   alignas(FILE_ID_BOTH_DIR_INFO) unsigned char buffer[4096];
@@ -713,7 +732,7 @@ ResolveResult FileResolver::resolve_file(const std::string& logical_path,
   // 先固定校验所得目标的身份，再从实际读取句柄检查真实路径和文件身份。
   // 此后的字节读取只通过已经校验的句柄。
   FileHandle expected, file;
-  open_identity(checked, &expected);
+  if (!open_checked_identity(checked, &expected)) return ResolveResult::of(ResolveStatus::kEscape);
   std::string handle_why;
   switch (open_for_read(current, &file, &handle_why)) {
     case OpenOutcome::kOpened:
