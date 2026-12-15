@@ -115,12 +115,12 @@ void draw_line(std::uint8_t* buffer, int width, int height, const Doc& doc, cons
 // 所以按字节数切分与按码点数切分同值——这里用不着 UTF-8 码点遍历。
 void draw_grid(std::uint8_t* buffer, int width, int height, const Doc& doc, const Op& op) {
   const int width_per_token = token_width(doc.encoding);
-  for (std::size_t row_index = 0; row_index < op.rows.size(); ++row_index) {
+  for (std::size_t row_index = 0; row_index < op.rows->size(); ++row_index) {
     const long y = static_cast<long>(op.y) + static_cast<long>(row_index);
     if (y < 0 || y >= static_cast<long>(height)) {
       continue;
     }
-    const std::string& row = op.rows[row_index];
+    const std::string& row = (*op.rows)[row_index];
     const std::size_t columns = row.size() / static_cast<std::size_t>(width_per_token);
     for (std::size_t column_index = 0; column_index < columns; ++column_index) {
       const long x = static_cast<long>(op.x) + static_cast<long>(column_index);

@@ -191,7 +191,7 @@ Op op_grid(int x, int y, std::vector<std::string> rows) {
   op.kind = "grid";
   op.x = x;
   op.y = y;
-  op.rows = std::move(rows);
+  op.rows = std::make_shared<const texel::Rows>(std::move(rows));
   return op;
 }
 
@@ -586,9 +586,11 @@ Op op_from_json(const texel::JsonValue& value) {
   } else if (op.kind == "grid") {
     set_int(value, "x", op.x);
     set_int(value, "y", op.y);
+    texel::Rows grid_rows;
     for (const texel::JsonValue& row : need_member(value, "grid").items) {
-      op.rows.push_back(row.text);
+      grid_rows.push_back(row.text);
     }
+    op.rows = std::make_shared<const texel::Rows>(std::move(grid_rows));
   } else if (op.kind == "stamp") {
     set_int(value, "x", op.x);
     set_int(value, "y", op.y);

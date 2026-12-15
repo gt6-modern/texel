@@ -8,6 +8,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,7 @@
 #include "core/error.h"
 #include "core/graph.h"
 #include "core/json.h"
+#include "core/logical_path.h"
 #include "core/num.h"
 #include "core/sha256.h"
 #include "core/validator.h"
@@ -176,24 +178,6 @@ std::map<std::string, std::map<std::string, std::string>> source_kind_table(cons
   return out;
 }
 
-// 转发的那一跳必须保留来源类型：父的 sprite 参数流进子的 asset 参数是 PXL012，
-// 而不是「值恰好是个已声明名字」就放行（§5.2 + §6.3）。
-void check_forwarded_origins(const JsonValue& root,
-                             const std::map<std::string, JsonValue>& given,
-                             const std::map<std::string, std::string>& source_kinds) {
-  if (given.empty()) return;
-  const std::map<std::string, std::string> types = declared_types(root);
-  for (const auto& entry : source_kinds) {
-    if (given.find(entry.first) == given.end()) continue;
-    const auto declared = types.find(entry.first);
-    if (declared == types.end()) continue;
-    if (declared->second != entry.second) {
-      fail_chained(codes::k012, "参数 \"" + entry.first + "\" 的来源类型 " + entry.second
-                   + " 与声明的 " + declared->second + " 不符");
-    }
-  }
-}
-
 // asset 声明里的 params 映射 → 子文档的强类型绑定（值已由上一级替换成常量 JSON 值）。
 std::map<std::string, JsonValue> typed_bindings_of(const JsonValue* params) {
   std::map<std::string, JsonValue> out;
@@ -232,10 +216,15 @@ struct Node {
   std::vector<std::uint8_t> rgba;
 };
 
+// Preserve JSON kind and spelling; TextRef shares the raw lexeme with the source.
+using RawBindingsKey = std::vector<std::tuple<std::string, JsonKind, bool, TextRef>>;
+
 struct ParsedDocument {
   std::shared_ptr<const JsonValue> tree;
   std::size_t bytes = 0;
   std::optional<ParamPhase> params;
+  std::map<RawBindingsKey, std::string> binding_keys;
+  RowCache row_cache;
 };
 
 class Session {
@@ -430,36 +419,31 @@ class Session {
     }
     if (!parsed.params) parsed.params.emplace(validate_param_phase(root));
     const ParamPhase& params = *parsed.params;
-    // 来源类型检查必须在替换之前（替换之后参引已经变成常量值），也必须在缓存判定之前
-    // （它校验的是**本次**传入的绑定）。转发表本身只服务于"新建节点时的 asset 参数转发"，
-    // 缓存命中路径一次都用不到——所以留到确定要建节点时再算。
-    if (source_kinds != nullptr) {
-      // 先验**子文档自己的声明**再判转发来源类型：声明的 params 里若有未知成员，
-      // 那是本文件的 PXL001，而「来源类型不符」是相对声明才成立的下一条结论。
-      // 顺序颠倒会把 PXL001 报成 PXL012，让使用者去查入口的绑定。
-      check_forwarded_origins(root, typed_bindings, *source_kinds);
-    }
-    const bool typed_entry = entry && typed_entry_;
-    // 渲染节点身份 = 规范化逻辑路径 + 规范 bindings（§9.2）：同一路径不同绑定是**不同**节点。
-    // 键由声明就能算出来（canonical_of 只读 params），**不必先做替换与校验**——把它提到绑定
-    // 之前，同一绑定被 4096 次引用时就只构建/校验一次文档；否则每次引用都要重建整份具体文档
-    // （含未使用的大 sprite 时，仅复制 sprite 正文就是 O(引用次数) 的体量）。
-    // 换绑定的引用自然是不同的键，仍会被完整校验。
-    // 键里的规范文本可能很长（未绑定的默认值原样写进去，1 MiB 的整数默认值就是 1 MiB
-    // 的键），而每个节点都要留一份。节点身份仍然是「逻辑路径 + 规范 bindings」，这里只是
-    // 把规范文本压成定长摘要——键从不进诊断，只在表内做相等判定。摘要用仓库自带的
-    // SHA-256（零依赖），与清单/像素摘要同一实现。
-    const std::string canonical_text =
-        canonical_bindings_key(typed_entry ? canonical_of(root, typed_bindings)
-                                           : (entry ? canonical_of_text(root, bindings)
-                                                    : canonical_of(root, typed_bindings)));
-    const std::string node_key = logical_path + "|" + sha256_hex(canonical_text);
-    // 缓存键是**规范化**绑定，会丢掉 JSON 类型与未声明的名字；命中前必须按本次绑定重新
-    // 校验名字/必需/类型，否则 {"k":"1"} 会借 {"k":1} 的缓存通过（本该 PXL012）。
-    if (typed_entry || !entry) {
-      check_entry_bindings_typed(params, typed_bindings);
+    const bool typed = !entry || typed_entry_;
+    std::string node_key;
+    if (typed) {
+      RawBindingsKey raw_key;
+      raw_key.reserve(typed_bindings.size());
+      for (const auto& binding : typed_bindings) {
+        const JsonValue& value = binding.second;
+        raw_key.emplace_back(binding.first, value.kind, value.truth, value.text);
+      }
+      const auto raw_match = parsed.binding_keys.find(raw_key);
+      if (raw_match != parsed.binding_keys.end()) {
+        if (source_kinds != nullptr) {
+          check_forwarded_origins(params, typed_bindings, *source_kinds);
+        }
+        node_key = raw_match->second;
+      } else {
+        check_entry_bindings_typed(params, typed_bindings, source_kinds);
+        node_key = logical_path + "|" + sha256_hex(
+            canonical_bindings_key(canonical_of(root, typed_bindings)));
+        parsed.binding_keys.emplace(std::move(raw_key), node_key);
+      }
     } else {
       check_entry_bindings_text(params, bindings);
+      node_key = logical_path + "|" + sha256_hex(
+          canonical_bindings_key(canonical_of_text(root, bindings)));
     }
     Node* cached = find_node(node_key);
     // 缓存子树可能把引用链推过深度上限时**不使用缓存**：聚合量表示不了「哪一次访问」。
@@ -478,8 +462,9 @@ class Session {
     if (cached != nullptr) return cached;
 
     // 只有真正要新建节点时才构建并校验具体文档。
-    Doc doc = typed_entry || !entry
-                  ? bind_document_typed(parsed.bytes, root, typed_bindings, logical_path, &params)
+    Doc doc = typed
+                  ? bind_document_typed(parsed.bytes, root, typed_bindings, logical_path, &params,
+                                        &parsed.row_cache)
                   : bind_document(parsed.bytes, root, bindings, logical_path, &params);
 
     // 走到这里说明**没有使用**缓存（深度或环的判据把它排除了），但表里可能仍有同一身份的
@@ -780,7 +765,7 @@ Compiled session_compile_typed(const std::string& entry_logical_path,
   Node* root = nullptr;
   std::vector<Dependency> rows;
   try {
-    root = session.load_graph(entry_logical_path, true, std::map<std::string, std::string>(),
+    root = session.load_graph(logical_path_normalize(entry_logical_path), true, std::map<std::string, std::string>(),
                               bindings, nullptr);
     session.check_budgets();
     session.rasterize(root);
@@ -809,7 +794,7 @@ Compiled session_compile(const std::string& entry_logical_path, const AssetResol
   std::vector<Dependency> rows;
   try {
     // 相位 A：只解析与记账，一个像素都不写。
-    root = session.load_graph(entry_logical_path, true, bindings,
+    root = session.load_graph(logical_path_normalize(entry_logical_path), true, bindings,
                               std::map<std::string, JsonValue>(), nullptr);
     // 相位 B：R4。依赖图已固定，「依赖缺失」该报的早就报了（§11.2 的 R2 先于 R4）。
     session.check_budgets();

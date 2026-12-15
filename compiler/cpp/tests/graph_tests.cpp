@@ -321,6 +321,48 @@ void test_forwarded_source_type_is_checked() {
         "forward: 消息指出来源类型与声明不符");
 }
 
+void test_forwarding_priority_and_warm_origin() {
+  DocSpec parent = solid(1, 1);
+  parent.sprites = R"({"s":["0"]})";
+  parent.params = R"({"p":{"type":"sprite","default":"s"}})";
+  parent.ops = R"([{"op":"stamp","asset":"direct","x":0,"y":0},
+                   {"op":"stamp","asset":"forward","x":0,"y":0}])";
+  parent.assets = R"({"direct":{"kind":"pxl","path":"child.pxl","params":{"z":"s"}},
+                      "forward":{"kind":"pxl","path":"child.pxl","params":{"z":"$p"}}})";
+  DocSpec child = solid(1, 1);
+  child.params = R"({"z":{"type":"asset"}})";
+  child.assets = R"({"s":{"kind":"pxl","path":"leaf.pxl"}})";
+  child.ops = R"([{"op":"stamp","asset":"$z","x":0,"y":0}])";
+  Files files = {{"entry.pxl", document(parent)}, {"child.pxl", document(child)},
+                 {"leaf.pxl", document(solid(1, 1))}};
+  Outcome out = run(files);
+  check(out.code == "PXL012" && out.detail.find("来源类型 sprite") != std::string::npos,
+        "forward: an exact raw cache hit must still check the new source type");
+
+  parent.ops = R"([{"op":"stamp","asset":"forward","x":0,"y":0}])";
+  files["entry.pxl"] = document(parent);
+  child.params = R"({"z":{"type":"asset"},"a":{"type":"integer"}})";
+  files["child.pxl"] = document(child);
+  out = run(files);
+  check(out.code == "PXL012" && out.detail.find("缺少必需参数") == 0,
+        "forward: earlier missing name wins over later source mismatch");
+
+  child.params = R"({"z":{"type":"integer"}})";
+  files["child.pxl"] = document(child);
+  out = run(files);
+  check(out.code == "PXL012" && out.detail.find("默认值必须是整数") != std::string::npos,
+        "forward: JSON type wins over source type for the same name");
+}
+
+void test_entry_path_normalization() {
+  const Files files = {{"entry.pxl", document(solid(1, 1))}};
+  const Outcome out = run(files, "unused/../entry.pxl");
+  check(out.ok && out.compiled.dependencies.at(0).logical_path == "entry.pxl",
+        "entry: normalize before resolving and recording the manifest");
+  check(run(files, "../entry.pxl").code == "PXL008", "entry: reject escaping the root");
+  check(run(files, "Entry.pxl").code == "PXL008", "entry: reject illegal characters");
+}
+
 // ---------------------------------------------------------------- 会话预算
 
 std::string part_name(int index) {
@@ -417,6 +459,8 @@ int main() {
   test_png_asset_structure_invalid();
   test_typed_binding_type_mismatch();
   test_forwarded_source_type_is_checked();
+  test_forwarding_priority_and_warm_origin();
+  test_entry_path_normalization();
   test_reference_depth_budget();
   test_global_raster_budget_counts_every_stamp();
   test_node_budget_counts_distinct_bindings();

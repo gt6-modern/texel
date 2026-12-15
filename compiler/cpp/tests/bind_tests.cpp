@@ -18,6 +18,7 @@
 #include "core/text.h"
 #include "core/json.h"
 #include "core/syntax.h"
+#include "core/validator.h"
 
 namespace {
 
@@ -294,6 +295,35 @@ int main(int argc, char** argv) {
     const texel::Doc out = bound(doc_wide(",\"params\":{\"b\":{\"type\":\"boolean\"}}" + kStampFlip), text("b", "true"));
     check(out.layers.size() == 1 && !out.layers[0].ops.empty() && out.layers[0].ops[0].flip_x,
           "substitute: boolean into flipX");
+  }
+
+  {
+    const std::string body = doc(",\"params\":{\"n\":{\"type\":\"integer\",\"default\":1}}" + kSlotRef);
+    check(texel::parse_document(body).layers.at(0).ops.at(0).slot == 1,
+          "parse: resolve a default before building the model");
+    for (const auto& test : {std::make_pair("{}", "PXL012"),
+                             std::make_pair("{\"n\":{\"type\":\"integer\",\"default\":5}}", "PXL005")}) {
+      try {
+        texel::parse_document(doc(",\"params\":" + std::string(test.first) + kSlotRef));
+        check(false, "parse: must not return an unresolved or invalid slot");
+      } catch (const texel::PxlException& error) {
+        check_equal(error.error.code, test.second, "parse: reference error");
+      }
+    }
+  }
+  {
+    const std::string body = R"({"format":"PXL","version":1,"encoding":"char","width":2,
+      "height":1,"palette":["FF0000FF"],"params":{"x":{"type":"integer"}},
+      "sprites":{"s":["0"]},"layers":[{"name":"b","blend":"normal","ops":[
+      {"op":"grid","x":"$x","y":0,"grid":["0"]},{"op":"stamp","sprite":"s","x":2,"y":0}]}]})";
+    const texel::JsonValue root = json(body);
+    texel::RowCache cache;
+    const auto first = texel::bind_document_typed(body.size(), root, typed("x", "0"), "", nullptr, &cache);
+    const auto other = texel::bind_document_typed(body.size(), root, typed("x", "1"), "", nullptr, &cache);
+    check(first.layers[0].ops[0].rows == other.layers[0].ops[0].rows
+          && first.layers[0].ops[0].x == 0 && other.layers[0].ops[0].x == 1,
+          "bindings: share grid rows while keeping distinct coordinates");
+    check(first.sprites->at("s") == other.sprites->at("s"), "bindings: share sprite rows");
   }
 
   // ---------------- 6. 替换后对具体文档再校验（§6.5 第 6 步） ----------------

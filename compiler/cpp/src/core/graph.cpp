@@ -65,29 +65,19 @@ std::int64_t internal_raster_work(const Doc& doc) {
                                                                  : abs_diff(op.y0, op.y1);
         total += 1;
       } else if (op.kind == "grid") {
-        const int columns = op.rows.empty()
-            ? 0
-            : static_cast<int>(op.rows[0].size() / token);
+        const int columns = static_cast<int>(op.rows->front().size() / token);
         total += clip_area(doc.width, doc.height, op.x, op.y, columns,
-                           static_cast<int>(op.rows.size()));
+                           static_cast<int>(op.rows->size()));
       } else if (op.kind == "mirror") {
         // §5.0.2：mirror 按**目标侧**面积计，尺寸来自 from 矩形（mirror 的 w/h 从不赋值）。
         total += clip_area(doc.width, doc.height, op.x, op.y, op.from_w, op.from_h);
       } else if (op.kind == "stamp" && op.asset.empty()) {
         // asset stamp 的写入面积由会话按实际面积另计，这里只算 sprite stamp。
-        const auto* sprite_table = doc.sprites.get();
-        const bool found_sprite = sprite_table != nullptr
-            && sprite_table->find(op.sprite) != sprite_table->end()
-            && !sprite_table->at(op.sprite)->empty();
-        const std::vector<std::string>* sprite_rows =
-            found_sprite ? sprite_table->at(op.sprite).get() : nullptr;
-        int columns = 0;
-        int rows = 0;
-        if (!op.sprite.empty() && found_sprite) {
-          columns = static_cast<int>(sprite_rows->at(0).size() / token);
-          rows = static_cast<int>(sprite_rows->size());
+        if (op.sprite_data != nullptr) {
+          const int columns = static_cast<int>(op.sprite_data->front().size() / token);
+          const int rows = static_cast<int>(op.sprite_data->size());
+          total += clip_area(doc.width, doc.height, op.x, op.y, columns, rows);
         }
-        total += clip_area(doc.width, doc.height, op.x, op.y, columns, rows);
       }
     }
   }

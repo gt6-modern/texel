@@ -177,7 +177,9 @@ void check_kind(const std::string& name, ParamType type, const JsonValue& value)
   }
   if (type == ParamType::kInteger) {
     if (!value.is_number()) fail(codes::k012, "参数 \"" + name + "\" 的默认值必须是整数");
-    literal(name, type, value.text);
+    if (!is_canonical_integer(value.text)) {
+      fail(codes::k012, "参数 \"" + name + "\" 的整数形式非法: " + value.text);
+    }
     return;
   }
   if (type == ParamType::kBoolean) {
@@ -220,28 +222,6 @@ std::vector<std::string> integer_members(const std::string& kind) {
 
 // 取一条绑定并按**位置需要的类型**判定：缺失、声明类型不符、JSON 形状不符都是 PXL012。
 // 声明类型也是判据——sprite 与 asset 都是字符串，只看 JSON 形状分不开。
-// 替换会把参引展开成完整字面量：1 MiB 的整数默认值被 4096 条 op 引用时，具体文档里的
-// 字面量总量约 4 GiB，而源文档只有 1.1 MiB。所以在**类型检查通过之后**累计展开量，
-// 超过文档字节预算就报 PXL002——先验类型再计量，否则 palette 里引用 integer 参数这种
-// 「本该 PXL012」的输入会被 PXL002 抢答。
-// 只统计**不同**的字面量：同一条 1 MiB 的 sprite 名被 65 条 stamp 引用时，源文档只有约
-// 2 MiB，反复复制不是"文档字节数"——规范 Core §5.0.2 限的是输入文档的 UTF-8 字节数，
-// 把它按复制次数累加会拒绝合法文档。真实的内存耗尽仍由 bad_alloc 按宿主错误报告。
-struct ExpansionBudget {
-  std::size_t total = 0;
-  std::set<const void*> seen;
-};
-
-void charge_expansion(ExpansionBudget& budget, const JsonValue& value) {
-  if (!budget.seen.insert(&value).second) return;
-  budget.total += value.text.size();
-  if (budget.total > static_cast<std::size_t>(kMaxDocBytes)) {
-    fail(codes::k002, "替换后字面量总字节数 "
-                          + syntax::number_text(static_cast<std::int64_t>(budget.total)) + " 超过 "
-                          + max_doc_bytes_text());
-  }
-}
-
 // 把一份字面量挂到具体文档的位置上：复制 JsonValue 时**共享**词法块，不深拷贝。
 // 替换的放大正是来自这里——1 MiB 默认值挂 4096 次，值语义会造出 4 GiB 的副本。
 JsonValue shared_literal(const JsonValue& value) {
@@ -255,8 +235,7 @@ JsonValue shared_literal(const JsonValue& value) {
 }
 
 const JsonValue& require_reference(const Canonical& values, const Declarations& declarations,
-                                   const std::string& reference, ParamType type,
-                                   ExpansionBudget& budget) {
+                                   const std::string& reference, ParamType type) {
   const std::string name = reference.substr(1);
   const auto bound = values.find(name);
   if (bound == values.end()) fail(codes::k012, "引用了未声明的参数: \"" + name + "\"");
@@ -275,7 +254,6 @@ const JsonValue& require_reference(const Canonical& values, const Declarations& 
   if (!ok) {
     fail(codes::k012, "参数 \"" + name + "\" 的类型与该位置不符（需要 " + type_name(type) + "）");
   }
-  charge_expansion(budget, value);
   return value;
 }
 
@@ -286,7 +264,7 @@ void reject_reference(const JsonValue& value, const std::string& where) {
 }
 
 JsonValue substitute_point(const JsonValue& point, const Canonical& values,
-                           const Declarations& declarations, ExpansionBudget& budget) {
+                           const Declarations& declarations) {
   if (!point.is_object()) return point;
   std::vector<std::pair<std::string, JsonValue>> members;
   for (const auto& entry : point.members) {
@@ -295,7 +273,7 @@ JsonValue substitute_point(const JsonValue& point, const Canonical& values,
     if ((name == "x" || name == "y" || name == "w" || name == "h") && value.is_string()
         && is_reference(value.text)) {
       members.emplace_back(name, shared_literal(require_reference(values, declarations, value.text,
-                                                                 ParamType::kInteger, budget)));
+                                                                 ParamType::kInteger)));
     } else {
       reject_reference(value, name);
       members.emplace_back(name, value);
@@ -305,7 +283,7 @@ JsonValue substitute_point(const JsonValue& point, const Canonical& values,
 }
 
 JsonValue substitute_op(const JsonValue& op, const Canonical& values,
-                        const Declarations& declarations, ExpansionBudget& budget) {
+                        const Declarations& declarations) {
   if (!op.is_object()) return op;
   const JsonValue* kind_value = op.member("op");
   const std::string kind =
@@ -319,10 +297,10 @@ JsonValue substitute_op(const JsonValue& op, const Canonical& values,
     const bool deferred = value.is_string() && is_reference(value.text);
     if (contains(integers, name) && deferred) {
       members.emplace_back(name, require_reference(values, declarations, value.text,
-                                                  ParamType::kInteger, budget));
+                                                  ParamType::kInteger));
     } else if (is_stamp && (name == "flipX" || name == "flipY") && deferred) {
       members.emplace_back(name, shared_literal(require_reference(values, declarations, value.text,
-                                                                 ParamType::kBoolean, budget)));
+                                                                 ParamType::kBoolean)));
     } else if (is_stamp && (name == "asset" || name == "sprite") && deferred) {
       const std::string bound_name = value.text.substr(1);
       const auto bound = values.find(bound_name);
@@ -335,10 +313,9 @@ JsonValue substitute_op(const JsonValue& op, const Canonical& values,
         fail(codes::k012, "参数 \"" + bound_name + "\" 声明为 "
              + type_name(declared->second.analyzed.type) + "，不能出现在需要 " + name + " 的位置");
       }
-      charge_expansion(budget, bound->second);
       members.emplace_back(name, bound->second);
     } else if (name == "from" || name == "to") {
-      members.emplace_back(name, substitute_point(value, values, declarations, budget));
+      members.emplace_back(name, substitute_point(value, values, declarations));
     } else {
       reject_reference(value, name);
       members.emplace_back(name, value);
@@ -348,7 +325,7 @@ JsonValue substitute_op(const JsonValue& op, const Canonical& values,
 }
 
 JsonValue substitute_layers(const JsonValue& layers, const Canonical& values,
-                            const Declarations& declarations, ExpansionBudget& budget) {
+                            const Declarations& declarations) {
   std::vector<JsonValue> out;
   for (const JsonValue& layer : layers.items) {
     if (!layer.is_object()) {
@@ -361,7 +338,7 @@ JsonValue substitute_layers(const JsonValue& layers, const Canonical& values,
         std::vector<JsonValue> ops;
         ops.reserve(item.second.items.size());
         for (const JsonValue& op : item.second.items) {
-          ops.push_back(substitute_op(op, values, declarations, budget));
+          ops.push_back(substitute_op(op, values, declarations));
         }
         members.emplace_back(item.first, make_array(std::move(ops)));
       } else {
@@ -376,8 +353,7 @@ JsonValue substitute_layers(const JsonValue& layers, const Canonical& values,
 
 // asset 声明里的父参引（§5.2）：值直接换成**已定型的 JSON 值**，强类型因此得以保留。
 // 来源参数类型的转发（参考实现里的 forwarded 表）属于 resolver 的职责，本模块不产生。
-JsonValue substitute_assets(const JsonValue& assets, const Canonical& values,
-                            ExpansionBudget& budget) {
+JsonValue substitute_assets(const JsonValue& assets, const Canonical& values) {
   std::vector<std::pair<std::string, JsonValue>> out;
   for (const auto& entry : assets.members) {
     const JsonValue& declaration = entry.second;
@@ -398,9 +374,6 @@ JsonValue substitute_assets(const JsonValue& assets, const Canonical& values,
               fail(codes::k012, "asset \"" + entry.first + "\" 的参数 \"" + bound.first
                    + "\" 引用了未声明的参数: \"" + bound_value.text + "\"");
             }
-            // asset params 里的父参引同样会把字面量复制进具体文档：1 MiB 的数字被 4096 个
-            // asset 各自引用时同样要计费，否则这条路径就成了绕过预算的后门。
-            charge_expansion(budget, resolved->second);
             mapped.emplace_back(bound.first, resolved->second);
           } else {
             mapped.emplace_back(bound.first, bound_value);
@@ -418,13 +391,8 @@ JsonValue substitute_assets(const JsonValue& assets, const Canonical& values,
 }
 
 // 按白名单位置替换，并去掉 params 成员：结果是**具体文档**，不含任何参引。
-// 参引在具体文档里展开成的字面量总量。只统计**能解析到规范值**的引用；解析不到的
-// 引用留给替换阶段按 PXL012 报（这里不抢那个判定）。
-
-
 JsonValue substitute(const JsonValue& root, const Canonical& values,
                      const Declarations& declarations) {
-  ExpansionBudget budget;
   std::vector<std::pair<std::string, JsonValue>> members;
   for (const auto& entry : root.members) {
     if (entry.first == "params") continue;  // 参数声明本身不进具体文档
@@ -435,16 +403,16 @@ JsonValue substitute(const JsonValue& root, const Canonical& values,
       items.reserve(value.items.size());
       for (const JsonValue& item : value.items) {
         if (item.is_string() && is_reference(item.text)) {
-          items.push_back(require_reference(values, declarations, item.text, ParamType::kColor, budget));
+          items.push_back(require_reference(values, declarations, item.text, ParamType::kColor));
         } else {
           items.push_back(item);
         }
       }
       members.emplace_back(name, make_array(std::move(items)));
     } else if (name == "assets" && value.is_object()) {
-      members.emplace_back(name, substitute_assets(value, values, budget));
+      members.emplace_back(name, substitute_assets(value, values));
     } else if (name == "layers" && value.is_array()) {
-      members.emplace_back(name, substitute_layers(value, values, declarations, budget));
+      members.emplace_back(name, substitute_layers(value, values, declarations));
     } else {
       reject_reference(value, name);
       members.emplace_back(name, value);
@@ -458,7 +426,7 @@ JsonValue substitute(const JsonValue& root, const Canonical& values,
 template <typename Given, typename Convert>
 Doc bind_and_substitute(std::size_t doc_bytes, const JsonValue& root, const Given& given,
                        const std::string& document_path, bool typed, Convert convert,
-                       const ParamPhase* cached_phase) {
+                       const ParamPhase* cached_phase, RowCache* row_cache = nullptr) {
   // 顶层对象性由 loader 先判；这里再判一次是因为替换只能作用在对象上（别的形状进来
   // 会被静默改写成对象，报出的码与参考实现无关）。
   if (!root.is_object()) fail(codes::k001, "顶层必须是 JSON 对象");
@@ -491,11 +459,6 @@ Doc bind_and_substitute(std::size_t doc_bytes, const JsonValue& root, const Give
   }
   validate_symbol_values(canonical, phase.declarations, root);
 
-  // 替换会把每个参引展开成**完整字面量**：一个 1 MiB 的整数默认值被 4096 条 op 引用时，
-  // 具体文档里的字面量总量约 4 GiB，而源文档只有 1.1 MiB——尚未报出任何诊断就会出现
-  // 内存放大。先算展开量，超过文档字节预算就以 PXL002 拒绝（未使用的大默认值仍合法：
-  // 只计它被引用的次数 × 字面量长度，与"文档太大"是同一口径）。
-
   // 4：替换。声明数上限（§10.1）不在这里判——它属于阶段 6 的文档级数值域，
   // 必须在阶段 3/4/5 之后；交给第 6 步的 validate_document（带上替换前的树）。
   //树由返回的 Doc 持有：Asset::params 是指向它的非拥有指针。
@@ -505,6 +468,7 @@ Doc bind_and_substitute(std::size_t doc_bytes, const JsonValue& root, const Give
   // 6：具体文档再走一次九阶段校验（§6.5 第 6 步）。
   ValidateOptions options;
   options.declaration_source = &root;
+  options.row_cache = row_cache;
   Doc doc = validate_document(doc_bytes, *concrete, document_path, options);
   doc.tree = concrete;
   return doc;
@@ -571,12 +535,35 @@ void check_entry_bindings_text(const ParamPhase& phase,
                       });
 }
 
+static void check_forwarded_origin(const std::string& name, const Decl& declaration,
+                                   const BindingOrigins* origins) {
+  if (origins == nullptr) return;
+  const auto origin = origins->find(name);
+  if (origin != origins->end() && origin->second != type_name(declaration.analyzed.type)) {
+    fail(codes::k012, "参数 \"" + name + "\" 的来源类型 " + origin->second
+         + " 与声明的 " + type_name(declaration.analyzed.type) + " 不符");
+  }
+}
+
 void check_entry_bindings_typed(const ParamPhase& phase,
-                                const std::map<std::string, JsonValue>& bindings) {
+                                const std::map<std::string, JsonValue>& bindings,
+                                const BindingOrigins* origins) {
   check_bindings_impl(phase, bindings, true,
-                      [](const std::string& name, const Decl& declaration, const JsonValue& value) {
-                        return typed_binding(name, declaration, value);
+                      [origins](const std::string& name, const Decl& declaration,
+                                const JsonValue& value) {
+                        check_kind(name, declaration.analyzed.type, value);
+                        check_forwarded_origin(name, declaration, origins);
                       });
+}
+
+void check_forwarded_origins(const ParamPhase& phase,
+                             const std::map<std::string, JsonValue>& bindings,
+                             const BindingOrigins& origins) {
+  for (const auto& origin : origins) {
+    if (bindings.count(origin.first) != 0) {
+      check_forwarded_origin(origin.first, phase.declarations.at(origin.first), &origins);
+    }
+  }
 }
 
 Doc bind_document(std::size_t doc_bytes, const JsonValue& root,
@@ -587,8 +574,10 @@ Doc bind_document(std::size_t doc_bytes, const JsonValue& root,
 
 Doc bind_document_typed(std::size_t doc_bytes, const JsonValue& root,
                         const std::map<std::string, JsonValue>& bindings,
-                        const std::string& document_path, const ParamPhase* phase) {
-  return bind_and_substitute(doc_bytes, root, bindings, document_path, true, typed_binding, phase);
+                        const std::string& document_path, const ParamPhase* phase,
+                        RowCache* row_cache) {
+  return bind_and_substitute(doc_bytes, root, bindings, document_path, true, typed_binding,
+                             phase, row_cache);
 }
 
 std::string canonical_bindings_key(const std::map<std::string, JsonValue>& canonical) {

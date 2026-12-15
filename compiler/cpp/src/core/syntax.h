@@ -61,7 +61,7 @@ struct Skeleton {
   int height = 0;
   std::vector<std::string> palette;
   std::vector<std::string> sprite_names;
-  std::map<std::string, std::vector<std::string>> sprite_rows;
+  std::map<std::string, std::shared_ptr<const Rows>> sprite_rows;
   std::vector<RawLayer> layers;
   std::vector<RawAsset> assets;
   std::vector<RawParam> params;

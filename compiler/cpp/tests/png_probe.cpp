@@ -169,8 +169,9 @@ bool read_file(const char* path, std::string& bytes) {
     bytes.append(buffer, read);
     if (read < sizeof(buffer)) break;
   }
+  const bool ok = std::ferror(file) == 0;
   std::fclose(file);
-  return true;
+  return ok;
 }
 
 bool write_file(const char* path, const std::string& bytes) {

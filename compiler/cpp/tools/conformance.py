@@ -390,6 +390,8 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
         out_png = Path(tmpdir) / (suite + "-" + case_dir.name + "-" + str(target) + ".png")
         argv = ["compile", entry, "--asset-root", root, "-o", str(out_png)] + bind_args(values)
         deps_out = Path(tmpdir) / (suite + "-" + case_dir.name + "-" + str(target) + ".deps.tsv")
+        out_png.unlink(missing_ok=True)
+        deps_out.unlink(missing_ok=True)
         if deps.exists():
             argv += ["--deps", str(deps_out)]
         code, _, err = run(binary, argv, root)

@@ -31,6 +31,8 @@ namespace texel {
 // ParamDecl.integer_default）装不下超出 int64 的规范整数字面量，树才是权威来源。
 
 // Static parameter analysis; fallback pointers borrow from the original JSON tree.
+struct RowCache;
+
 struct ParamPhase {
   struct Decl {
     ParamDecl analyzed;
@@ -44,8 +46,14 @@ struct ParamPhase {
 // 只按规范化键命中就会让该报 PXL012 的绑定通过。这里复用阶段 P，只检查本次绑定。
 void check_entry_bindings_text(const ParamPhase& phase,
                                const std::map<std::string, std::string>& bindings);
+using BindingOrigins = std::map<std::string, std::string>;
 void check_entry_bindings_typed(const ParamPhase& phase,
-                                const std::map<std::string, JsonValue>& bindings);
+                                const std::map<std::string, JsonValue>& bindings,
+                                const BindingOrigins* origins = nullptr);
+// For an exact raw binding cache hit, only the forwarding origin can have changed.
+void check_forwarded_origins(const ParamPhase& phase,
+                             const std::map<std::string, JsonValue>& bindings,
+                             const BindingOrigins& origins);
 
 // bindings：参数名 → 值文本。值文本按声明类型解析（不做隐式转换，§6.3）。
 Doc bind_document(std::size_t doc_bytes, const JsonValue& root,
@@ -56,7 +64,8 @@ Doc bind_document(std::size_t doc_bytes, const JsonValue& root,
 // 时还必须已声明。
 Doc bind_document_typed(std::size_t doc_bytes, const JsonValue& root,
                         const std::map<std::string, JsonValue>& bindings,
-                        const std::string& document_path, const ParamPhase* phase = nullptr);
+                        const std::string& document_path, const ParamPhase* phase = nullptr,
+                        RowCache* row_cache = nullptr);
 
 // 规范 bindings 的身份文本（§9.2 渲染节点身份）：名字 ASCII 升序、整数取数学值（-0 即 0）。
 std::string canonical_bindings_key(const std::map<std::string, JsonValue>& canonical);

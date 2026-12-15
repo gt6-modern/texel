@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <string>
+#include <set>
 
 #include "core/bind.h"
 #include "core/doc.h"
@@ -22,8 +23,17 @@ namespace texel {
 // （§6.5 的四条判定：替换后 slot 越界是 PXL005、坐标越界是 PXL002）。
 // declaration_source：替换**之前**的原始树。声明数上限（Extension §10.1）属阶段 6，
 // 而替换后的具体文档已无 params 成员——不传它上限就永远数出 0。
+// Per original source tree. Binding never changes grid/sprite row contents or ordering.
+struct RowCache {
+  std::map<const JsonValue*, std::shared_ptr<const Rows>> rows;
+  std::set<int> sprite_tokens_checked;
+  std::set<int> sprite_counts_checked;
+  std::set<std::pair<int, std::int64_t>> sprite_slots_checked;
+};
+
 struct ValidateOptions {
   const JsonValue* declaration_source = nullptr;
+  RowCache* row_cache = nullptr;
 };
 
 // 只跑阶段 P（参数声明语法、参引语法、符号默认值）。bindings 侧需要它来"先判参数、再见

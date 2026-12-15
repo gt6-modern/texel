@@ -2,6 +2,7 @@
 #include <memory>
 #include <string>
 
+#include "core/bind.h"
 #include "core/codes.h"
 #include "core/doc.h"
 #include "core/error.h"
@@ -71,8 +72,11 @@ std::shared_ptr<const JsonValue> parse_document_header(const std::string& bytes)
 
 Doc parse_document(const std::string& bytes) {
   const std::shared_ptr<const JsonValue> tree = parse_document_header(bytes);
-  Doc doc = validate_document(bytes.size(), *tree, "");
-  doc.tree = tree;
+  ParamPhase params = validate_param_phase(*tree);
+  Doc doc = bind_document_typed(bytes.size(), *tree, {}, "", &params);
+  for (auto& param : params.declarations) {
+    doc.params.emplace(param.first, std::move(param.second.analyzed));
+  }
   return doc;
 }
 

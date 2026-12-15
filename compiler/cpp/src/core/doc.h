@@ -42,6 +42,8 @@ struct Asset {
   const JsonValue* params;     // 指向解析树中的 members["params"]，可为 nullptr
 };
 
+using Rows = std::vector<std::string>;
+
 struct Op {
   std::string kind;
   int x = 0, y = 0;
@@ -60,7 +62,8 @@ struct Op {
   // Doc 仍然是自包含的（引用计数保证数据活着），所以 render(doc) 的前置条件不变。
   std::shared_ptr<const std::vector<std::uint8_t>> asset_rgba;
   int asset_width = 0, asset_height = 0;
-  std::vector<std::string> rows;          // grid 的 token 行
+  std::shared_ptr<const Rows> rows;       // grid 的 token 行
+  std::shared_ptr<const Rows> sprite_data; // 已解析的 stamp 来源
 };
 
 struct Layer {

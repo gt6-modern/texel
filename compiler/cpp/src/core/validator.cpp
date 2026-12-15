@@ -560,7 +560,18 @@ std::vector<std::string> check_rows(const JsonValue& rows, const std::string& wh
   return out;
 }
 
-syntax::RawOp check_op(const JsonValue& op_value) {
+std::shared_ptr<const Rows> checked_rows(const JsonValue& rows, const std::string& where,
+                                         RowCache* cache, const JsonValue* source) {
+  if (cache == nullptr || source == nullptr) {
+    return std::make_shared<const Rows>(check_rows(rows, where));
+  }
+  const auto found = cache->rows.find(source);
+  if (found != cache->rows.end()) return found->second;
+  return cache->rows.emplace(source, std::make_shared<const Rows>(check_rows(rows, where)))
+      .first->second;
+}
+
+syntax::RawOp check_op(const JsonValue& op_value, RowCache* cache, const JsonValue* source) {
   if (!op_value.is_object()) fail(codes::k001, "ops 的每个元素都必须是对象");
   const JsonValue* kind_value = member_of(op_value, "op");
   if (kind_value == nullptr) fail(codes::k001, "op 对象缺少 \"op\" 字段");
@@ -594,7 +605,8 @@ syntax::RawOp check_op(const JsonValue& op_value) {
     if (rows == nullptr || !rows->is_array()) {
       fail(codes::k001, "grid op 的 \"grid\" 必须是数组");
     }
-    op.rows = check_rows(*rows, "grid op");
+    op.rows = checked_rows(*rows, "grid op", cache,
+                           source != nullptr ? source->member("grid") : nullptr);
   } else if (kind == "mirror") {
     expect_members(op_value, kind, {"from", "to"}, {"flipX", "flipY"});
     const JsonValue& from = require_object_member(op_value, "from", kind);
@@ -641,7 +653,9 @@ syntax::RawOp check_op(const JsonValue& op_value) {
   return op;
 }
 
-void phase_structure(const JsonValue& root, syntax::Skeleton& doc) {
+void phase_structure(const JsonValue& root, syntax::Skeleton& doc, const ValidateOptions& options) {
+  RowCache* cache = options.row_cache;
+  const JsonValue* source = cache != nullptr ? options.declaration_source : nullptr;
   for (const auto& entry : root.members) {
     const std::string& name = entry.first;
     if (one_of(name, {"format", "version", "encoding", "width", "height", "palette",
@@ -694,14 +708,17 @@ void phase_structure(const JsonValue& root, syntax::Skeleton& doc) {
   const JsonValue* sprites = member_of(root, "sprites");
   if (sprites != nullptr) {
     if (!sprites->is_object()) fail(codes::k001, "sprites 必须是对象");
-    for (const auto& entry : sprites->members) {
+    const JsonValue* original = source != nullptr ? source->member("sprites") : nullptr;
+    for (std::size_t index = 0; index < sprites->members.size(); ++index) {
+      const auto& entry = sprites->members[index];
       const std::string& name = entry.first;
       require_name(name, "sprite 名");
       if (!entry.second.is_array()) {
         fail(codes::k001, "sprite \"" + name + "\" 的值必须是数组");
       }
       doc.sprite_names.push_back(name);
-      doc.sprite_rows.emplace(name, check_rows(entry.second, "sprite \"" + name + "\""));
+      doc.sprite_rows.emplace(name, checked_rows(entry.second, "sprite \"" + name + "\"", cache,
+                              original != nullptr ? &original->members[index].second : nullptr));
     }
   }
 
@@ -710,7 +727,9 @@ void phase_structure(const JsonValue& root, syntax::Skeleton& doc) {
   if (!layers->is_array()) fail(codes::k001, "layers 必须是数组");
   if (layers->items.empty()) fail(codes::k001, "layers 至少要有 1 个图层");
   std::set<std::string> layer_names;
-  for (const JsonValue& layer_value : layers->items) {
+  const JsonValue* original_layers = source != nullptr ? source->member("layers") : nullptr;
+  for (std::size_t index = 0; index < layers->items.size(); ++index) {
+    const JsonValue& layer_value = layers->items[index];
     if (!layer_value.is_object()) fail(codes::k001, "layers 的每个元素都必须是对象");
     for (const auto& entry : layer_value.members) {
       const std::string& name = entry.first;
@@ -743,7 +762,12 @@ void phase_structure(const JsonValue& root, syntax::Skeleton& doc) {
     layer.name = name_value->text;
     layer.blend = blend_value->text;
     layer.ops.reserve(ops_value->items.size());
-    for (const JsonValue& op_value : ops_value->items) layer.ops.push_back(check_op(op_value));
+    const JsonValue* original_ops = original_layers != nullptr
+        ? original_layers->items[index].member("ops") : nullptr;
+    for (std::size_t op = 0; op < ops_value->items.size(); ++op) {
+      layer.ops.push_back(check_op(ops_value->items[op], cache,
+                                   original_ops != nullptr ? &original_ops->items[op] : nullptr));
+    }
     doc.layers.push_back(std::move(layer));
   }
 }
@@ -834,13 +858,16 @@ void check_token_rows(const std::vector<std::string>& rows, int token_width_valu
   }
 }
 
-void phase_tokens(syntax::Skeleton& doc, int token_width_value) {
-  for (const std::string& name : doc.sprite_names) {
-    check_token_rows(doc.sprite_rows.at(name), token_width_value, "sprite \"" + name + "\"");
+void phase_tokens(syntax::Skeleton& doc, int token_width_value, RowCache* cache) {
+  if (cache == nullptr || cache->sprite_tokens_checked.count(token_width_value) == 0) {
+    for (const std::string& name : doc.sprite_names) {
+      check_token_rows(*doc.sprite_rows.at(name), token_width_value, "sprite \"" + name + "\"");
+    }
+    if (cache != nullptr) cache->sprite_tokens_checked.insert(token_width_value);
   }
   for (const syntax::RawLayer& layer : doc.layers) {
     for (const syntax::RawOp& op : layer.ops) {
-      if (op.kind == "grid") check_token_rows(op.rows, token_width_value, "grid op");
+      if (op.kind == "grid") check_token_rows(*op.rows, token_width_value, "grid op");
     }
   }
 }
@@ -969,9 +996,7 @@ bool op_has_reference(const syntax::RawOp& op) {
 
 // 一条 op 裁剪后的像素写入数（§5.0.2 的计数口径）：line 按步数计（越界点也走一步），
 // grid / stamp 按与画布求交后的行列计，mirror 按目标侧面积计。
-std::int64_t op_work(const syntax::Skeleton& doc, const syntax::RawOp& op, int width,
-                     int height, int token_width_value,
-                     const std::map<std::string, std::int64_t>& sprite_columns) {
+std::int64_t op_work(const syntax::RawOp& op, int width, int height, int token_width_value) {
   const std::int64_t w = width;
   const std::int64_t h = height;
   if (op.kind == "fill") return w * h;
@@ -984,22 +1009,13 @@ std::int64_t op_work(const syntax::Skeleton& doc, const syntax::RawOp& op, int w
     const std::int64_t dy = op.y1 > op.y0 ? op.y1 - op.y0 : op.y0 - op.y1;
     return std::max<std::int64_t>(dx, dy) + 1;
   }
-  if (op.kind == "grid") {
-    if (op.rows.empty()) return 0;
-    const std::int64_t columns =
-        static_cast<std::int64_t>(code_point_count(op.rows[0])) / token_width_value;
-    return clipped_area(w, h, op.x, op.y, std::min<std::int64_t>(columns, kMaxTokensPerRow),
-                        static_cast<std::int64_t>(op.rows.size()));
-  }
   if (op.kind == "mirror") return clipped_area(w, h, op.x, op.y, op.from_w, op.from_h);
-  if (op.kind == "stamp") {
-    const auto rows = doc.sprite_rows.find(op.sprite);
-    if (rows == doc.sprite_rows.end() || rows->second.empty()) return 0;
-    // 列数在进入循环前算好（每张 sprite 一次），否则每条 stamp 都要重新数首行的码点。
-    const auto columns = sprite_columns.find(op.sprite);
-    if (columns == sprite_columns.end()) return 0;
-    return clipped_area(w, h, op.x, op.y, std::min<std::int64_t>(columns->second, kMaxTokensPerRow),
-                        static_cast<std::int64_t>(rows->second.size()));
+  const auto& rows = op.kind == "grid" ? op.rows : op.sprite_data;
+  if (rows != nullptr) {
+    // The token phase has already validated ASCII and rectangular rows.
+    const std::int64_t columns = rows->front().size() / token_width_value;
+    return clipped_area(w, h, op.x, op.y, std::min<std::int64_t>(columns, kMaxTokensPerRow),
+                        static_cast<std::int64_t>(rows->size()));
   }
   return 0;
 }
@@ -1018,7 +1034,7 @@ void check_token_count(const std::vector<std::string>& rows, int token_width_val
   }
 }
 
-void phase_numbers(syntax::Skeleton& doc, int token_width_value) {
+void phase_numbers(syntax::Skeleton& doc, int token_width_value, RowCache* cache) {
   doc.width = require_integer(doc.width_lexeme, 1, kMaxDimension, "width");
   doc.height = require_integer(doc.height_lexeme, 1, kMaxDimension, "height");
 
@@ -1038,13 +1054,16 @@ void phase_numbers(syntax::Skeleton& doc, int token_width_value) {
   if (sprite_count > kMaxSprites) {
     fail(codes::k002, "sprites 项数 " + number_text(sprite_count) + " 超过 4096");
   }
-  for (const std::string& name : doc.sprite_names) {
-    const std::vector<std::string>& rows = doc.sprite_rows.at(name);
-    if (static_cast<std::int64_t>(rows.size()) > kMaxSpriteRows) {
-      fail(codes::k002, "sprite \"" + name + "\" 有 "
-           + number_text(static_cast<std::int64_t>(rows.size())) + " 行，超过 65536");
+  if (cache == nullptr || cache->sprite_counts_checked.count(token_width_value) == 0) {
+    for (const std::string& name : doc.sprite_names) {
+      const Rows& rows = *doc.sprite_rows.at(name);
+      if (static_cast<std::int64_t>(rows.size()) > kMaxSpriteRows) {
+        fail(codes::k002, "sprite \"" + name + "\" 有 "
+             + number_text(static_cast<std::int64_t>(rows.size())) + " 行，超过 65536");
+      }
+      check_token_count(rows, token_width_value, "sprite \"" + name + "\"");
     }
-    check_token_count(rows, token_width_value, "sprite \"" + name + "\"");
+    if (cache != nullptr) cache->sprite_counts_checked.insert(token_width_value);
   }
   if (static_cast<std::int64_t>(doc.doc_bytes) > kMaxDocBytes) {
     fail(codes::k002,
@@ -1052,14 +1071,9 @@ void phase_numbers(syntax::Skeleton& doc, int token_width_value) {
              + " 超过 " + max_doc_bytes_text());
   }
 
-  // 每张 sprite 的列数只算一次：原来每条 stamp 都会重新 code_point_count 一遍首行。
-  std::map<std::string, std::int64_t> sprite_columns;
-  for (const auto& entry : doc.sprite_rows) {
-    if (!entry.second.empty()) {
-      sprite_columns[entry.first] =
-          static_cast<std::int64_t>(code_point_count(entry.second[0])) / token_width_value;
-    }
-  }
+  // Forwarded stamps share a text block. Cache both found and missing names by block
+  // identity; missing names still fail in the reference phase, even off canvas.
+  std::map<const std::string*, std::shared_ptr<const Rows>> sprite_lookup;
   std::int64_t raster_work = 0;
   for (syntax::RawLayer& layer : doc.layers) {
     const std::int64_t op_count = static_cast<std::int64_t>(layer.ops.size());
@@ -1070,11 +1084,19 @@ void phase_numbers(syntax::Skeleton& doc, int token_width_value) {
     for (syntax::RawOp& op : layer.ops) {
       if (!is_known_op(op.kind)) continue;
       phase_op_numbers(op);
-      if (op.kind == "grid") check_token_count(op.rows, token_width_value, "grid op");
+      if (op.kind == "grid") check_token_count(*op.rows, token_width_value, "grid op");
+      if (op.kind == "stamp" && op.value->member("sprite") != nullptr) {
+        const auto lookup = sprite_lookup.try_emplace(&op.sprite.get());
+        if (lookup.second) {
+          const auto found = doc.sprite_rows.find(op.sprite);
+          if (found != doc.sprite_rows.end()) lookup.first->second = found->second;
+        }
+        op.sprite_data = lookup.first->second;
+      }
       // 坐标还是参引时（尚未插值）**不计工作量**：占位值 0 会算出 0 交集的假面积，
       // 而替换后的具体文档会带着真实数值重新走一遍本阶段，那时才该判预算。
       if (op_has_reference(op)) continue;
-      raster_work += op_work(doc, op, doc.width, doc.height, token_width_value, sprite_columns);
+      raster_work += op_work(op, doc.width, doc.height, token_width_value);
       if (raster_work > kMaxRasterWork) {
         fail(codes::k002, "光栅工作 " + number_text(raster_work)
              + " 超过 2^22 的预算（裁剪后的像素写入总数）");
@@ -1131,7 +1153,7 @@ std::set<std::string> asset_names(const syntax::Skeleton& doc) {
   return out;
 }
 
-void phase_references(syntax::Skeleton& doc, int token_width_value) {
+void phase_references(syntax::Skeleton& doc, int token_width_value, RowCache* cache) {
   const std::int64_t palette_size = static_cast<std::int64_t>(doc.palette.size());
   if (palette_size > kMaxPalette) {
     fail(codes::k005, "palette 长度 " + number_text(palette_size) + " 无档位可派生");
@@ -1155,7 +1177,7 @@ void phase_references(syntax::Skeleton& doc, int token_width_value) {
     for (syntax::RawOp& op : layer.ops) {
       if (op.kind == "grid") {
         // grid 的 slot 全来自 token 解码，没有数值 slot 参数。
-        check_row_slots(op.rows, token_width_value, palette_size, "grid op");
+        check_row_slots(*op.rows, token_width_value, palette_size, "grid op");
       } else if (op.kind == "erase") {
         // erase 没有 slot 参数，隐含写 slot 0（§5.7）。
       } else if (op.kind == "stamp") {
@@ -1168,7 +1190,7 @@ void phase_references(syntax::Skeleton& doc, int token_width_value) {
             fail(codes::k005, "stamp 引用了未声明的 asset: \"" + op.asset + "\"");
           }
         } else if (!is_reference_text(op.sprite)
-                   && doc.sprite_rows.find(op.sprite) == doc.sprite_rows.end()) {
+                   && op.sprite_data == nullptr) {
           fail(codes::k005, "stamp 引用了不存在的 sprite: \"" + op.sprite + "\"");
         }
       } else if (op.slot > max_slot) {
@@ -1179,9 +1201,13 @@ void phase_references(syntax::Skeleton& doc, int token_width_value) {
   }
 
   // 未被任何 stamp 引用的 sprite 同样要校验（阶段 10 明写"未引用不等于不校验"）。
-  for (const std::string& name : doc.sprite_names) {
-    check_row_slots(doc.sprite_rows.at(name), token_width_value, palette_size,
-                    "sprite \"" + name + "\"");
+  const auto key = std::make_pair(token_width_value, palette_size);
+  if (cache == nullptr || cache->sprite_slots_checked.count(key) == 0) {
+    for (const std::string& name : doc.sprite_names) {
+      check_row_slots(*doc.sprite_rows.at(name), token_width_value, palette_size,
+                      "sprite \"" + name + "\"");
+    }
+    if (cache != nullptr) cache->sprite_slots_checked.insert(key);
   }
 }
 
@@ -1214,13 +1240,7 @@ Doc build(const syntax::Skeleton& doc) {
     // 尚未插值的参引没有颜色可物化：占位成透明，插值后重跑本函数才得到真实颜色。
     out.palette.push_back(is_reference_text(hex) ? Rgba{0, 0, 0, 0} : hex_to_rgba(hex));
   }
-  auto sprite_table = std::make_shared<
-      std::map<std::string, std::shared_ptr<const std::vector<std::string>>>>();
-  for (const auto& entry : doc.sprite_rows) {
-    sprite_table->emplace(entry.first,
-                          std::make_shared<const std::vector<std::string>>(entry.second));
-  }
-  out.sprites = sprite_table;
+  out.sprites = std::make_shared<const decltype(doc.sprite_rows)>(doc.sprite_rows);
   for (const syntax::RawAsset& raw : doc.assets) {
     Asset asset;
     asset.kind = raw.kind;
@@ -1273,7 +1293,7 @@ Doc validate_document(std::size_t doc_bytes, const JsonValue& root,
   phase_params(root, doc);
 
   // ---------- 阶段 3：结构、成员集合、类型类别、字面量合法性 ----------
-  phase_structure(root, doc);
+  phase_structure(root, doc, options);
   phase_assets(root, doc);
 
   // ---------- 阶段 4：encoding 取值 ----------
@@ -1283,7 +1303,7 @@ Doc validate_document(std::size_t doc_bytes, const JsonValue& root,
   const int token_width_value = token_width(doc.encoding);
 
   // ---------- 阶段 5：依赖 token 宽度的检查 ----------
-  phase_tokens(doc, token_width_value);
+  phase_tokens(doc, token_width_value, options.row_cache);
 
   // ---------- 阶段 6 的一部分：文档级声明数上限（Extension §10.1） ----------
   // 三条约束同时成立：①不早于阶段 3（否则结构错 PXL001 会被 PXL002 抢掉）；②不早于
@@ -1296,7 +1316,7 @@ Doc validate_document(std::size_t doc_bytes, const JsonValue& root,
                                                                  : root);
 
   // ---------- 阶段 6：数值域与资源上界 ----------
-  phase_numbers(doc, token_width_value);
+  phase_numbers(doc, token_width_value, options.row_cache);
 
   // ---------- 阶段 7：档位是否等于由 palette 长度派生出的值 ----------
   // palette 长度 >= 65536 时不存在可派生的档位，本阶段跳过（留给阶段 9）。
@@ -1313,7 +1333,7 @@ Doc validate_document(std::size_t doc_bytes, const JsonValue& root,
   phase_op_names(doc);
 
   // ---------- 阶段 9：调色板、slot 引用、sprite / asset 引用 ----------
-  phase_references(doc, token_width_value);
+  phase_references(doc, token_width_value, options.row_cache);
 
   // ---------- 阶段 R1：逻辑路径语法与规范化（阶段 10 之后，core 的错误码优先级不变） ----------
   normalize_asset_paths(doc, document_path);
