@@ -960,6 +960,12 @@ bool inside(std::int64_t width, std::int64_t height, std::int64_t x, std::int64_
 }
 
 bool op_has_reference(const syntax::RawOp& op) {
+  if (op.kind == "mirror") {
+    const JsonValue* to = member_of(*op.value, "to");
+    if (to != nullptr && (deferred_member(*to, "x") || deferred_member(*to, "y"))) {
+      return true;
+    }
+  }
   return deferred_member(*op.value, "x") || deferred_member(*op.value, "y")
       || deferred_member(*op.value, "w") || deferred_member(*op.value, "h")
       || deferred_member(*op.value, "x0") || deferred_member(*op.value, "y0")
@@ -1071,7 +1077,7 @@ void phase_numbers(syntax::Skeleton& doc, int token_width_value) {
       if (!is_known_op(op.kind)) continue;
       phase_op_numbers(op);
       if (op.kind == "grid") check_token_count(op.rows, token_width_value, "grid op");
-      // 坐标还是参引时（尚未插值）**不计工作量**：占位值 0 会算出 0 交集的假面积，
+      // 坐标还是参引时（尚未插值）**不计工作量**：占位值 0 可能算出错误的交集面积，
       // 而替换后的具体文档会带着真实数值重新走一遍本阶段，那时才该判预算。
       if (op_has_reference(op)) continue;
       raster_work += op_work(doc, op, doc.width, doc.height, token_width_value, sprite_columns);

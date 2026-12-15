@@ -300,6 +300,20 @@ int main(int argc, char** argv) {
   check(text_failure(doc_wide(",\"params\":{\"n\":{\"type\":\"integer\"}}" + kSlotRef), text("n", "5")).rfind("PXL005|", 0) == 0, "revalidate: slot out of palette is PXL005");
   check(text_failure(doc_wide(",\"params\":{\"n\":{\"type\":\"integer\"}},\"layers\":[{\"name\":\"b\",\"blend\":\"normal\",\"ops\":[{\"op\":\"pixel\",\"x\":\"$n\",\"y\":0,\"slot\":1}]}]"), text("n", "10000000000000000000000000000000000000000")).rfind("PXL002|", 0) == 0, "revalidate: huge coordinate is PXL002");
 
+  for (const std::string axis : {"x", "y"}) {
+    const std::string mirror = R"({"op":"mirror","from":{"x":0,"y":0,"w":2048,"h":2048},"to":{)"
+        + (axis == "x" ? std::string(R"("x":"$n","y":0)") : R"("x":0,"y":"$n")") + "}}";
+    for (const int destination : {2048, 0}) {
+      const std::string source = R"({"format":"PXL","version":1,"width":2048,"height":2048,)"
+          R"("encoding":"char","palette":["FF0000FF"],"params":{"n":{"type":"integer","default":)"
+          + std::to_string(destination) + R"(}},"layers":[{"name":"b","blend":"normal","ops":[)"
+          R"({"op":"fill","slot":1},)" + mirror + "]}]}";
+      const std::string result = text_failure(source, {});
+      check(destination == 2048 ? result == "<none>" : result.rfind("PXL002|光栅工作", 0) == 0,
+            "mirror: raster budget uses bound to." + axis + "=" + std::to_string(destination));
+    }
+  }
+
   // ---------------- 语料里的顺序与使用位置缺陷 ----------------
   check_equal(text_failure(doc(",\"params\":{\"n\":{\"type\":\"integer\",\"default\":0}},\"assets\":[]"), text("n", "bad")), "PXL012|参数 \"n\" 的整数形式非法: bad", "order: bad binding before malformed assets");
   check_equal(text_failure(doc(",\"params\":{\"c\":{\"type\":\"color\"}},\"assets\":[]"), {}), "PXL012|缺少必需参数: \"c\"", "order: required binding before malformed assets");

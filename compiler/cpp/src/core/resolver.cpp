@@ -39,6 +39,12 @@ ResolveResult ResolveResult::ok(std::string bytes) {
   return result;
 }
 
+ResolveResult AssetResolver::resolve_png_for_diagnostics(const std::string& logical_path) const {
+  ResolveResult result = resolve(logical_path, "png");
+  result.bytes = result.bytes.substr(0, 8);
+  return result;
+}
+
 namespace {
 
 // ---------------------------------------------------------------- 按句柄校验
@@ -56,6 +62,11 @@ enum class ReadOutcome { kComplete, kOverLimit, kFailure };
 // Read one extra byte to detect growth past the limit, without appending it.
 std::size_t read_count(std::size_t chunk_size, std::size_t limit, std::size_t read) {
   return limit == 0 ? chunk_size : std::min<std::size_t>(chunk_size, limit - read + 1);
+}
+
+void append_read_bytes(std::string* out, const char* chunk, std::size_t count, bool prefix_only) {
+  if (prefix_only) count = std::min(count, 8 - out->size());
+  out->append(chunk, count);
 }
 
 #ifdef _WIN32
@@ -152,7 +163,8 @@ bool handle_head(const FileHandle& file, std::string* out, std::size_t want) {
   return SetFilePointerEx(file.handle, zero, nullptr, FILE_BEGIN) != 0;
 }
 
-ReadOutcome handle_read_all(const FileHandle& file, std::size_t limit, std::string* out) {
+ReadOutcome handle_read_all(const FileHandle& file, std::size_t limit, bool prefix_only,
+                            std::string* out) {
   char chunk[65536];
   DWORD got = 0;
   out->clear();
@@ -167,7 +179,7 @@ ReadOutcome handle_read_all(const FileHandle& file, std::size_t limit, std::stri
     }
     if (got == 0) return ReadOutcome::kComplete;
     if (limit != 0 && got > limit - out->size()) return ReadOutcome::kOverLimit;
-    out->append(chunk, static_cast<std::size_t>(got));
+    append_read_bytes(out, chunk, static_cast<std::size_t>(got), prefix_only);
   }
 }
 #else
@@ -239,7 +251,8 @@ bool handle_head(const FileHandle& file, std::string* out, std::size_t want) {
   return true;
 }
 
-ReadOutcome handle_read_all(const FileHandle& file, std::size_t limit, std::string* out) {
+ReadOutcome handle_read_all(const FileHandle& file, std::size_t limit, bool prefix_only,
+                            std::string* out) {
   char chunk[65536];
   out->clear();
   while (true) {
@@ -249,7 +262,7 @@ ReadOutcome handle_read_all(const FileHandle& file, std::size_t limit, std::stri
     if (limit != 0 && static_cast<std::size_t>(got) > limit - out->size()) {
       return ReadOutcome::kOverLimit;
     }
-    out->append(chunk, static_cast<std::size_t>(got));
+    append_read_bytes(out, chunk, static_cast<std::size_t>(got), prefix_only);
   }
 }
 #endif
@@ -651,6 +664,15 @@ FileResolver FileResolver::rooted_at(const std::string& root, ReadSources* sourc
 
 ResolveResult FileResolver::resolve(const std::string& logical_path,
                                     const std::string& expected_kind) const {
+  return resolve_file(logical_path, expected_kind, false);
+}
+
+ResolveResult FileResolver::resolve_png_for_diagnostics(const std::string& logical_path) const {
+  return resolve_file(logical_path, "png", true);
+}
+
+ResolveResult FileResolver::resolve_file(const std::string& logical_path,
+                                         const std::string& expected_kind, bool prefix_only) const {
   if (logical_path.empty()) {
     throw_io("logicalPath 为空");
   }
@@ -713,7 +735,7 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
   if (!handle_size(file, &size, &handle_why)) {
     throw_io(handle_why + ": " + real.string());
   }
-  if (size > static_cast<std::uintmax_t>(kMaxDocBytes)) {
+  if (!prefix_only && size > static_cast<std::uintmax_t>(kMaxDocBytes)) {
     std::string head;
     if (!handle_head(file, &head, 8)) {
       throw_io("读取文件失败: " + real.string());
@@ -729,7 +751,7 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
   }
   std::string bytes;
   // 文件可能在取大小后继续增长。PXL 最多读上限加一个探测字节，PNG 不受此限制。
-  switch (handle_read_all(file, expected_kind == "pxl" ? kMaxDocBytes : 0, &bytes)) {
+  switch (handle_read_all(file, expected_kind == "pxl" ? kMaxDocBytes : 0, prefix_only, &bytes)) {
     case ReadOutcome::kFailure:
       throw_io("读取文件失败: " + real.string());
     case ReadOutcome::kOverLimit: {
@@ -740,6 +762,11 @@ ResolveResult FileResolver::resolve(const std::string& logical_path,
     }
     case ReadOutcome::kComplete:
       break;
+  }
+  if (prefix_only && size > static_cast<std::uintmax_t>(kMaxDocBytes) && !looks_like_png(bytes)) {
+    ResolveResult result = ResolveResult::of(ResolveStatus::kOk);
+    result.too_large = true;
+    return result;
   }
   if (sources_ != nullptr) sources_->emplace_back(logical_path, std::move(real));
   return ResolveResult::ok(std::move(bytes));

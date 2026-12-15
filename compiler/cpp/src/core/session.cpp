@@ -392,12 +392,11 @@ class Session {
                   const std::map<std::string, std::string>& bindings,
                   const std::map<std::string, JsonValue>& typed_bindings,
                   const std::map<std::string, std::string>* source_kinds) {
-    // 同一个逻辑路径在一次会话里会被反复引用（4096 个 asset 名指向同一份 32 MiB 依赖是合法的），
-    // 而节点缓存的键要等解析、绑定之后才算得出来——于是每次引用都要重新读盘并重新解析。
-    // 这里按**逻辑路径**缓存解析结果：读盘与 JSON 解析各一次，绑定/校验仍逐次进行，
-    // 节点缓存（含深度与循环的重判）逻辑完全不动。
-    ParsedDocument& parsed = parsed_docs_[logical_path];
-    if (!parsed.tree) {
+    // 预算内复用原始解析树。超限后新树只用于当前节点的诊断，不再进入缓存。
+    ParsedDocument temporary;
+    const auto found = parsed_docs_.find(logical_path);
+    ParsedDocument* parsed = found == parsed_docs_.end() ? &temporary : &found->second;
+    if (parsed == &temporary) {
       std::string raw = read(logical_path, "pxl", entry ? "entry" : "dependency");
       // 声明 kind=pxl、实际字节却是 PNG：类型不符（PXL009）先于 PXL 文档大小边界，否则一个超大
       // 的 PNG 会被错误地当成超大 PXL。
@@ -413,10 +412,13 @@ class Session {
       if (pxl_counted_.insert(logical_path).second) {
         byte_budget_.add(static_cast<std::int64_t>(raw.size()), logical_path, stack_);
       }
-      parsed.bytes = raw.size();
-      parsed.tree = std::make_shared<const JsonValue>(parse_json(raw));
+      temporary.bytes = raw.size();
+      temporary.tree = std::make_shared<const JsonValue>(parse_json(raw));
+      if (!byte_budget_.exceeded()) {
+        parsed = &parsed_docs_.emplace(logical_path, std::move(temporary)).first->second;
+      }
     }
-    const JsonValue& root = *parsed.tree;
+    const JsonValue& root = *parsed->tree;
     if (!root.is_object()) fail_chained(codes::k001, "顶层必须是 JSON 对象");
     require_format(root);
     const std::int64_t version = version_of(root);
@@ -428,8 +430,8 @@ class Session {
       }
       fail_chained(codes::k001, "version 超出通用域 0..65535: " + std::to_string(version));
     }
-    if (!parsed.params) parsed.params.emplace(validate_param_phase(root));
-    const ParamPhase& params = *parsed.params;
+    if (!parsed->params) parsed->params.emplace(validate_param_phase(root));
+    const ParamPhase& params = *parsed->params;
     // 来源类型检查必须在替换之前（替换之后参引已经变成常量值），也必须在缓存判定之前
     // （它校验的是**本次**传入的绑定）。转发表本身只服务于"新建节点时的 asset 参数转发"，
     // 缓存命中路径一次都用不到——所以留到确定要建节点时再算。
@@ -479,8 +481,8 @@ class Session {
 
     // 只有真正要新建节点时才构建并校验具体文档。
     Doc doc = typed_entry || !entry
-                  ? bind_document_typed(parsed.bytes, root, typed_bindings, logical_path, &params)
-                  : bind_document(parsed.bytes, root, bindings, logical_path, &params);
+                  ? bind_document_typed(parsed->bytes, root, typed_bindings, logical_path, &params)
+                  : bind_document(parsed->bytes, root, bindings, logical_path, &params);
 
     // 走到这里说明**没有使用**缓存（深度或环的判据把它排除了），但表里可能仍有同一身份的
     // 节点：`-warm` 用例正是这种情况。此时不能新建第二个节点——emplace 会拒绝插入、
@@ -497,7 +499,10 @@ class Session {
     node_budget_.add(1, logical_path, stack_);
     raster_budget_.add(internal_raster_work(node->doc), logical_path, stack_);
     // 走到这里说明确实要建节点；转发表只在这个分支里被 resolve_assets 消费。
-    resolve_assets(node, source_kind_table(root));
+    const auto forwarded = source_kind_table(root);
+    // 不让诊断用的原始树随依赖递归留在栈上。
+    temporary = ParsedDocument{};
+    resolve_assets(node, forwarded);
     for (Layer& layer : node->doc.layers) {
       auto& ops = layer.ops;
       const auto end = std::remove_if(ops.begin(), ops.end(), [&](const Op& op) {
@@ -609,9 +614,9 @@ class Session {
   Ref load_png(const std::string& child_path) {
     try {
       // 阶段 B 已超预算时只看签名，这份 PNG 不会进清单（紧接着就抛 PXL011），
-      // 所以跳过整份文件的 SHA-256。字节本身仍要读：签名判据需要它。
+      // 仍读到文件末尾以捕获宿主 I/O 错误，但只保留签名所需的字节。
       const bool over_budget = pixel_budget_.exceeded();
-      const std::string png = read(child_path, "png", "dependency", !over_budget);
+      const std::string png = read(child_path, "png", "dependency", over_budget);
       if (!has_png_signature(png)) {
         fail_chained(codes::k009, "asset 声明为 png，但实际字节不是 PNG: " + child_path);
       }
@@ -647,9 +652,9 @@ class Session {
   }
 
   std::string read(const std::string& logical_path, const std::string& kind,
-                   const std::string& role, bool record = true) {
-    // 按值接住结果会**再复制一整份文件缓冲**（PNG 可达数十 MiB），而这里只取它的字节。
-    ResolveResult result = resolver_.resolve(logical_path, kind);
+                   const std::string& role, bool diagnostic_png = false) {
+    ResolveResult result = diagnostic_png ? resolver_.resolve_png_for_diagnostics(logical_path)
+                                          : resolver_.resolve(logical_path, kind);
     if (result.status == ResolveStatus::kOk) {
       // 声明的 kind 与实际字节不符（声明 pxl、实际是 PNG）：§11.1 的 PXL009 先于大小边界。
       if (result.too_large) {
@@ -666,7 +671,7 @@ class Session {
       }
       // 预算已超时这一次必然不会被写入清单（紧接着就抛 PXL011），摘要就是白算：
       // 一个数十 MiB 的 PNG 只为了一个立刻被丢弃的 SHA-256 也要整份散列一遍。
-      if (record) record_file(role, kind, logical_path, result.bytes);
+      if (!diagnostic_png) record_file(role, kind, logical_path, result.bytes);
       return std::move(result.bytes);
     }
     if (result.status == ResolveStatus::kMissing) {
