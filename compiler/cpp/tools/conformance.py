@@ -13,6 +13,7 @@ With expected.dependencies.tsv present the --deps output must match byte for byt
 PNG decoding uses the reference decoder so the gate never trusts the code under test.
 """
 import argparse
+import csv
 import hashlib
 import zlib
 import concurrent.futures
@@ -272,6 +273,8 @@ def cases(suites):
             dirnames.sort()
             case_dir = Path(dirpath)
             names = set(filenames)
+            if "manifest.tsv" in names:
+                out.append((suite, case_dir, "batch"))
             if not (names & (set(DOCUMENT_NAMES) | {"input.png", "expected.error"})):
                 continue
             out.append((suite, case_dir, classify(case_dir)))
@@ -505,6 +508,18 @@ def main():
             local = Report()
             name = suite + "/" + case_dir.name
             try:
+                if mode == "batch":
+                    with (case_dir / "manifest.tsv").open(encoding="utf-8", newline="") as source:
+                        rows = csv.DictReader(source, delimiter="\t")
+                        if not rows.fieldnames or "member" not in rows.fieldnames:
+                            raise ValueError("batch manifest is missing its member column")
+                        listed = [row.get("member") or "" for row in rows]
+                    actual = [path.name for path in (case_dir / "members").iterdir() if path.is_dir()]
+                    if sorted(listed) != sorted(actual):
+                        local.fail(name, "manifest.tsv does not match the member directories")
+                    else:
+                        local.pass_()
+                    return local
                 if not (case_dir / "expected.error").exists() and (case_dir / "input.png").is_file():
                     if not check_png_decode(probe, case_dir, name, local):
                         return local

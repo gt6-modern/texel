@@ -275,6 +275,7 @@ PngHeader read_png_header(const std::string& bytes) {
   // 都齐全的 IHDR 是"长度非法"，不是"被截断"。按 13 判会把后者说成前者，而完整解码路径
   // 对同一份字节报的正是长度错。
   const std::uint32_t declared = uint32_at(bytes, 8);
+  if (declared > 0x7FFFFFFFu) fail_png("chunk 长度最高位为 1");
   // 用"剩余字节"比较，不用 `start + declared + 4`：declared 是 uint32，最大到 4 GiB，
   // 而在 32 位 size_t 上这个加法会回绕成一个小值，把明显截断的输入判成完整。
   // 余量只做一次 size_t 减法（bytes.size() >= ihdr_start 这里恒成立）。

@@ -274,6 +274,16 @@ void test_png_asset_structure_invalid() {
   check(!out.ok && out.code == "PXL006", "png: 有签名但结构非法是 PXL006");
   check(has_chain(out.detail, "entry.pxl -> art/tile.png"),
         "png: 解码失败的链收口到 png 资产，而不是入口");
+
+  broken.assign(signature, sizeof(signature));
+  broken.append("\x80\0\0\0IHDR\0\0\0\0", 12);
+  const Outcome oversized = run(Files{{"entry.pxl", entry}, {"art/tile.png", broken}});
+  check(oversized.code == "PXL006" && oversized.detail.find("chunk 长度最高位为 1") != std::string::npos,
+        "png: an out-of-range IHDR length precedes the remaining-bytes check");
+  broken[8] = '\x7f';
+  const Outcome truncated = run(Files{{"entry.pxl", entry}, {"art/tile.png", broken}});
+  check(truncated.code == "PXL006" && truncated.detail.find("IHDR 被截断") != std::string::npos,
+        "png: an in-range IHDR length can still be truncated");
 }
 
 // ---------------------------------------------------------------- 参数与转发
@@ -359,7 +369,24 @@ void test_entry_path_normalization() {
   const Outcome out = run(files, "unused/../entry.pxl");
   check(out.ok && out.compiled.dependencies.at(0).logical_path == "entry.pxl",
         "entry: normalize before resolving and recording the manifest");
-  check(run(files, "../entry.pxl").code == "PXL008", "entry: reject escaping the root");
+  class NoReadResolver : public texel::MemoryResolver {
+   public:
+    texel::ResolveResult resolve(const std::string&, const std::string&) const override {
+      check(false, "entry: an invalid path must not reach the resolver");
+      return texel::ResolveResult::ok("");
+    }
+  } resolver;
+  const std::string invalid = "../entry.pxl";
+  const Outcome text = compile_with(resolver, invalid);
+  check(text.code == "PXL008" && has_chain(text.detail, invalid),
+        "entry: reject escaping the root with the original name in the chain");
+  try {
+    texel::session_compile_typed(invalid, resolver, {});
+    check(false, "typed entry: reject escaping the root");
+  } catch (const texel::PxlException& failure) {
+    check(failure.error.code == "PXL008" && has_chain(failure.error.detail, invalid),
+          "typed entry: reject escaping the root with the original name in the chain");
+  }
   check(run(files, "Entry.pxl").code == "PXL008", "entry: reject illegal characters");
 }
 
@@ -517,6 +544,17 @@ void test_node_budget_counts_distinct_bindings() {
   const Outcome png = compile_with(resolver);
   check(png.code == "PXL011" && resolver.diagnostic_reads == 1,
         "nodes: PNGs after the node budget use the signature-only resolver");
+
+  // A different asset alias to the same completed branch should not read its PNG again.
+  entry.ops = boundary_ops.substr(0, boundary_ops.rfind(",{"));
+  entry.assets = boundary_assets.substr(0, boundary_assets.rfind(",\"a"));
+  entry.ops += R"(,{"op":"stamp","asset":"z","x":0,"y":0},{"op":"stamp","asset":"zz","x":0,"y":0}])";
+  entry.assets += R"(,"z":{"kind":"pxl","path":"wrapper.pxl"},"zz":{"kind":"pxl","path":"branch.pxl"}})";
+  resolver.add("entry.pxl", document(entry));
+  resolver.add("wrapper.pxl", branch("branch.pxl"));
+  resolver.diagnostic_reads = 0;
+  check(compile_with(resolver).code == "PXL011" && resolver.diagnostic_reads == 1,
+        "nodes: reuse a successful diagnostic subtree on another reference chain");
 }
 
 }  // namespace

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <string>
 #include <set>
+#include <tuple>
 
 #include "core/bind.h"
 #include "core/doc.h"
@@ -26,6 +27,9 @@ namespace texel {
 // Per original source tree. Binding never changes grid/sprite row contents or ordering.
 struct RowCache {
   std::map<const JsonValue*, std::shared_ptr<const Rows>> rows;
+  std::set<std::pair<std::shared_ptr<const Rows>, int>> grid_tokens_checked;
+  std::set<std::pair<std::shared_ptr<const Rows>, int>> grid_counts_checked;
+  std::set<std::tuple<std::shared_ptr<const Rows>, int, std::int64_t>> grid_slots_checked;
   std::set<int> sprite_tokens_checked;
   std::set<int> sprite_counts_checked;
   std::set<std::pair<int, std::int64_t>> sprite_slots_checked;

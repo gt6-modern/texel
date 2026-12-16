@@ -65,7 +65,7 @@ std::size_t read_count(std::size_t chunk_size, std::size_t limit, std::size_t re
 }
 
 void append_read_bytes(std::string* out, const char* chunk, std::size_t count, bool prefix_only) {
-  if (prefix_only) count = std::min(count, 8 - out->size());
+  if (prefix_only) count = std::min<std::size_t>(count, 8 - out->size());
   out->append(chunk, count);
 }
 

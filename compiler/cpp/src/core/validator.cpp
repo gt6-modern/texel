@@ -867,7 +867,13 @@ void phase_tokens(syntax::Skeleton& doc, int token_width_value, RowCache* cache)
   }
   for (const syntax::RawLayer& layer : doc.layers) {
     for (const syntax::RawOp& op : layer.ops) {
-      if (op.kind == "grid") check_token_rows(*op.rows, token_width_value, "grid op");
+      if (op.kind == "grid") {
+        const auto key = std::make_pair(op.rows, token_width_value);
+        if (cache == nullptr || cache->grid_tokens_checked.count(key) == 0) {
+          check_token_rows(*op.rows, token_width_value, "grid op");
+          if (cache != nullptr) cache->grid_tokens_checked.insert(key);
+        }
+      }
     }
   }
 }
@@ -1090,7 +1096,13 @@ void phase_numbers(syntax::Skeleton& doc, int token_width_value, RowCache* cache
     for (syntax::RawOp& op : layer.ops) {
       if (!is_known_op(op.kind)) continue;
       phase_op_numbers(op);
-      if (op.kind == "grid") check_token_count(*op.rows, token_width_value, "grid op");
+      if (op.kind == "grid") {
+        const auto key = std::make_pair(op.rows, token_width_value);
+        if (cache == nullptr || cache->grid_counts_checked.count(key) == 0) {
+          check_token_count(*op.rows, token_width_value, "grid op");
+          if (cache != nullptr) cache->grid_counts_checked.insert(key);
+        }
+      }
       if (op.kind == "stamp" && op.value->member("sprite") != nullptr) {
         const auto lookup = sprite_lookup.try_emplace(&op.sprite.get());
         if (lookup.second) {
@@ -1183,7 +1195,11 @@ void phase_references(syntax::Skeleton& doc, int token_width_value, RowCache* ca
     for (syntax::RawOp& op : layer.ops) {
       if (op.kind == "grid") {
         // grid 的 slot 全来自 token 解码，没有数值 slot 参数。
-        check_row_slots(*op.rows, token_width_value, palette_size, "grid op");
+        const auto key = std::make_tuple(op.rows, token_width_value, palette_size);
+        if (cache == nullptr || cache->grid_slots_checked.count(key) == 0) {
+          check_row_slots(*op.rows, token_width_value, palette_size, "grid op");
+          if (cache != nullptr) cache->grid_slots_checked.insert(key);
+        }
       } else if (op.kind == "erase") {
         // erase 没有 slot 参数，隐含写 slot 0（§5.7）。
       } else if (op.kind == "stamp") {

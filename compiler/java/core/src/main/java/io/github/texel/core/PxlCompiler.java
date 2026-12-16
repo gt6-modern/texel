@@ -720,7 +720,7 @@ public final class PxlCompiler {
          *   <li><b>有签名但结构非法</b>——v0 §8.5 的任何一条：{@code PXL006}（与 Importer 同一 decoder）。</li>
          * </ul>
          *
-         * <p>像素数在读到 IHDR 时计入；超限后，后续 PNG 只检查签名，不再解析结构（§11.2）。
+         * <p>像素数在读到 IHDR 时计入；任一会话预算超限后，后续 PNG 只检查签名，不再解析结构（§11.2）。
          * 预算错误仍在相位 B（R4）报告，依赖缺失和类型不符（PXL009）依旧优先。
          */
         private Ref loadPng(String childPath) throws PxlFormatException {
@@ -730,7 +730,8 @@ public final class PxlCompiler {
                     // §11.1：PXL009 含「声明类型与实际资源不符」。链由外层 withChain 补。
                     throw fail(Codes.PXL009, "asset 声明为 png，但实际字节不是 PNG: " + childPath);
                 }
-                if (pixelBudget.exceeded()) {
+                if (nodeBudget.exceeded() || fileBudget.exceeded() || byteBudget.exceeded()
+                        || pixelBudget.exceeded() || rasterBudget.exceeded()) {
                     return new Ref(null, null, 0, 0);
                 }
                 PngReader.Header header = PngReader.readHeader(png);

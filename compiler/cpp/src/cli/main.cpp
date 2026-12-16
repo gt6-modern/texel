@@ -226,6 +226,17 @@ class PublishDirectory {
     return pinned_ / leaf;
   }
 
+  // Use for diagnostics only; filesystem operations stay on the pinned target.
+  std::filesystem::path display_directory() const {
+#ifdef _WIN32
+    return pinned_;
+#else
+    std::error_code code;
+    auto path = std::filesystem::read_symlink(pinned_, code);
+    return code ? std::filesystem::path() : path;
+#endif
+  }
+
   bool verify(std::string* failure) const {
 #ifdef _WIN32
     const HANDLE current = open_dir(original_, false);
@@ -591,6 +602,19 @@ bool is_symlink_loop(const std::error_code& code) {
   return code == std::errc::too_many_symbolic_link_levels;
 }
 
+int check_pinned_source(const std::filesystem::path& target, const std::string& requested,
+                        const char* label, const texel::FileResolver::ReadSources& sources) {
+  const std::string wanted = comparable(target);
+  for (const auto& [logical, physical] : sources) {
+    std::error_code code;
+    if (comparable_spelling(physical) == wanted
+        || std::filesystem::equivalent(target, physical, code)) {
+      return usage(std::string("CLI002: ") + label + "与源文件相同: " + requested + "（" + logical + "）");
+    }
+  }
+  return 0;
+}
+
 // Keep the original target diagnostics, including symlinks to regular files.
 int check_output_target(const std::filesystem::path& target, const char* label) {
   std::error_code code;
@@ -642,7 +666,7 @@ class StagedGuard {
 bool commit_staged(std::vector<Staged>& staged, const PublishDirectory& out_dir,
                    const PublishDirectory& deps_dir, std::string* failure) {
   std::error_code code;
-  auto rollback = [&staged, failure](const std::filesystem::path& target, const char* detail) {
+  auto rollback = [&staged, &out_dir, &deps_dir, failure](const std::filesystem::path& target, const char* detail) {
     // **先恢复、再拼诊断**：拼字符串要分配内存，若在这里抛 bad_alloc，恢复循环一次都不会
     // 执行——旧产物就永远留在备份路径上，而命令只报一个"内存不足"。恢复阶段只用索引记录
     // 失败位置（不分配），消息在最后一次性构造，构造失败就退化成静态文本。
@@ -664,8 +688,14 @@ bool commit_staged(std::vector<Staged>& staged, const PublishDirectory& out_dir,
     try {
       message = target.string() + ": " + detail;
       if (first_restore_failure < staged.size()) {
-        message += "；无法恢复 " + staged[first_restore_failure].target.string() + "，备份保留在 "
-            + staged[first_restore_failure].backup.string();
+        const auto& item = staged[first_restore_failure];
+        const auto directory = (first_restore_failure == 0 ? out_dir : deps_dir).display_directory();
+        message += "；无法恢复 " + item.target.filename().string();
+        if (!directory.empty()) {
+          message += "，备份保留在 " + (directory / item.backup.filename()).string();
+        } else {
+          message += "，无法获取备份目录；备份文件名为 " + item.backup.filename().string();
+        }
       }
       if (first_remove_failure < staged.size()) {
         message += "；无法移除新目标 " + staged[first_remove_failure].target.string();
@@ -826,7 +856,8 @@ bool write_file_atomically(const PublishDirectory& directory, const std::filesys
   return true;
 }
 
-int publish_manifest(const std::string& deps, const std::string& manifest, std::string* failure) {
+int publish_manifest(const std::string& deps, const std::string& manifest,
+                     const texel::FileResolver::ReadSources& sources, std::string* failure) {
   if (deps.empty()) {
     return 0;
   }
@@ -844,6 +875,7 @@ int publish_manifest(const std::string& deps, const std::string& manifest, std::
   PublishLock lock;
   if (!lock.acquire(lock_path(target), failure)) return io_failure("CLI003", *failure);
   if (const int result = check_output_target(target, "--deps 路径"); result != 0) return result;
+  if (const int result = check_pinned_source(target, deps, "--deps 路径", sources); result != 0) return result;
   if (!write_file_atomically(directory, target, manifest, failure)) {
     return io_failure("CLI003", *failure);
   }
@@ -1033,7 +1065,7 @@ int run_main(int argc, char** argv) {
   }
   if (options.mode == "check") {
     // check 不产出 PNG，清单就是它唯一的产物（集成层靠 check --deps 收集依赖）。
-    return publish_manifest(options.deps, manifest, &failure);
+    return publish_manifest(options.deps, manifest, sources, &failure);
   }
   // PNG 与清单**一组提交**：先各自 stage，再一起 commit。分开做的话，清单写失败会在
   // 磁盘上留下「新 PNG + 旧清单」，而调用方只看到一个退出码 4。
@@ -1083,6 +1115,10 @@ int run_main(int argc, char** argv) {
   if (writes_manifest) {
     if (const int result = check_output_target(deps_target, "--deps 路径"); result != 0) return result;
   }
+  if (const int result = check_pinned_source(out_target, options.out, "输出路径", sources); result != 0) return result;
+  if (writes_manifest) {
+    if (const int result = check_pinned_source(deps_target, options.deps, "--deps 路径", sources); result != 0) return result;
+  }
   if (!writes_manifest) {
     if (!out_dir.verify(&failure)) return io_failure("CLI003", failure);
     // 只有一个 PNG：一次原子替换即可。双阶段提交会先把旧 PNG 挪到备份再装新的，
@@ -1094,13 +1130,13 @@ int run_main(int argc, char** argv) {
     all_committed = true;
     // 单文件路径不等于没有清单：--deps - 要把清单写到 stdout（writes_manifest 为 false
     // 只表示「不写清单文件」）。漏掉这一句会让命令返回 0 却什么都不输出。
-    return publish_manifest(options.deps, manifest, &failure);
+    return publish_manifest(options.deps, manifest, sources, &failure);
   }
   if (!commit_staged(staged, out_dir, deps_dir, &failure)) {
     return io_failure("CLI003", failure);
   }
   all_committed = true;
-  return options.deps == "-" ? publish_manifest(options.deps, manifest, &failure) : 0;
+  return options.deps == "-" ? publish_manifest(options.deps, manifest, sources, &failure) : 0;
 }
 
 int main(int argc, char** argv) {

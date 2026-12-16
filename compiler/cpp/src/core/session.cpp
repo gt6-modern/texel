@@ -208,6 +208,7 @@ struct Node {
   std::set<const Node*> children;
   // 这棵子树的高度（自身算 1）。
   int height = 1;
+  bool summary_complete = true;
 
   std::string path;
   Doc doc;
@@ -218,6 +219,16 @@ struct Node {
 
 // Preserve JSON kind and spelling; TextRef shares the raw lexeme with the source.
 using RawBindingsKey = std::vector<std::tuple<std::string, JsonKind, bool, TextRef>>;
+
+struct DiagnosticSubtree {
+  std::set<std::string> paths;
+  int height;
+};
+
+struct DiagnosticDocument {
+  ParamPhase origins;
+  std::map<RawBindingsKey, DiagnosticSubtree> bindings;
+};
 
 struct ParsedDocument {
   std::shared_ptr<const JsonValue> tree;
@@ -245,7 +256,8 @@ class Session {
   Node* load_graph(const std::string& logical_path, bool entry,
                    const std::map<std::string, std::string>& bindings,
                    const std::map<std::string, JsonValue>& typed_bindings,
-                   const std::map<std::string, std::string>* source_kinds) {
+                   const std::map<std::string, std::string>* source_kinds,
+                   Node* parent = nullptr) {
     if (static_cast<int>(stack_.size()) >= kMaxDepth) {
       // 印**实际进到第几篇**（= 祖先数 + 1）：只写「超过 64」会让 66 层与 65 层报同一句话。
       const int entering = static_cast<int>(stack_.size()) + 1;
@@ -280,7 +292,7 @@ class Session {
     stack_.push_back(logical_path);
     Node* node = nullptr;
     try {
-      node = load_node(logical_path, entry, bindings, typed_bindings, source_kinds);
+      node = load_node(logical_path, entry, bindings, typed_bindings, source_kinds, parent);
     } catch (ChainedError& failure) {
       ChainedError wrapped = with_chain(std::move(failure), chain(logical_path));
       stack_.pop_back();
@@ -297,6 +309,11 @@ class Session {
   }
 
   // 相位 B：依赖图固定之后才判，按 §11.2 R4 的表内顺序（阶乘方式固定，不依赖哈希序）。
+  bool budgets_exceeded() const {
+    return node_budget_.exceeded() || file_budget_.exceeded() || byte_budget_.exceeded()
+        || pixel_budget_.exceeded() || raster_budget_.exceeded();
+  }
+
   void check_budgets() {
     check(node_budget_);
     check(file_budget_);
@@ -377,10 +394,53 @@ class Session {
 
   std::string chain(const std::string& failing) const { return chain_of(stack_, failing); }
 
+  bool reusable(const std::set<std::string>& paths, int height) const {
+    if (static_cast<int>(stack_.size()) + height - 1 > kMaxDepth) return false;
+    for (std::size_t index = 0; index + 1 < stack_.size(); ++index) {
+      if (paths.count(stack_[index]) != 0) return false;
+    }
+    return true;
+  }
+
+  static void merge_subtree(Node* parent, const std::set<std::string>& paths, int height,
+                            bool complete = true) {
+    if (parent == nullptr || !parent->summary_complete) return;
+    if (complete) {
+      parent->subtree.insert(paths.begin(), paths.end());
+      parent->height = (std::max)(parent->height, height + 1);
+    }
+    if (!complete || parent->subtree.size() > kMaxFiles) {
+      // A wide diagnostic walk still checks every dependency, but its
+      // incomplete aggregate cannot be used on another reference chain.
+      parent->summary_complete = false;
+      parent->subtree.clear();
+    }
+  }
+
   Node* load_node(const std::string& logical_path, bool entry,
                   const std::map<std::string, std::string>& bindings,
                   const std::map<std::string, JsonValue>& typed_bindings,
-                  const std::map<std::string, std::string>* source_kinds) {
+                  const std::map<std::string, std::string>* source_kinds, Node* parent) {
+    const bool typed = !entry || typed_entry_;
+    RawBindingsKey raw_key;
+    if (typed) {
+      raw_key.reserve(typed_bindings.size());
+      for (const auto& binding : typed_bindings) {
+        const JsonValue& value = binding.second;
+        raw_key.emplace_back(binding.first, value.kind, value.truth, value.text);
+      }
+      const auto diagnostic = diagnostics_.find(logical_path);
+      if (diagnostic != diagnostics_.end()) {
+        const auto hit = diagnostic->second.bindings.find(raw_key);
+        if (hit != diagnostic->second.bindings.end() && reusable(hit->second.paths, hit->second.height)) {
+          if (source_kinds != nullptr) {
+            check_forwarded_origins(diagnostic->second.origins, typed_bindings, *source_kinds);
+          }
+          merge_subtree(parent, hit->second.paths, hit->second.height);
+          return nullptr;
+        }
+      }
+    }
     // 节点数和累计字节均在预算内才缓存新解析树，超限后仅用于当前节点的诊断。
     ParsedDocument temporary;
     const auto found = parsed_docs_.find(logical_path);
@@ -421,15 +481,8 @@ class Session {
     }
     if (!parsed->params) parsed->params.emplace(validate_param_phase(root));
     const ParamPhase& params = *parsed->params;
-    const bool typed = !entry || typed_entry_;
     std::string node_key;
     if (typed) {
-      RawBindingsKey raw_key;
-      raw_key.reserve(typed_bindings.size());
-      for (const auto& binding : typed_bindings) {
-        const JsonValue& value = binding.second;
-        raw_key.emplace_back(binding.first, value.kind, value.truth, value.text);
-      }
       const auto raw_match = parsed->binding_keys.find(raw_key);
       if (raw_match != parsed->binding_keys.end()) {
         if (source_kinds != nullptr) {
@@ -441,7 +494,7 @@ class Session {
         node_key = logical_path + "|" + sha256_hex(
             canonical_bindings_key(canonical_of(root, typed_bindings)));
         if (parsed != &temporary) {
-          parsed->binding_keys.emplace(std::move(raw_key), node_key);
+          parsed->binding_keys.emplace(raw_key, node_key);
         }
       }
     } else {
@@ -451,19 +504,8 @@ class Session {
     }
     Node* cached = find_node(node_key);
     // 缓存子树可能把引用链推过深度上限时**不使用缓存**：聚合量表示不了「哪一次访问」。
-    if (cached != nullptr && static_cast<int>(stack_.size()) + cached->height - 1 > kMaxDepth) {
-      cached = nullptr;
-    }
-    if (cached != nullptr) {
-      // 子树里出现当前祖先 = 这里可能形成环。此时也不用缓存：重新走一遍即冷语义。
-      for (std::size_t index = 0; index + 1 < stack_.size(); ++index) {
-        if (cached->subtree.count(stack_[index]) != 0) {
-          cached = nullptr;
-          break;
-        }
-      }
-    }
-    if (cached != nullptr) return cached;
+    // A possible cycle or depth error must follow the original DFS order.
+    if (cached != nullptr && reusable(cached->subtree, cached->height)) return cached;
 
     // 只有真正要新建节点时才构建并校验具体文档。
     Doc doc = typed
@@ -473,15 +515,36 @@ class Session {
 
     const auto forwarded = source_kind_table(root);
     // 不让诊断用的原始树随依赖递归留在栈上。
-    temporary = ParsedDocument{};
     if (!node_budget_.exceeded()) node_budget_.add(1, logical_path, stack_);
     if (node_budget_.exceeded()) {
-      // §11.2: keep walking for dependency, cycle and depth errors, but retain
-      // no more render nodes. The temporary state is bounded by DFS depth.
+      // Keep only the declaration types needed to check forwarding on a cache hit.
+      ParamPhase origins;
+      const bool can_cache = typed && diagnostic_paths_ < kMaxFiles;
+      if (can_cache && diagnostics_.count(logical_path) == 0) {
+        for (const auto& [name, decl] : params.declarations) {
+          ParamDecl type;
+          type.type = decl.analyzed.type;
+          origins.declarations.emplace(name, ParamPhase::Decl{std::move(type), nullptr});
+        }
+      }
+      temporary = ParsedDocument{};
       Node transient_node(logical_path, std::move(doc));
+      transient_node.subtree.insert(logical_path);
       resolve_assets(&transient_node, forwarded);
+      merge_subtree(parent, transient_node.subtree, transient_node.height,
+                    transient_node.summary_complete);
+      // Bound retained summaries even when the over-budget graph is very wide.
+      if (can_cache && transient_node.summary_complete
+          && transient_node.subtree.size() <= kMaxFiles - diagnostic_paths_) {
+        auto [it, inserted] = diagnostics_.try_emplace(logical_path);
+        if (inserted) it->second.origins = std::move(origins);
+        const auto [summary, added] = it->second.bindings.try_emplace(std::move(raw_key),
+            DiagnosticSubtree{std::move(transient_node.subtree), transient_node.height});
+        if (added) diagnostic_paths_ += summary->second.paths.size();
+      }
       return nullptr;
     }
+    temporary = ParsedDocument{};
 
     std::unique_ptr<Node> created(new Node(logical_path, std::move(doc)));
     Node* node = created.get();
@@ -497,8 +560,10 @@ class Session {
     if (node_budget_.exceeded()) {
       // This node did not finish its render graph; do not reuse it.
       nodes_.erase(node_key);
+      merge_subtree(parent, node->subtree, node->height, node->summary_complete);
       return nullptr;
     }
+    const int token = token_width(node->doc.encoding);
     for (Layer& layer : node->doc.layers) {
       auto& ops = layer.ops;
       const auto end = std::remove_if(ops.begin(), ops.end(), [&](const Op& op) {
@@ -512,6 +577,16 @@ class Session {
           // Only clip the destination; out-of-bounds source pixels write transparency.
           w = op.from_w;
           h = op.from_h;
+        } else if (!op.asset.empty()) {
+          const auto& ref = node->refs.at(op.asset);
+          // A skipped PNG has unknown dimensions and will fail R4.
+          if (ref.width == 0 || ref.height == 0) return false;
+          w = ref.width;
+          h = ref.height;
+        } else if (op.kind == "grid" || (op.kind == "stamp" && op.sprite_data != nullptr)) {
+          const auto& rows = op.kind == "grid" ? *op.rows : *op.sprite_data;
+          w = static_cast<int>(rows.front().size() / token);
+          h = static_cast<int>(rows.size());
         } else {
           return false;
         }
@@ -579,9 +654,9 @@ class Session {
           const std::map<std::string, JsonValue> typed = typed_bindings_of(decl->second.params);
           const auto kinds = forwarded.find(op->asset);
           Node* child = load_graph(child_path, false, std::map<std::string, std::string>(), typed,
-                                   kinds == forwarded.end() ? nullptr : &kinds->second);
+                                   kinds == forwarded.end() ? nullptr : &kinds->second, node);
+          if (child != nullptr) absorb(node, child);
           if (!node_budget_.exceeded()) {
-            absorb(node, child);
             ref.node = child;
             ref.width = child->doc.width;
             ref.height = child->doc.height;
@@ -604,8 +679,7 @@ class Session {
   // 不同绑定下的不同节点，那些必须各自合并。
   static void absorb(Node* node, Node* child) {
     if (!node->children.insert(child).second) return;
-    node->subtree.insert(child->subtree.begin(), child->subtree.end());
-    if (1 + child->height > node->height) node->height = 1 + child->height;
+    merge_subtree(node, child->subtree, child->height);
   }
 
   // 读入并解码一个 PNG 叶节点。两个码的边界（§11.1，两个实现必须同码）：没有签名（含短于
@@ -615,7 +689,7 @@ class Session {
     try {
       // 阶段 B 已超预算时只看签名，这份 PNG 不会进清单（紧接着就抛 PXL011），
       // 仍读到文件末尾以捕获宿主 I/O 错误，但只保留签名所需的字节。
-      const bool over_budget = node_budget_.exceeded() || pixel_budget_.exceeded();
+      const bool over_budget = budgets_exceeded();
       const std::string png = read(child_path, "png", "dependency", over_budget);
       if (!has_png_signature(png)) {
         fail_chained(codes::k009, "asset 声明为 png，但实际字节不是 PNG: " + child_path);
@@ -623,7 +697,7 @@ class Session {
       // 预算已经超了就不再解析**任何**后续 PNG 的结构：否则一个坏 IHDR 的 CRC 会抢在
       // 阶段 B 的 PXL011 之前报出 PXL006，而超预算是更早发生的既成事实。签名检查仍在前，
       // 因为「声明 png 实际不是 PNG」是 §11.1 R2 的类型问题，先于 R4 的预算。
-      if (over_budget) {
+      if (budgets_exceeded()) {
         return Ref();
       }
       const PngHeader header = read_png_header(png);
@@ -760,6 +834,8 @@ class Session {
   // 源位图指针 → 共享副本。一次编译里每个被引用的位图只复制一次。
   // Cache original JSON and static parameter analysis per logical path.
   std::map<std::string, ParsedDocument> parsed_docs_;
+  std::map<std::string, DiagnosticDocument> diagnostics_;
+  std::size_t diagnostic_paths_ = 0;
   std::map<const void*, std::shared_ptr<const std::vector<std::uint8_t>>> pixel_cache_;
   std::vector<std::unique_ptr<Node>> owned_nodes_;
   std::map<std::string, Node*> nodes_;
@@ -775,6 +851,16 @@ class Session {
   bool typed_entry_ = false;
 };
 
+std::string normalize_entry(const std::string& entry) {
+  try {
+    return logical_path_normalize(entry);
+  } catch (const PxlException& failure) {
+    PxlError error = failure.error;
+    error.detail += "（引用链: " + entry + "）";
+    throw PxlException{std::move(error)};
+  }
+}
+
 }  // namespace
 
 Compiled session_compile_typed(const std::string& entry_logical_path,
@@ -785,7 +871,7 @@ Compiled session_compile_typed(const std::string& entry_logical_path,
   Node* root = nullptr;
   std::vector<Dependency> rows;
   try {
-    root = session.load_graph(logical_path_normalize(entry_logical_path), true, std::map<std::string, std::string>(),
+    root = session.load_graph(normalize_entry(entry_logical_path), true, std::map<std::string, std::string>(),
                               bindings, nullptr);
     session.check_budgets();
     session.rasterize(root);
@@ -814,7 +900,7 @@ Compiled session_compile(const std::string& entry_logical_path, const AssetResol
   std::vector<Dependency> rows;
   try {
     // 相位 A：只解析与记账，一个像素都不写。
-    root = session.load_graph(logical_path_normalize(entry_logical_path), true, bindings,
+    root = session.load_graph(normalize_entry(entry_logical_path), true, bindings,
                               std::map<std::string, JsonValue>(), nullptr);
     // 相位 B：R4。依赖图已固定，「依赖缺失」该报的早就报了（§11.2 的 R2 先于 R4）。
     session.check_budgets();
