@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstring>
 #include <cstdio>
+#include <fstream>
 #include <thread>
 #include <cstdlib>
 #include <filesystem>
@@ -692,6 +693,111 @@ bool replace_file(const std::filesystem::path& from, const std::filesystem::path
 }
 #endif
 
+// 为既有目标建一份**保身份**的备份：回滚要还原的是目录项，不只是字节。
+//  - 符号链接：再建一个指向同一目标的链接（回滚时整项改名回去，链接本体原样回来）；
+//  - 普通文件：先试硬链接（同一 inode：别的硬链接名之间的共享关系保持不变，也不必把
+//    旧产物整份抄一遍）；
+//  - 硬链接建不了时，只有能**证明目标没有别的名字**（nlink == 1）才退化成复制。
+// 备份名一律**不覆盖**：create_hard_link / create_symlink 在名字已存在时直接失败（重试新名），
+// 复制则写进 create_exclusive 独占创建的新文件并直接写它的句柄——没有「先建占位、删掉、
+// 再按名字重开」的窗口，同目录写者无法把备份换成符号链接把旧字节倒进别人的文件。
+// 任何半成品都在本函数内删除，失败的复制不会在目录里留下没人跟踪的 .texel-bak.*。
+bool make_backup(const std::filesystem::path& target, std::filesystem::path* backup_out,
+                 std::string* why) {
+  std::error_code status_error;
+  const auto status = std::filesystem::symlink_status(target, status_error);
+  if (status_error) {
+    *why = target.string() + ": 无法查看目标类型: " + status_error.message();
+    return false;
+  }
+  const bool link_target = std::filesystem::is_symlink(status);
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    const std::filesystem::path candidate =
+        target.parent_path() / (".texel-bak." + unique_suffix());
+    std::error_code link_error;
+    if (link_target) {
+      std::error_code read_error;
+      const auto link = std::filesystem::read_symlink(target, read_error);
+      if (read_error) {
+        *why = target.string() + ": 无法读取符号链接目标: " + read_error.message();
+        return false;
+      }
+      std::filesystem::create_symlink(link, candidate, link_error);
+    } else {
+      std::filesystem::create_hard_link(target, candidate, link_error);
+    }
+    if (!link_error) {
+      *backup_out = candidate;
+      return true;
+    }
+    if (link_error == std::errc::file_exists) continue;
+    if (link_target) {
+      *why = target.string() + ": 无法为符号链接产物建立备份: " + link_error.message();
+      return false;
+    }
+    // 硬链接不可用（或这卷不支持）：只有能证明目标没有别的名字时才允许复制。
+    std::error_code count_error;
+    const auto links = std::filesystem::hard_link_count(target, count_error);
+    if (count_error || links != 1) {
+      *why = target.string() + ": 无法为与其它名字共享 inode 的产物建立保身份备份: "
+             + link_error.message();
+      return false;
+    }
+    std::FILE* out = nullptr;
+    std::filesystem::path partial;
+    for (int copy_attempt = 0; copy_attempt < 8 && out == nullptr; ++copy_attempt) {
+      std::filesystem::path candidate_copy =
+          target.parent_path() / (".texel-bak." + unique_suffix());
+      if (create_exclusive(candidate_copy, &out)) {
+        partial = candidate_copy;
+        break;
+      }
+    }
+    if (out == nullptr) {
+      *why = target.string() + ": 备份文件名连续冲突";
+      return false;
+    }
+    bool ok = true;
+    try {
+      std::ifstream in(target, std::ios::binary);
+      if (!in.is_open()) {
+        ok = false;
+      } else {
+        char buffer[65536];
+        for (;;) {
+          in.read(buffer, sizeof(buffer));
+          const std::streamsize got = in.gcount();
+          if (got > 0
+              && std::fwrite(buffer, 1, static_cast<std::size_t>(got), out)
+                     != static_cast<std::size_t>(got)) {
+            ok = false;
+            break;
+          }
+          if (in.eof()) break;
+          if (!in) {
+            ok = false;
+            break;
+          }
+        }
+      }
+    } catch (...) {
+      ok = false;
+    }
+    const bool flushed = std::fflush(out) == 0;
+    const bool closed = std::fclose(out) == 0;
+    if (!ok || !flushed || !closed) {
+      std::error_code ignored;
+      std::filesystem::remove(partial, ignored);
+      *why = target.string() + ": 备份复制失败";
+      return false;
+    }
+    *backup_out = partial;
+    return true;
+  }
+  *why = target.string() + ": 备份文件名连续冲突";
+  return false;
+}
+
 // 提交一组 staged 文件：先把已有目标挪到备份，再逐个换上；中途失败全部回滚。
 bool commit_staged(std::vector<Staged>& staged, const PublishDirectory& out_dir,
                    const PublishDirectory& deps_dir, std::string* failure) {
@@ -706,8 +812,10 @@ bool commit_staged(std::vector<Staged>& staged, const PublishDirectory& out_dir,
       const Staged& item = staged[index];
       std::error_code cleanup;
       if (item.committed && item.had_target) {
-        std::filesystem::rename(item.backup, item.target, cleanup);
-        if (cleanup && first_restore_failure == staged.size()) first_restore_failure = index;
+        std::string why;
+        if (!replace_file(item.backup, item.target, &why)) {
+          if (first_restore_failure == staged.size()) first_restore_failure = index;
+        }
       } else if (item.committed) {
         std::filesystem::remove(item.target, cleanup);
         if (cleanup && first_remove_failure == staged.size()) first_remove_failure = index;
@@ -739,28 +847,6 @@ bool commit_staged(std::vector<Staged>& staged, const PublishDirectory& out_dir,
     *failure = std::move(message);  // 移动赋值不分配，不会再抛
     return false;
   };
-  // 备份路径**先全部算好**再动任何目标：拼接这些字符串要分配内存，若在第一个目标已经
-  // 被移走之后才抛 bad_alloc，就再没有任何代码能把它们恢复原位（旧实现正是如此）。
-  // 名字还要**独占预留**：上次运行留下的同名备份（操作系统复用 PID 后 unique_suffix 会
-  // 撞上）不能被随后的 rename 覆盖掉——那是唯一一份还能恢复的文件。预留成功后立刻删掉
-  // 占位，紧接着 rename 进来；名字在预留时已被证明空闲，且含 pid+计数器，窗口极小。
-  for (Staged& item : staged) {
-    bool reserved = false;
-    for (int attempt = 0; attempt < 8 && !reserved; ++attempt) {
-      item.backup = item.target.parent_path() / (".texel-bak." + unique_suffix());
-      std::FILE* probe = nullptr;
-      if (!create_exclusive(item.backup, &probe)) {
-        continue;
-      }
-      std::fclose(probe);
-      std::error_code ignore;
-      std::filesystem::remove(item.backup, ignore);
-      reserved = true;
-    }
-    if (!reserved) {
-      return rollback(item.target, "无法预留备份文件名");
-    }
-  }
   if (!out_dir.verify(failure) || !deps_dir.verify(failure)) return false;
   const std::filesystem::path* current = nullptr;
   try {
@@ -771,12 +857,10 @@ bool commit_staged(std::vector<Staged>& staged, const PublishDirectory& out_dir,
         return rollback(item.target, "无法检查旧目标");
       }
       if (std::filesystem::exists(status)) {
-        // 旧目标**留在原处**直到被原子替换：把它挪走会让读侧在两次 rename 之间看不到
-        // 文件（进程此时退出，旧文件只剩备份路径）。复制一份到备份即可回滚，目标路径始终存在。
-        std::filesystem::copy_file(item.target, item.backup,
-                                   std::filesystem::copy_options::overwrite_existing, code);
-        if (code) {
-          return rollback(item.target, "无法备份旧目标");
+        // 旧目标**留在原处**直到被原子替换，备份保留目录项身份（链接/硬链接），见 make_backup。
+        std::string why;
+        if (!make_backup(item.target, &item.backup, &why)) {
+          return rollback(item.target, why.c_str());
         }
         item.had_target = true;
       }
