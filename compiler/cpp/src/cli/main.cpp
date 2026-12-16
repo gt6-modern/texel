@@ -693,7 +693,41 @@ bool replace_file(const std::filesystem::path& from, const std::filesystem::path
 }
 #endif
 
+// 回滚专用的无分配替换：bad_alloc 处理路径里再分配一次就会把恢复本身打断。
+// path::c_str() 直接给出原生字符串（Windows 上是 const wchar_t*），不构造新串。
+bool replace_file_noexcept(const std::filesystem::path& from,
+                           const std::filesystem::path& to) noexcept {
+#ifdef _WIN32
+  return MoveFileExW(from.c_str(), to.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+  return ::rename(from.c_str(), to.c_str()) == 0;
+#endif
+}
+
 // 为既有目标建一份**保身份**的备份：回滚要还原的是目录项，不只是字节。
+#ifdef _WIN32
+// MSVC 的 std::filesystem::create_symlink 不传 SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE，
+// 于是在开启了开发者模式的非管理员账户上也会 ERROR_PRIVILEGE_NOT_HELD。备份符号链接产物
+// 必须和仓库夹具一样显式带上该标志，否则更新一个已存在的链接输出会被权限卡住。
+std::error_code make_symlink_backup(const std::filesystem::path& link_text,
+                                    const std::filesystem::path& link,
+                                    bool directory_target) {
+  DWORD flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+  if (directory_target) flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
+  if (CreateSymbolicLinkW(link.c_str(), link_text.c_str(), flags) != 0) return {};
+  return std::error_code(static_cast<int>(GetLastError()), std::system_category());
+}
+#else
+std::error_code make_symlink_backup(const std::filesystem::path& link_text,
+                                    const std::filesystem::path& link,
+                                    bool /*directory_target*/) {
+  std::error_code out;
+  std::filesystem::create_symlink(link_text, link, out);
+  return out;
+}
+#endif
+
 //  - 符号链接：再建一个指向同一目标的链接（回滚时整项改名回去，链接本体原样回来）；
 //  - 普通文件：先试硬链接（同一 inode：别的硬链接名之间的共享关系保持不变，也不必把
 //    旧产物整份抄一遍）；
@@ -712,7 +746,7 @@ bool make_backup(const std::filesystem::path& target, std::filesystem::path* bac
   }
   const bool link_target = std::filesystem::is_symlink(status);
   for (int attempt = 0; attempt < 8; ++attempt) {
-    const std::filesystem::path candidate =
+    std::filesystem::path candidate =
         target.parent_path() / (".texel-bak." + unique_suffix());
     std::error_code link_error;
     if (link_target) {
@@ -722,12 +756,16 @@ bool make_backup(const std::filesystem::path& target, std::filesystem::path* bac
         *why = target.string() + ": 无法读取符号链接目标: " + read_error.message();
         return false;
       }
-      std::filesystem::create_symlink(link, candidate, link_error);
+      std::error_code type_error;
+      const bool directory_target =
+          std::filesystem::is_directory(std::filesystem::status(target, type_error));
+      link_error = make_symlink_backup(link, candidate, directory_target);
     } else {
       std::filesystem::create_hard_link(target, candidate, link_error);
     }
     if (!link_error) {
-      *backup_out = candidate;
+      // swap 不分配：登记之后即使后续分配失败，备份也在册可删。
+      backup_out->swap(candidate);
       return true;
     }
     if (link_error == std::errc::file_exists) continue;
@@ -749,7 +787,8 @@ bool make_backup(const std::filesystem::path& target, std::filesystem::path* bac
       std::filesystem::path candidate_copy =
           target.parent_path() / (".texel-bak." + unique_suffix());
       if (create_exclusive(candidate_copy, &out)) {
-        partial = candidate_copy;
+        // swap 不分配：登记之后这个半成品就在册，后续任何抛出都由 guard 清掉。
+        partial.swap(candidate_copy);
         break;
       }
     }
@@ -757,6 +796,21 @@ bool make_backup(const std::filesystem::path& target, std::filesystem::path* bac
       *why = target.string() + ": 备份文件名连续冲突";
       return false;
     }
+    // 句柄与半成品都挂在 guard 名下：复制期间任何抛出（含 bad_alloc）都会关闭句柄并删掉半成品。
+    struct CopyGuard {
+      std::FILE** handle;
+      const std::filesystem::path* path;
+      bool armed = true;
+      ~CopyGuard() {
+        if (!armed) return;
+        if (*handle != nullptr) {
+          std::fclose(*handle);
+          *handle = nullptr;
+        }
+        std::error_code ignored;
+        std::filesystem::remove(*path, ignored);
+      }
+    } guard{&out, &partial};
     bool ok = true;
     try {
       std::ifstream in(target, std::ios::binary);
@@ -785,13 +839,13 @@ bool make_backup(const std::filesystem::path& target, std::filesystem::path* bac
     }
     const bool flushed = std::fflush(out) == 0;
     const bool closed = std::fclose(out) == 0;
+    out = nullptr;
     if (!ok || !flushed || !closed) {
-      std::error_code ignored;
-      std::filesystem::remove(partial, ignored);
       *why = target.string() + ": 备份复制失败";
       return false;
     }
-    *backup_out = partial;
+    guard.armed = false;
+    backup_out->swap(partial);
     return true;
   }
   *why = target.string() + ": 备份文件名连续冲突";
@@ -812,8 +866,7 @@ bool commit_staged(std::vector<Staged>& staged, const PublishDirectory& out_dir,
       const Staged& item = staged[index];
       std::error_code cleanup;
       if (item.committed && item.had_target) {
-        std::string why;
-        if (!replace_file(item.backup, item.target, &why)) {
+        if (!replace_file_noexcept(item.backup, item.target)) {
           if (first_restore_failure == staged.size()) first_restore_failure = index;
         }
       } else if (item.committed) {
