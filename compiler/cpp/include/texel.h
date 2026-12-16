@@ -8,6 +8,11 @@
  * 所有权：texel_compile / texel_check 成功与失败都返回结果句柄（失败时带状态，取错误码或消息），
  * 必须用 texel_result_free 释放。其余 const char* / 指针都指向句柄内部，句柄释放前有效。
  *
+ * 唯一例外是**结果句柄自身的分配失败**：texel_compile / texel_check 返回 TEXEL_IO_ERROR
+ * 且 `*out_result == NULL`——既没有句柄，也没有任何诊断可读。宿主必须先判 `result != NULL`
+ * 再读错误码或消息；`texel_result_free(NULL)` 是空操作，所以返回后仍可无条件释放，
+ * 各访问器对 NULL 句柄也安全地返回 NULL。
+ *
  * 用法错误（返回 2）的句柄**没有 PXL 错误码**：`texel_result_error_code()` 返回 NULL，
  * 消息仍可通过 `texel_result_error_message()` 读到。所以宿主必须先看返回状态，再决定
  * 是读消息、还是读 PXL 错误码——按顺序无条件读 error_code 会拿到 NULL。

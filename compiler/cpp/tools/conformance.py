@@ -168,6 +168,29 @@ def expected_size(case_name):
     return None
 
 
+def _size_from_document(case_dir):
+    """宽高从入口文档里读（v1/CASES.tsv 没有 size 列，尺寸就写在文档自身）。
+
+    v1 索引的列里根本没有 size，于是 `_size_from_index` 恒返回 None，形状断言对**每一个**
+    v1 正例都被静默跳过。像素摘要看不见转置：4x2 与 2x4 字节数相同，RGBA 字节序列一致时
+    摘要仍然匹配。"""
+    document = document_of(case_dir)
+    if document is None:
+        return None
+    try:
+        parsed = json.loads((case_dir / document).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    width = parsed.get("width")
+    height = parsed.get("height")
+    if (isinstance(width, int) and isinstance(height, int)
+            and not isinstance(width, bool) and not isinstance(height, bool)):
+        return (width, height)
+    return None
+
+
 def _size_from_index(index, case_name):
     if not index.exists():
         return None
@@ -331,7 +354,22 @@ def check_png_case(binary, suite, case_dir, report, tmpdir):
         report.skip(name, "no expected.error code")
         return
     if case_dir.name in PNG_ASSET_TYPE_MISMATCH:
-        report.skip(name, "声明 kind=png 但字节不是 PNG 时按 PXL009 判定（类型不符先于解码）")
+        # 资产入口对坏签名先报 PXL009（声明 png、字节却不是 PNG 的**类型检查**），那不是
+        # 解码器的门禁。规范要求同一个 neg-png-* 也必须在实现自己的 PNG 解码器上跑：用
+        # png_probe 直接喂 input.png，断言解码器本身报 PXL006 且理由匹配 expected.error_detail。
+        probe = str(Path(binary).with_name("png_probe.exe" if os.name == "nt" else "png_probe"))
+        code, _, err = run(probe, ["decode", "input.png"], str(case_dir))
+        if code != 1:
+            report.fail(name, "png_probe decode exit " + str(code) + ", want 1: " + err.strip()[:120])
+            return
+        seen = CODE_PATTERN.search(err)
+        if seen is None or seen.group(0) != want:
+            report.fail(name, "png_probe decode code " + (seen.group(0) if seen else "none")
+                         + ", want " + want + ": " + err.strip()[:120])
+            return
+        if not check_detail(report, name, err, case_dir / "expected.error"):
+            return
+        report.pass_()
         return
     # 必须绝对化：同一个相对路径既做 cwd 又做 --asset-root，子进程切到该目录后会把资产根
     # 解析成「目录/目录」，resolver 拒绝它，这类用例就被报成 CLI001 的假失败。
@@ -351,6 +389,19 @@ def check_png_case(binary, suite, case_dir, report, tmpdir):
                      + ": " + err.strip()[:120])
         return
     if not check_detail(report, name, err, case_dir / "expected.error"):
+        return
+    # §13.2c 的第二个条件：失败时不得留下任何输出文件。用独立路径跑 compile 验证。
+    out_png = (Path(tmpdir) / ("png-" + suite + "-" + case_dir.name + "-neg.png")).resolve()
+    out_deps = out_png.with_suffix(".tsv")
+    out_png.unlink(missing_ok=True)
+    out_deps.unlink(missing_ok=True)
+    ccode, _, cerr = run(binary, ["compile", "entry.pxl", "--asset-root", str(work),
+                                  "-o", str(out_png), "--deps", str(out_deps)], str(work))
+    if ccode != 3:
+        report.fail(name, "compile exit " + str(ccode) + ", want 3: " + cerr.strip()[:120])
+        return
+    if out_png.exists() or out_deps.exists():
+        report.fail(name, "negative case produced an output file")
         return
     report.pass_()
 
@@ -396,6 +447,22 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
                 return
             if not check_detail(report, label, err, case_dir / "expected.error"):
                 return
+            # 规范 §13.2c：负例通过还要求**未产出任何输出文件**。只跑 check 看不到这一点——
+            # 编译器哪怕先写出 PNG 再返回预期错误码，check 也照样通过。用独立输出路径跑一次
+            # compile，失败后确认 PNG 与清单都没有出现。
+            out_png = Path(tmpdir) / (suite + "-" + case_dir.name + "-" + str(target) + "-neg.png")
+            out_deps = Path(tmpdir) / (suite + "-" + case_dir.name + "-" + str(target) + "-neg.tsv")
+            out_png.unlink(missing_ok=True)
+            out_deps.unlink(missing_ok=True)
+            carb = ["compile", document, "--asset-root", root, "-o", str(out_png),
+                    "--deps", str(out_deps)] + bind_args(values)
+            ccode, _, cerr = run(binary, carb, root)
+            if ccode != 3:
+                report.fail(label, "compile exit " + str(ccode) + ", want 3: " + cerr.strip()[:120])
+                return
+            if out_png.exists() or out_deps.exists():
+                report.fail(label, "negative case produced an output file")
+                return
         report.pass_()
         return
 
@@ -433,6 +500,9 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
             report.fail(label, problem)
             return
         size = expected_size(case_dir.name)
+        # v1 索引没有 size 列：回落到入口文档自己的 width/height，别让形状断言静默跳过。
+        if size is None:
+            size = _size_from_document(case_dir)
         if size is not None and (width, height) != size:
             report.fail(label, "size " + str(width) + "x" + str(height) + " != " +
                          str(size[0]) + "x" + str(size[1]))

@@ -55,17 +55,22 @@ std::string escape_line(const std::string& text) {
   std::size_t index = 0;
   while (index < text.size()) {
     const unsigned char lead = static_cast<unsigned char>(text[index]);
-    std::size_t length = 1;
-    if (lead >= 0xF0) {
-      length = 4;
-    } else if (lead >= 0xE0) {
-      length = 3;
-    } else if (lead >= 0xC0) {
+    // 严格按 UTF-8 解：非法字节（孤立延续字节、被截断的序列、过长编码、代理项、超界码点）
+    // 不能原样写进诊断——严格按 UTF-8 读 stderr 的调用方会解码失败。改成 ASCII 转义。
+    std::size_t length = 0;
+    if (lead < 0x80) {
+      length = 1;
+    } else if (lead >= 0xC2 && lead <= 0xDF) {
       length = 2;
+    } else if (lead >= 0xE0 && lead <= 0xEF) {
+      length = 3;
+    } else if (lead >= 0xF0 && lead <= 0xF4) {
+      length = 4;
     }
-    if (length > 1 && index + length <= text.size()) {
-      std::uint32_t code_point = lead & (0x7Fu >> length);
-      bool valid = true;
+    std::uint32_t code_point = 0;
+    bool valid = length > 0 && index + length <= text.size();
+    if (valid) {
+      code_point = length == 1 ? lead : (lead & (0x7Fu >> length));
       for (std::size_t step = 1; step < length; ++step) {
         const unsigned char next = static_cast<unsigned char>(text[index + step]);
         if ((next & 0xC0) != 0x80) {
@@ -74,22 +79,28 @@ std::string escape_line(const std::string& text) {
         }
         code_point = (code_point << 6) | (next & 0x3Fu);
       }
-      if (valid) {
-        if (needs_escape(code_point)) {
-          append_unicode_escape(out, code_point);
-        } else {
-          out.append(text, index, length);
-        }
-        index += length;
-        continue;
+    }
+    if (valid) {
+      // 过长编码、代理项、超过 U+10FFFF 的码点都不是合法的 UTF-8。
+      if ((length == 2 && code_point < 0x80)
+          || (length == 3 && code_point < 0x800)
+          || (length == 4 && code_point < 0x10000)
+          || (code_point >= 0xD800 && code_point <= 0xDFFF)
+          || code_point > 0x10FFFF) {
+        valid = false;
       }
     }
-    if (needs_escape(lead)) {
+    if (!valid) {
       append_unicode_escape(out, lead);
-    } else {
-      out.push_back(static_cast<char>(lead));
+      ++index;
+      continue;
     }
-    ++index;
+    if (needs_escape(code_point)) {
+      append_unicode_escape(out, code_point);
+    } else {
+      out.append(text, index, length);
+    }
+    index += length;
   }
   return out;
 }

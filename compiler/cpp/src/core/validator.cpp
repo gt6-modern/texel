@@ -1312,7 +1312,12 @@ Doc validate_document(std::size_t doc_bytes, const JsonValue& root,
 
   // ---------- 阶段 P：参数声明、参引语法、白名单位置（Extension §11.2 第 3 行） ----------
   // 替换本身要 bindings，留给调用方；白名单位置上的参引原样留在模型里。
-  phase_params(root, doc);
+  // 绑定后的具体文档不再重跑阶段 P：绑定值可以是任意字面量（例如 sprite 名 "$!"），
+  // 在这里重扫会被误判成非法参引而报 PXL012；参考实现此时直接进结构阶段、按非法 sprite
+  // 名报 PXL001。声明数统计仍走 declaration_source（替换前的原树）。
+  if (options.declaration_source == nullptr) {
+    phase_params(root, doc);
+  }
 
   // ---------- 阶段 3：结构、成员集合、类型类别、字面量合法性 ----------
   phase_structure(root, doc, options);

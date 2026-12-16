@@ -255,7 +255,12 @@ class PublishDirectory {
  private:
 #ifdef _WIN32
   static HANDLE open_dir(const std::filesystem::path& path, bool freeze) {
-    const DWORD share = freeze ? FILE_SHARE_READ
+    // 冻结句柄绝不能给 FILE_SHARE_DELETE——那正是阻止目录本身被改名/删除的开关。
+    // 但必须给 FILE_SHARE_WRITE：只读共享的目录句柄会让该目录里**任何文件**的 rename
+    // 都拿到 ERROR_SHARING_VIOLATION(32)，于是发布永远走不到替换那一步（CI 实测：
+    // LISTDIR+READ → 子文件改名失败 32、目录改名也失败 32；LISTDIR+RW → 子文件成功、
+    // 目录仍失败 32）。所以冻结=只挡目录被换，不挡目录内的文件发布。
+    const DWORD share = freeze ? (FILE_SHARE_READ | FILE_SHARE_WRITE)
                                : FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     // Attribute-only access does not enforce sharing. Listing access makes
     // the pinned handles deny conflicting write and delete opens.
@@ -510,7 +515,10 @@ std::string comparable_spelling(const std::filesystem::path& path) {
   // 这里不依赖 std::filesystem::equivalent：两个目标都还不存在时它判不了身份。
   std::string folded;
   folded.reserve(text.size());
-  for (std::size_t index = 0; index < text.size(); ++index) {
+  // 游标只在一个地方前进：每轮恰好走掉一个**字符**的字节数。早先在分支里 `++index`/`index += length`
+  // 之外又让 for 的增量再 +1，于是每轮跳过一个字节——`a1.png` 与 `a2.png` 折叠成同一个串，
+  // 保留名检查也把 `.texel-lock.*` 吞成别的样子。
+  for (std::size_t index = 0; index < text.size();) {
     const unsigned char lead = static_cast<unsigned char>(text[index]);
     std::size_t length = 1;
     if (lead >= 0xF0) {
@@ -520,15 +528,14 @@ std::string comparable_spelling(const std::filesystem::path& path) {
     } else if (lead >= 0xC0) {
       length = 2;
     }
+    if (index + length > text.size()) length = text.size() - index;
     if (length == 1) {
       folded.push_back(static_cast<char>(std::tolower(lead)));
-      ++index;
-      continue;
+    } else {
+      // 非 ASCII：按简单 Unicode 折叠（只处理有大小写对偶的常见区段）。
+      folded += fold_case(text.substr(index, length));
     }
-    // 非 ASCII：按简单 Unicode 折叠（只处理有大小写对偶的常见区段）。
-    std::string unit = text.substr(index, length);
     index += length;
-    folded += fold_case(unit);
   }
   // Win32 会去掉每个路径分量末尾的点与空格。
   std::string trimmed;
@@ -662,6 +669,29 @@ class StagedGuard {
   Staged* staged_;
 };
 
+// 单文件发布用**一次**原子替换，而不是"把旧的挪走再装新的"：后者两次 rename 之间
+// 目标路径是不存在的，读侧会看到文件消失，进程若在中间退出则旧文件只剩备份路径。
+#ifdef _WIN32
+bool replace_file(const std::filesystem::path& from, const std::filesystem::path& to,
+                  std::string* why) {
+  if (MoveFileExW(from.wstring().c_str(), to.wstring().c_str(),
+                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    return true;
+  }
+  *why = "替换失败: GetLastError=" + std::to_string(static_cast<unsigned long>(GetLastError()));
+  return false;
+}
+#else
+bool replace_file(const std::filesystem::path& from, const std::filesystem::path& to,
+                  std::string* why) {
+  if (::rename(from.c_str(), to.c_str()) == 0) {
+    return true;
+  }
+  *why = std::string("替换失败: ") + std::strerror(errno);
+  return false;
+}
+#endif
+
 // 提交一组 staged 文件：先把已有目标挪到备份，再逐个换上；中途失败全部回滚。
 bool commit_staged(std::vector<Staged>& staged, const PublishDirectory& out_dir,
                    const PublishDirectory& deps_dir, std::string* failure) {
@@ -675,12 +705,15 @@ bool commit_staged(std::vector<Staged>& staged, const PublishDirectory& out_dir,
     for (std::size_t index = 0; index < staged.size(); ++index) {
       const Staged& item = staged[index];
       std::error_code cleanup;
-      if (item.had_target) {
+      if (item.committed && item.had_target) {
         std::filesystem::rename(item.backup, item.target, cleanup);
         if (cleanup && first_restore_failure == staged.size()) first_restore_failure = index;
       } else if (item.committed) {
         std::filesystem::remove(item.target, cleanup);
         if (cleanup && first_remove_failure == staged.size()) first_remove_failure = index;
+      } else if (item.had_target) {
+        // 目标还没被替换：旧内容仍在原处，删掉备份副本即可。
+        std::filesystem::remove(item.backup, cleanup);
       }
       discard_staged(item);
     }
@@ -738,7 +771,10 @@ bool commit_staged(std::vector<Staged>& staged, const PublishDirectory& out_dir,
         return rollback(item.target, "无法检查旧目标");
       }
       if (std::filesystem::exists(status)) {
-        std::filesystem::rename(item.target, item.backup, code);
+        // 旧目标**留在原处**直到被原子替换：把它挪走会让读侧在两次 rename 之间看不到
+        // 文件（进程此时退出，旧文件只剩备份路径）。复制一份到备份即可回滚，目标路径始终存在。
+        std::filesystem::copy_file(item.target, item.backup,
+                                   std::filesystem::copy_options::overwrite_existing, code);
         if (code) {
           return rollback(item.target, "无法备份旧目标");
         }
@@ -748,9 +784,9 @@ bool commit_staged(std::vector<Staged>& staged, const PublishDirectory& out_dir,
     }
     for (Staged& item : staged) {
       current = &item.target;
-      std::filesystem::rename(item.temp, item.target, code);
-      if (code) {
-        return rollback(item.target, "无法替换目标");
+      std::string why;
+      if (!replace_file(item.temp, item.target, &why)) {
+        return rollback(item.target, why.c_str());
       }
       item.committed = true;
     }
@@ -775,28 +811,7 @@ bool commit_staged(std::vector<Staged>& staged, const PublishDirectory& out_dir,
 
 }  // namespace
 
-// 单文件发布用**一次**原子替换，而不是"把旧的挪走再装新的"：后者两次 rename 之间
-// 目标路径是不存在的，读侧会看到文件消失，进程若在中间退出则旧文件只剩备份路径。
-#ifdef _WIN32
-bool replace_file(const std::filesystem::path& from, const std::filesystem::path& to,
-                  std::string* why) {
-  if (MoveFileExW(from.wstring().c_str(), to.wstring().c_str(),
-                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    return true;
-  }
-  *why = "替换失败: GetLastError=" + std::to_string(static_cast<unsigned long>(GetLastError()));
-  return false;
-}
-#else
-bool replace_file(const std::filesystem::path& from, const std::filesystem::path& to,
-                  std::string* why) {
-  if (::rename(from.c_str(), to.c_str()) == 0) {
-    return true;
-  }
-  *why = std::string("替换失败: ") + std::strerror(errno);
-  return false;
-}
-#endif
+
 
 // Reserve internal file names, including the suffixes used by older builds.
 bool is_internal_name(const std::filesystem::path& component) {
