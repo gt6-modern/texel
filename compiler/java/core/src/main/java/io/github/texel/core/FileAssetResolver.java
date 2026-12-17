@@ -65,29 +65,67 @@ public final class FileAssetResolver implements AssetResolver {
         if (logicalPath == null || logicalPath.isEmpty()) {
             throw new NullPointerException("logicalPath");
         }
-        String[] segments = logicalPath.split("/");
-        Path current = root;
-        for (int index = 0; index < segments.length; index++) {
+        return resolveFrom(root, logicalPath.split("/"), 0, false, expectedKind);
+    }
+
+    /**
+     * 逐段解析。某段没有逐字节相同的名字时，**所有**仅大小写折叠命中的兄弟项都按固定
+     * （排序后）顺序试一遍：任一支能走到完整文件即算命中，一支都不行才是 MISSING。
+     * 结果因此与目录枚举顺序无关（契约 2），也不会在一支缺失时漏掉另一支里的完整折叠路径。
+     */
+    private Result resolveFrom(Path current, String[] segments, int index, boolean foldedAny,
+                               String expectedKind) {
+        boolean folded = foldedAny;
+        for (; index < segments.length; ++index) {
             String segment = segments[index];
             if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment)) {
                 return Result.of(Status.ESCAPE);
             }
-            Path next = current.resolve(segment);
-            // (1) 逐段校验实际拼写：目录里必须有**逐字节相同**的这个名字。
-            if (!hasExactChild(current, segment)) {
-                if (hasCaseInsensitiveChild(current, segment)) {
-                    return Result.of(Status.CASE_MISMATCH);
+            String exact = exactChild(current, segment);
+            List<String> candidates;
+            boolean isFolded;
+            if (exact != null) {
+                candidates = java.util.Collections.singletonList(exact);
+                isFolded = false;
+            } else {
+                candidates = caseInsensitiveChildren(current, segment);
+                if (candidates.isEmpty()) {
+                    return Result.of(Status.MISSING);
                 }
-                return Result.of(Status.MISSING);
+                isFolded = true;
             }
-            // 越界必须在**枚举下一段之前**判掉：否则外部目录的存在性会泄露成 PXL009
-            // （目标存在报 PXL008、不存在报 PXL009；发布态复核 A2）。
-            if (escapesRoot(next)) {
-                return Result.of(Status.ESCAPE);
+            if (candidates.size() == 1) {
+                Path next = current.resolve(candidates.get(0));
+                if (escapesRoot(next)) {
+                    return Result.of(Status.ESCAPE);
+                }
+                current = next;
+                folded = folded || isFolded;
+                continue;
             }
-            current = next;
+            boolean escaped = false;
+            for (String candidate : candidates) {
+                Path next = current.resolve(candidate);
+                if (escapesRoot(next)) {
+                    escaped = true;
+                    continue;
+                }
+                Result result = resolveFrom(next, segments, index + 1, folded || isFolded, expectedKind);
+                if (result.status() == Status.OK || result.status() == Status.CASE_MISMATCH
+                        || result.status() == Status.TOO_LARGE) {
+                    return result;
+                }
+                if (result.status() == Status.ESCAPE) {
+                    escaped = true;
+                }
+            }
+            return Result.of(escaped ? Status.ESCAPE : Status.MISSING);
         }
-        // 跟随最后一级链接，但不能用会把权限错误吞成 false 的 exists/isRegularFile。
+        return resolveLeaf(current, folded, expectedKind);
+    }
+
+    private Result resolveLeaf(Path current, boolean foldedAny, String expectedKind) {
+        // 跟随最后一级链接，但不能用会把权限错误吞成 false 的存在性检查。
         // 真正缺失与宿主属性读取失败必须保留不同的错误类别（§8.4）。
         try {
             if (!Files.readAttributes(current, java.nio.file.attribute.BasicFileAttributes.class)
@@ -98,6 +136,10 @@ public final class FileAssetResolver implements AssetResolver {
             Path real = current.toRealPath();
             if (!real.startsWith(root)) {
                 return Result.of(Status.ESCAPE);
+            }
+            if (foldedAny) {
+                // 整条路径存在、在 root 内、类型也对，只是拼写只能靠大小写折叠对上。
+                return Result.of(Status.CASE_MISMATCH);
             }
             // 必须先看大小再读：64 MiB + 1 的源文件在 48 MiB 堆下会先死在 readAllBytes，
             // 规范要求的 PXL002 根本没机会抛（R04）。
@@ -172,18 +214,23 @@ public final class FileAssetResolver implements AssetResolver {
             return false;
         }
     }
-    private static boolean hasExactChild(Path directory, String name) {
-        List<String> children = list(directory);
-        return children.contains(name);
-    }
-
-    private static boolean hasCaseInsensitiveChild(Path directory, String name) {
+    private static String exactChild(Path directory, String name) {
         for (String child : list(directory)) {
-            if (child.equalsIgnoreCase(name)) {
-                return true;
+            if (child.equals(name)) {
+                return child;
             }
         }
-        return false;
+        return null;
+    }
+
+    private static List<String> caseInsensitiveChildren(Path directory, String name) {
+        List<String> out = new ArrayList<String>();
+        for (String child : list(directory)) {
+            if (child.equalsIgnoreCase(name)) {
+                out.add(child);
+            }
+        }
+        return out;
     }
 
     private static List<String> list(Path directory) {

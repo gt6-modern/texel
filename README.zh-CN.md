@@ -17,8 +17,9 @@ PXL 让一次像素改动表现为「某个坐标上的 token」，而不是不�
 | [`texel-compiler`](https://pypi.org/project/texel-compiler/) | 独立 Python PXL compiler | Python 3.8+，仅标准库 |
 | [`texel-core`](https://central.sonatype.com/artifact/io.github.gt6-modern/texel-core) | 可嵌入的 Java compiler | Java 8 字节码，仅 `java.base` |
 | [`texel-cli`](https://central.sonatype.com/artifact/io.github.gt6-modern/texel-cli) | Java 命令行 compiler | Java 8+ |
+| [`compiler/cpp/`](https://github.com/gt6-modern/texel/tree/master/compiler/cpp) | C++17 compiler：CLI + 静态库 + 供引擎接入的 C ABI 动态库 | C++17，不需要 JVM/Python；MSVC 构建会链 MSVC/UCRT 运行时 |
 
-importer 与 compiler 是同一个镜像的两半，各自独立发布：importer 写出 PXL，compiler 把它读回 PNG。两套独立的 compiler（Python 与 Java）并存，是为了让「对规范的误读」无法悄悄过关；它们只共享规范和 conformance 语料，不共享生产代码。
+importer 与 compiler 是同一个镜像的两半，各自独立发布：importer 写出 PXL，compiler 把它读回 PNG。三套独立的 compiler（Python、Java 与 C++）并存，是为了让「对规范的误读」无法悄悄过关；它们只共享规范和 conformance 语料，不共享生产代码。C++ 那套是为引擎构建链准备的：`include/texel.h` 是 C ABI，Unity 可直接 P/Invoke、UE 可直接链接，同一份源码也构建出两个引擎都能 shell 调用的 CLI。构建产出三件产物：CLI、供 UE 链接的静态库、供 Unity P/Invoke 的动态库（`texel_c.dll` / `libtexel_c.so`）。目前只在 Linux 与 Windows 上构建与门禁，macOS 未验证；且这三个产物**尚未**进入 release 资产集——在那之前请从源码构建。
 
 ## 五分钟上手
 

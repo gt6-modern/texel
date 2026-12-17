@@ -471,14 +471,12 @@ public final class PxlCompiler {
                     : Params.bind(declarations, bindings);
                 Params.validateSymbolValues(canonical, declarations,
                         root.members.get("assets"), root.members.get("sprites"));
-                // 声明数上限属于文档级数值域（阶段表第 7 行）：要在 encoding（第 5 行）之后、
-                // op 名（第 9 行）之前报。encoding 非法时交给 Validator 报 PXL003；否则这里先报
-                // PXL002，避免被阶段 9 的 PXL004 抢先（发布态复核 F2）。
-                if (validEncoding(root)) {
-                    Params.validateDeclarationCounts(root);
-                }
                 Json.Value concrete = Params.substitute(root, canonical, declarations, forwarded);
-                doc = Validator.validate(raw, concrete, true, logicalPath);
+                // 声明数上限属于阶段 6，必须排在阶段 3（结构）与阶段 4（encoding 取值）之后：
+                // 在这里提前判会让「257 个 params + 未定义顶层字段」报 PXL002 而不是 PXL001。
+                // 所以把它交给 Validator 在正确阶段执行，并把**替换前**的 root 传进去——
+                // concrete 里已经没有 params 成员，Validator 数不出来。
+                doc = Validator.validate(raw, concrete, true, logicalPath, root);
             } else {
                 throw fail(Codes.PXL007, "不支持的文档版本 " + version + ": " + logicalPath);
             }
@@ -722,10 +720,8 @@ public final class PxlCompiler {
          *   <li><b>有签名但结构非法</b>——v0 §8.5 的任何一条：{@code PXL006}（与 Importer 同一 decoder）。</li>
          * </ul>
          *
-         * <p>预算口径（§10.2 / §10.3）：像素数在**读到 IHDR 时**就计入并即时判断，超限即**不再
-         * 解码**后续 PNG——否则"累计 PNG 解码像素数"只约束了内存里的唯一文件数，不约束解码工作量
-         * （审查 R4-02：32 张 2048² 会全部解完才报错，4096 张先 OOM）。判读仍在相位 B（§11.2
-         * R4），所以「依赖缺失」（PXL009）依旧优先于本预算。
+         * <p>像素数在读到 IHDR 时计入；任一会话预算超限后，后续 PNG 只检查签名，不再解析结构（§11.2）。
+         * 预算错误仍在相位 B（R4）报告，依赖缺失和类型不符（PXL009）依旧优先。
          */
         private Ref loadPng(String childPath) throws PxlFormatException {
             try {
@@ -734,11 +730,14 @@ public final class PxlCompiler {
                     // §11.1：PXL009 含「声明类型与实际资源不符」。链由外层 withChain 补。
                     throw fail(Codes.PXL009, "asset 声明为 png，但实际字节不是 PNG: " + childPath);
                 }
+                if (nodeBudget.exceeded() || fileBudget.exceeded() || byteBudget.exceeded()
+                        || pixelBudget.exceeded() || rasterBudget.exceeded()) {
+                    return new Ref(null, null, 0, 0);
+                }
                 PngReader.Header header = PngReader.readHeader(png);
                 pixelBudget.add((long) header.width * (long) header.height, childPath,
                         chainOf(childPath));
                 if (pixelBudget.exceeded()) {
-                    // 已超预算:后面的 PNG 一律不再解码(仍继续解析,让 R2 的 PXL009/PXL008 优先)。
                     // 光栅化只在相位 B 通过后才发生,所以这里不需要像素;
                     // 万一走到相位 C,attachAssets 会以 IllegalStateException 暴露这条不变量被破坏。
                     return new Ref(null, null, header.width, header.height);

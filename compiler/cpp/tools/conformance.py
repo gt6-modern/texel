@@ -1,0 +1,617 @@
+#!/usr/bin/env python3
+"""Corpus gate for the C++ compiler, independent of the Java and Python runners.
+
+Walks spec/conformance/{cases,v1/cases} by artifact rather than by TSV row, so a
+missing column cannot silently drop a case out of the gate. Modes:
+
+  negative  entry.pxl + expected.error          -> check must exit 3 with that code
+  compile   entry.pxl + expected.pixels.sha256  -> compile, digest of row-major RGBA8
+  single    expected.pxl + expected.pixels.sha256 -> same, entry is expected.pxl
+  decode    accepted input.png                  -> C++ decoder vs. Importer reference
+
+With expected.dependencies.tsv present the --deps output must match byte for byte.
+PNG decoding uses the reference decoder so the gate never trusts the code under test.
+"""
+import argparse
+import csv
+import hashlib
+import zlib
+import concurrent.futures
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+CONF = ROOT / "spec" / "conformance"
+sys.path.insert(0, str(CONF / "tools"))
+import png_ref  # noqa: E402
+
+
+def read_text(path):
+    return path.read_text(encoding="utf-8").strip()
+
+
+def expected_code(path):
+    text = read_text(path)
+    if not text:
+        raise SystemExit("empty expected.error: " + str(path))
+    return text.split()[0]
+
+
+def expected_detail(path):
+    """规范 §13.2c：expected.error_detail 是**独立**的可选文件，一行一个子串。
+
+    它钉的是「拒绝原因」而不是码：一排队 PNG 缺陷都期望 PXL006，只判码时签名错被 CRC
+    分支拒掉也算通过。命中其中**任意一行**即可——规范只约束码、不约束措辞，多行是为了
+    让不同实现的用词都能命中，而不是让实现挑一行敷衍。文件不存在则不判原因，只判码。
+    """
+    detail = path.parent / "expected.error_detail"
+    if not detail.exists():
+        return []
+    lines = [line.strip() for line in read_text(detail).splitlines()]
+    return [line for line in lines if line]
+
+
+def check_detail(report, label, err, path):
+    """要求 stderr 至少包含 expected.error_detail 里给出的一条原因片段。"""
+    wanted = expected_detail(path)
+    if not wanted:
+        return True
+    if any(fragment in err for fragment in wanted):
+        return True
+    report.fail(label, "stderr lacks the expected reason (" + wanted[0][:60]
+                + "): " + err.strip()[:120])
+    return False
+
+
+def binding_text(value):
+    """Binding values reach --bind as their declared-type text, never as JSON."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return value
+    if isinstance(value, int):
+        return str(value)
+    raise SystemExit("unsupported binding value: " + repr(value))
+
+
+def bind_args(bindings):
+    out = []
+    for name in sorted(bindings):
+        out.extend(["--bind", name + "=" + binding_text(bindings[name])])
+    return out
+
+
+def _writer_layout_problem(data, width, height):
+    """Check the shape contract 6 puts on the compiler's **output**, not on its input.
+
+    png_ref.decode_rgba8 is a general input decoder: it accepts filters 1-4, several colour types
+    and ancillary chunks. A writer that switched to filter 1 or to truecolour would still produce
+    the right pixels, so the digest, the dimensions and the byte-for-byte rerun would all pass.
+    Spec lines 1070/1078 fix colour type 6, bit depth 8, filter 0 on every row, and the chunk
+    order IHDR -> IDAT+ -> IEND (several consecutive IDATs allowed).
+    """
+    if data[:8] != bytes([137, 80, 78, 71, 13, 10, 26, 10]):
+        return "png: missing signature"
+    offset = 8
+    chunks = []
+    idat = []
+    width_at = height_at = depth = color = interlace = None
+    while offset + 8 <= len(data):
+        length = int.from_bytes(data[offset:offset + 4], "big")
+        name = data[offset + 4:offset + 8]
+        payload = data[offset + 8:offset + 8 + length]
+        offset += 12 + length
+        text = name.decode("latin-1")
+        chunks.append(text)
+        if text == "IHDR":
+            width_at = int.from_bytes(payload[0:4], "big")
+            height_at = int.from_bytes(payload[4:8], "big")
+            depth = payload[8]
+            color = payload[9]
+            interlace = payload[12]
+        elif text == "IDAT":
+            idat.append(payload)
+        elif text == "IEND":
+            if length != 0:
+                return "png: IEND must be empty"
+            break
+    if (depth, color) != (8, 6):
+        return "png: bit depth/colour type " + str(depth) + "/" + str(color) + " != 8/6"
+    if interlace != 0:
+        return "png: interlaced output"
+    if (width_at, height_at) != (width, height):
+        return "png: IHDR size disagrees with decoded pixels"
+    # IHDR 必须第一、IEND 必须最后，两者之间只能是若干连续 IDAT（规范允许拆分）。
+    if not chunks or chunks[0] != "IHDR" or chunks[-1] != "IEND":
+        return "png: chunk order " + ",".join(chunks)
+    if offset != len(data):
+        return "png: IEND does not end at the file boundary"
+    if any(name != "IDAT" for name in chunks[1:-1]):
+        return "png: unexpected chunk " + ",".join(chunks)
+    stride = 1 + width * 4
+    try:
+        inflater = zlib.decompressobj()
+        rows = inflater.decompress(b"".join(idat))
+    except zlib.error as failure:
+        return "png: idat does not inflate: " + str(failure)
+    if not inflater.eof or inflater.unused_data or inflater.unconsumed_tail:
+        return "png: IDAT must contain exactly one complete zlib stream"
+    if len(rows) != stride * height:
+        return "png: inflated " + str(len(rows)) + " bytes, expected " + str(stride * height)
+    filters = {rows[index * stride] for index in range(height)}
+    if filters - {0}:
+        return "png: non-zero row filter " + repr(sorted(filters - {0}))
+    return None
+
+
+def expected_size(case_name):
+    """(width, height) from the conformance index, when an index carries one.
+
+    Contract 1 says equivalence is **dimensions and** row-major RGBA8. The pixel digest alone
+    cannot see a transposed image: 4x2 and 2x4 have the same byte count, so a wrong shape with
+    the right bytes would still match the digest.
+
+    There is more than one index: CASES.tsv holds the base suite and v1/CASES.tsv holds v1 (whose
+    rows carry no size column at all - the size lives in the case entry document there). Every
+    index that mentions this case is consulted, so a positive case never silently skips the size
+    assertion just because it lives outside the base suite.
+    """
+    for index in (CONF / "CASES.tsv", CONF / "v1" / "CASES.tsv"):
+        found = _size_from_index(index, case_name)
+        if found is not None:
+            return found
+    return None
+
+
+def _size_from_document(case_dir):
+    """宽高从入口文档里读（v1/CASES.tsv 没有 size 列，尺寸就写在文档自身）。
+
+    v1 索引的列里根本没有 size，于是 `_size_from_index` 恒返回 None，形状断言对**每一个**
+    v1 正例都被静默跳过。像素摘要看不见转置：4x2 与 2x4 字节数相同，RGBA 字节序列一致时
+    摘要仍然匹配。"""
+    document = document_of(case_dir)
+    if document is None:
+        return None
+    try:
+        parsed = json.loads((case_dir / document).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    width = parsed.get("width")
+    height = parsed.get("height")
+    if (isinstance(width, int) and isinstance(height, int)
+            and not isinstance(width, bool) and not isinstance(height, bool)):
+        return (width, height)
+    return None
+
+
+def _size_from_index(index, case_name):
+    if not index.exists():
+        return None
+    rows = index.read_text(encoding="utf-8").splitlines()
+    if not rows:
+        return None
+    header = rows[0].split("	")
+    if "case" not in header or "size" not in header:
+        return None
+    case_at = header.index("case")
+    size_at = header.index("size")
+    for row in rows[1:]:
+        cells = row.split("	")
+        if len(cells) <= max(case_at, size_at) or cells[case_at] != case_name:
+            continue
+        match = _re.fullmatch(r"(\d+)x(\d+)", cells[size_at])
+        if match:
+            return (int(match.group(1)), int(match.group(2)))
+        return None
+    return None
+
+
+def targets_of(case_dir):
+    """(target name or None, bindings) pairs for one case directory.
+
+    A batch target carries its own oracle file (expected.<name>.pixels.sha256), so the
+    name is part of the expectation and must not be flattened away.
+    """
+    path = case_dir / "bindings.json"
+    if not path.exists():
+        return [(None, {})]
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise SystemExit("bindings.json is not an object: " + str(path))
+    if "targets" in loaded:
+        targets = loaded["targets"]
+        if not isinstance(targets, list) or not targets:
+            raise ValueError("bindings.json targets must be a nonempty list: " + str(path))
+        return [(item.get("name"), item.get("bindings") or {}) for item in targets]
+    return [(None, loaded)]
+
+
+import re as _re
+
+CODE_PATTERN = _re.compile(r"PXL\d{3}")
+
+DOCUMENT_NAMES = ("entry.pxl", "expected.pxl", "input.pxl")
+
+
+def document_of(case_dir):
+    """The .pxl file this directory asks a compiler to read, if any.
+
+    Three spellings are in use across the corpus and all three are compile targets:
+    ``entry.pxl`` (graph/negative/batch), ``expected.pxl`` (generated single cases), and
+    ``input.pxl`` (op and blend cases, plus a family of negatives). Treating only the first
+    two as documents silently drops 86 directories out of the gate — which is exactly the
+    kind of omission a gate exists to prevent.
+    """
+    for name in DOCUMENT_NAMES:
+        if (case_dir / name).exists():
+            return name
+    return None
+
+
+def classify(case_dir):
+    document = document_of(case_dir)
+    has_error = (case_dir / "expected.error").exists()
+    has_pixels = (case_dir / "expected.pixels.sha256").exists()
+    if document is not None and has_error:
+        return "negative"
+    if document is not None:
+        return "compile"
+    if has_pixels:
+        return "single"
+    # importer 侧的 PNG 负例（只有 input.png + expected.error）此前被整个跳过——那意味着
+    # 规范要求的 PNG 拒绝路径在 C++ 侧没有任何门禁。这类用例可以用一份**合成文档**喂给
+    # 编译器：声明一个 kind=png 的资产并引用它，PNG 解码失败就会以 PXL006 报出来。
+    if (case_dir / "input.png").exists() and has_error:
+        # 只把**解码类**负例（期望 PXL006）当成可映射的资产用例。palette-overflow 这类
+        # 期望 PXL005 的用例说的是 importer 的调色板派生规则，与"作为资产解码"无关，
+        # 强行映射会得到 exit 0 的假失败。
+        if expected_code(case_dir / "expected.error") == "PXL006":
+            return "png"
+    if (case_dir / "input.png").is_file() and not has_error:
+        return "decode"
+    return "importer"
+
+
+def cases(suites):
+    """Every directory carrying a compile target, nested batch members included.
+
+    Batch cases keep one directory per member (members/<name>/expected.pxl), so
+    walking the tree is the only way to gate them without trusting an index column.
+    """
+    out = []
+    for suite in dict.fromkeys(suites):
+        base = CONF / "cases" if suite == "base" else CONF / "v1" / "cases"
+        if not base.is_dir():
+            # os.walk 对不存在的目录直接产出空序列：不拦住的话，--conformance-dir 指错
+            # 会打印 "passed 0, skipped 0, failed 0" 并以 exit 0 退出——门禁撒谎。
+            raise SystemExit("conformance corpus directory not found: " + str(base))
+        for dirpath, dirnames, filenames in os.walk(str(base)):
+            dirnames.sort()
+            case_dir = Path(dirpath)
+            names = set(filenames)
+            if "manifest.tsv" in names:
+                out.append((suite, case_dir, "batch"))
+            if not (names & (set(DOCUMENT_NAMES) | {"input.png", "expected.error"})):
+                continue
+            out.append((suite, case_dir, classify(case_dir)))
+    return out
+
+
+class Report(object):
+    def __init__(self):
+        self.ok = 0
+        self.skipped = 0
+        self.failures = []
+
+    def pass_(self):
+        self.ok += 1
+
+    def skip(self, name, reason):
+        self.skipped += 1
+        print("SKIP " + name + ": " + reason)
+
+    def fail(self, name, message):
+        self.failures.append(name + ": " + message)
+        print("FAIL " + name + ": " + message)
+
+
+def run(binary, argv, workdir):
+    # 显式 UTF-8：Windows 的 text=True 用**本地代码页**（zh-CN 是 GBK）解码子进程输出，
+    # 而 CLI 的诊断行是 UTF-8 —— 不钉编码会在中文 Windows 上直接 UnicodeDecodeError。
+    completed = subprocess.run([binary] + argv, capture_output=True, text=True, cwd=workdir,
+                               encoding="utf-8", errors="replace")
+    return completed.returncode, completed.stdout, completed.stderr
+
+
+# 喂给编译器的合成文档：唯一的用途是让 PNG 解码路径被走到。图层里必须真的引用那个资产，
+# 否则它不会被解析（会话只在引用时加载资产）。
+PNG_PROBE_DOCUMENT = (
+    '{"format":"PXL","version":1,"width":1,"height":1,"encoding":"char",'
+    '"palette":["FF0000FF"],'
+    '"assets":{"img":{"kind":"png","path":"input.png"}},'
+    '"layers":[{"name":"a","blend":"normal","ops":[{"op":"stamp","asset":"img","x":0,"y":0}]}]}'
+)
+
+
+# importer 的期望码与"作为 PXL 资产引用"时的判定不总是同一个：字节不是 PNG 时，importer 报
+# PXL006（它就是在解 PNG），而文档里声明 kind=png 却拿到非 PNG 字节按规范是 PXL009（类型不符
+# 先于解码）。这类用例在资产语境下无法用同一个码表达，显式豁免并写明理由，而不是静默跳过。
+PNG_ASSET_TYPE_MISMATCH = {"neg-png-bad-signature"}
+
+
+def check_png_case(binary, suite, case_dir, report, tmpdir):
+    """用合成文档跑 importer 侧的 PNG 负例，断言编译器报出与用例相同的码。"""
+    name = suite + "/" + case_dir.name
+    want = expected_code(case_dir / "expected.error")
+    if want is None:
+        report.skip(name, "no expected.error code")
+        return
+    if case_dir.name in PNG_ASSET_TYPE_MISMATCH:
+        # 资产入口对坏签名先报 PXL009（声明 png、字节却不是 PNG 的**类型检查**），那不是
+        # 解码器的门禁。规范要求同一个 neg-png-* 也必须在实现自己的 PNG 解码器上跑：用
+        # png_probe 直接喂 input.png，断言解码器本身报 PXL006 且理由匹配 expected.error_detail。
+        probe = str(Path(binary).with_name("png_probe.exe" if os.name == "nt" else "png_probe"))
+        code, _, err = run(probe, ["decode", "input.png"], str(case_dir))
+        if code != 1:
+            report.fail(name, "png_probe decode exit " + str(code) + ", want 1: " + err.strip()[:120])
+            return
+        seen = CODE_PATTERN.search(err)
+        if seen is None or seen.group(0) != want:
+            report.fail(name, "png_probe decode code " + (seen.group(0) if seen else "none")
+                         + ", want " + want + ": " + err.strip()[:120])
+            return
+        if not check_detail(report, name, err, case_dir / "expected.error"):
+            return
+        report.pass_()
+        return
+    # 必须绝对化：同一个相对路径既做 cwd 又做 --asset-root，子进程切到该目录后会把资产根
+    # 解析成「目录/目录」，resolver 拒绝它，这类用例就被报成 CLI001 的假失败。
+    work = (Path(tmpdir) / ("png-" + suite + "-" + case_dir.name)).resolve()
+    if work.exists():
+        shutil.rmtree(str(work), ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    shutil.copy(str(case_dir / "input.png"), str(work / "input.png"))
+    (work / "entry.pxl").write_text(PNG_PROBE_DOCUMENT, encoding="utf-8")
+    code, _, err = run(binary, ["check", "entry.pxl", "--asset-root", str(work)], str(work))
+    if code != 3:
+        report.fail(name, "check exit " + str(code) + ", want 3 (" + want + ")")
+        return
+    seen = CODE_PATTERN.search(err)
+    if seen is None or seen.group(0) != want:
+        report.fail(name, "stderr code " + (seen.group(0) if seen else "none") + ", want " + want
+                     + ": " + err.strip()[:120])
+        return
+    if not check_detail(report, name, err, case_dir / "expected.error"):
+        return
+    # §13.2c 的第二个条件：失败时不得留下任何输出文件。用独立路径跑 compile 验证。
+    out_png = (Path(tmpdir) / ("png-" + suite + "-" + case_dir.name + "-neg.png")).resolve()
+    out_deps = out_png.with_suffix(".tsv")
+    out_png.unlink(missing_ok=True)
+    out_deps.unlink(missing_ok=True)
+    ccode, _, cerr = run(binary, ["compile", "entry.pxl", "--asset-root", str(work),
+                                  "-o", str(out_png), "--deps", str(out_deps)], str(work))
+    if ccode != 3:
+        report.fail(name, "compile exit " + str(ccode) + ", want 3: " + cerr.strip()[:120])
+        return
+    if out_png.exists() or out_deps.exists():
+        report.fail(name, "negative case produced an output file")
+        return
+    report.pass_()
+
+
+def check_png_decode(probe, case_dir, name, report):
+    # Same independent oracle used by the Importer round-trip verification.
+    try:
+        width, height, rgba = png_ref.decode_rgba8((case_dir / "input.png").read_bytes())
+    except png_ref.PngRefError as error:
+        report.fail(name, "reference cannot decode input.png: " + str(error))
+        return False
+    want = [f"{width} {height}", hashlib.sha256(rgba).hexdigest()]
+    code, out, err = run(probe, ["decode", "input.png"], str(case_dir))
+    if code or out.splitlines() != want:
+        report.fail(name, "input.png decode: expected " + " / ".join(want)
+                    + ", got " + (err if code else out).strip().replace("\n", " / "))
+        return False
+    return True
+
+
+def check_case(binary, suite, case_dir, mode, report, tmpdir):
+    name = suite + "/" + case_dir.name
+    root = str(case_dir)
+    document = document_of(case_dir) or "entry.pxl"
+    if mode == "negative":
+        want = expected_code(case_dir / "expected.error")
+        if want is None:
+            report.skip(name, "no expected.error code")
+            return
+        for target, values in targets_of(case_dir):
+            label = name if target is None else name + "#" + target
+            argv = ["check", document, "--asset-root", root] + bind_args(values)
+            code, _, err = run(binary, argv, root)
+            if code != 3:
+                report.fail(label, "check exit " + str(code) + ", want 3 (" + want + ")")
+                return
+            # 等值比较首个码，而不是子串搜索：子串搜索会让「PXL002 恰好出现在一条 PXL012
+            # 诊断的细节文本里」这种情形通过，而规范判的是**报出来的那个码**。
+            seen = CODE_PATTERN.search(err)
+            if seen is None or seen.group(0) != want:
+                report.fail(label, "stderr code " + (seen.group(0) if seen else "none") + ", want "
+                             + want + ": " + err.strip()[:120])
+                return
+            if not check_detail(report, label, err, case_dir / "expected.error"):
+                return
+            # 规范 §13.2c：负例通过还要求**未产出任何输出文件**。只跑 check 看不到这一点——
+            # 编译器哪怕先写出 PNG 再返回预期错误码，check 也照样通过。用独立输出路径跑一次
+            # compile，失败后确认 PNG 与清单都没有出现。
+            out_png = Path(tmpdir) / (suite + "-" + case_dir.name + "-" + str(target) + "-neg.png")
+            out_deps = Path(tmpdir) / (suite + "-" + case_dir.name + "-" + str(target) + "-neg.tsv")
+            out_png.unlink(missing_ok=True)
+            out_deps.unlink(missing_ok=True)
+            carb = ["compile", document, "--asset-root", root, "-o", str(out_png),
+                    "--deps", str(out_deps)] + bind_args(values)
+            ccode, _, cerr = run(binary, carb, root)
+            if ccode != 3:
+                report.fail(label, "compile exit " + str(ccode) + ", want 3: " + cerr.strip()[:120])
+                return
+            if out_png.exists() or out_deps.exists():
+                report.fail(label, "negative case produced an output file")
+                return
+        report.pass_()
+        return
+
+    entry = document
+    if not (case_dir / entry).exists():
+        report.skip(name, "no " + entry)
+        return
+    deps = case_dir / "expected.dependencies.tsv"
+    for target, values in targets_of(case_dir):
+        label = name if target is None else name + "#" + target
+        digest = (case_dir / ("expected." + target + ".pixels.sha256") if target is not None
+                  else case_dir / "expected.pixels.sha256")
+        if not digest.exists():
+            report.skip(label, "no " + digest.name)
+            return
+        out_png = Path(tmpdir) / (suite + "-" + case_dir.name + "-" + str(target) + ".png")
+        argv = ["compile", entry, "--asset-root", root, "-o", str(out_png)] + bind_args(values)
+        deps_out = Path(tmpdir) / (suite + "-" + case_dir.name + "-" + str(target) + ".deps.tsv")
+        out_png.unlink(missing_ok=True)
+        deps_out.unlink(missing_ok=True)
+        if deps.exists():
+            argv += ["--deps", str(deps_out)]
+        code, _, err = run(binary, argv, root)
+        if code != 0:
+            report.fail(label, "compile exit " + str(code) + ": " + err.strip()[:140])
+            return
+        if not out_png.exists():
+            report.fail(label, "no output png")
+            return
+        want = read_text(digest)
+        raw_png = out_png.read_bytes()
+        width, height, rgba = png_ref.decode_rgba8(raw_png)
+        problem = _writer_layout_problem(raw_png, width, height)
+        if problem is not None:
+            report.fail(label, problem)
+            return
+        size = expected_size(case_dir.name)
+        # v1 索引没有 size 列：回落到入口文档自己的 width/height，别让形状断言静默跳过。
+        if size is None:
+            size = _size_from_document(case_dir)
+        if size is not None and (width, height) != size:
+            report.fail(label, "size " + str(width) + "x" + str(height) + " != " +
+                         str(size[0]) + "x" + str(size[1]))
+            return
+        got = hashlib.sha256(rgba).hexdigest()
+        if got != want:
+            report.fail(label, "pixels " + got[:16] + " != " + want[:16])
+            return
+        if deps.exists():
+            if not deps_out.exists():
+                report.fail(label, "no --deps output")
+                return
+            if deps_out.read_bytes() != deps.read_bytes():
+                report.fail(label, "--deps bytes differ")
+                return
+    report.pass_()
+
+
+def default_work_dir(binary):
+    return Path(binary).resolve().parent / "texel-gate-work"
+
+
+def main():
+    default_binary = Path(__file__).resolve().parents[1] / "build" / "texel-compiler-cpp"
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", default=str(default_binary))
+    parser.add_argument("--suite", action="append", choices=["base", "v1"], default=None)
+    parser.add_argument("--list", action="store_true", help="enumerate only, run nothing")
+    parser.add_argument("--only", default=None, help="substring filter on the case name")
+    parser.add_argument("--jobs", type=int, default=8, help="parallel case workers")
+    parser.add_argument("--conformance-dir", default=None,
+                        help="override the corpus root (use a container-local copy on mounted volumes)")
+    parser.add_argument("--work-dir", default=None,
+                        help="where compiled outputs land (default: next to the binary)")
+    args = parser.parse_args()
+    suites = args.suite or ["base", "v1"]
+    if args.conformance_dir:
+        global CONF
+        CONF = Path(args.conformance_dir)
+    # 二进制必须绝对化：每个用例都以 cwd=case_dir 启动，相对路径会解析到用例目录里。
+    # Linux 的 execve 按子进程 cwd 解析，Windows 的 CreateProcess 按父进程 cwd 解析——
+    # 同一段代码在 Windows 上能过、在 Ubuntu 上 FileNotFoundError，就是这一处差别。
+    args.binary = str(Path(args.binary).resolve())
+
+    selected = [c for c in cases(suites) if args.only is None or args.only in c[1].name]
+    if args.list:
+        counts = {}
+        for suite, case_dir, mode in selected:
+            counts[mode] = counts.get(mode, 0) + 1
+        print("total " + str(len(selected)) + " " + json.dumps(counts, sort_keys=True))
+        return 0
+
+    probe = str(Path(args.binary).with_name("png_probe.exe" if os.name == "nt" else "png_probe"))
+    report = Report()
+    runnable = []
+    for suite, case_dir, mode in selected:
+        if mode == "importer":
+            report.skip(suite + "/" + case_dir.name, "importer-side case")
+            continue
+        runnable.append((suite, case_dir, mode))
+
+    # 输出目录不用 tempfile：Windows 上 mkdtemp 建出的目录带**受保护**的 DACL（不继承父目录），
+    # 子进程写它就 EACCES——本仓库在 Windows 上实测过，CLI 会报 CLI003 而不是跑出结果。
+    # os.makedirs 建出的目录正常继承权限，sandbox 与 ACL 两道都不拦。
+    # 目录也必须绝对化：每个用例以 cwd=case_dir 启动，相对路径会被子进程解释成
+    # 「用例目录下的同名目录」，父进程却在仓库根下建了它——两边不是同一个地方。
+    tmpdir = Path(args.work_dir or default_work_dir(args.binary)).resolve()
+    tmpdir.mkdir(parents=True, exist_ok=True)
+
+    if True:
+        def one(item):
+            suite, case_dir, mode = item
+            local = Report()
+            name = suite + "/" + case_dir.name
+            try:
+                if mode == "batch":
+                    with (case_dir / "manifest.tsv").open(encoding="utf-8", newline="") as source:
+                        rows = csv.DictReader(source, delimiter="\t")
+                        if not rows.fieldnames or "member" not in rows.fieldnames:
+                            raise ValueError("batch manifest is missing its member column")
+                        listed = [row.get("member") or "" for row in rows]
+                    actual = [path.name for path in (case_dir / "members").iterdir() if path.is_dir()]
+                    if sorted(listed) != sorted(actual):
+                        local.fail(name, "manifest.tsv does not match the member directories")
+                    else:
+                        local.pass_()
+                    return local
+                if not (case_dir / "expected.error").exists() and (case_dir / "input.png").is_file():
+                    if not check_png_decode(probe, case_dir, name, local):
+                        return local
+                if mode == "decode":
+                    local.pass_()
+                elif mode == "png":
+                    check_png_case(args.binary, suite, case_dir, local, tmpdir)
+                else:
+                    check_case(args.binary, suite, case_dir, mode, local, tmpdir)
+            except (OSError, ValueError) as error:
+                local.fail(name, str(error))
+            return local
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            for local in pool.map(one, runnable):
+                report.ok += local.ok
+                report.skipped += local.skipped
+                report.failures.extend(local.failures)
+
+    print("passed " + str(report.ok) + ", skipped " + str(report.skipped) + ", failed " + str(len(report.failures)))
+    return 1 if report.failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

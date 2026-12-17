@@ -1,0 +1,219 @@
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
+#include "core/resolver.h"
+
+namespace fs = std::filesystem;
+// 每次运行独占的临时目录名：两个构建目录并行跑同一测试时，一个进程不能删掉
+// 另一个进程正在读取的夹具。
+std::string unique_temp_name(const char* stem) {
+#ifdef _WIN32
+  return std::string(stem) + "." + std::to_string(_getpid());
+#else
+  return std::string(stem) + "." + std::to_string(getpid());
+#endif
+}
+
+
+namespace {
+int g_failures = 0;
+int g_checks = 0;
+void check(bool condition, const std::string& name) {
+  ++g_checks;
+  if (!condition) {
+    std::printf("FAIL %s\n", name.c_str());
+    ++g_failures;
+  }
+}
+void write_file(const fs::path& path, const std::string& bytes) {
+  fs::create_directories(path.parent_path());
+  std::ofstream out(path, std::ios::binary);
+  out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+// 只有「缺少建链接的权限」才允许跳过：其它创建失败是夹具问题，必须报出来。
+bool is_permission_error(const std::filesystem::filesystem_error& failure) {
+  const std::error_code code = failure.code();
+  // Windows 建符号链接缺权限报 ERROR_PRIVILEGE_NOT_HELD(1314)，它不映射到通用的
+  // permission_denied：只认后者会让这台机器上 resolver_tests 整个变红，而不是报 Skipped。
+#ifdef _WIN32
+  if (code.value() == 1314) return true;
+#endif
+  return code == std::errc::operation_not_permitted || code == std::errc::permission_denied
+      || code == std::errc::function_not_supported;
+}
+
+}  // namespace
+
+int main() {
+  fs::path sandbox = fs::temp_directory_path() / unique_temp_name("texel_resolver_tests");
+  fs::remove_all(sandbox);
+  fs::create_directories(sandbox / "root" / "parts");
+  fs::create_directories(sandbox / "outside");
+  write_file(sandbox / "root" / "parts" / "blade.pxl", "hello");
+  write_file(sandbox / "outside" / "secret.pxl", "secret");
+  // 符号链接在 Windows 上要区分文件/目录（std::filesystem 的 create_symlink 只建文件链接），
+  // 而且没有开发者模式或权限时会抛 filesystem_error——测试不能因此整个 abort（0xC0000409
+  // 什么信息都不给）。跳过时返回 77，由 CMake 的 SKIP_RETURN_CODE 报成 Skipped。
+  // 两种链接**分别**处理：文件链接成功而目录链接失败时，前者的断言仍然有意义，一起跳过
+  // 会少测一条。只有明确的「缺少权限」才跳过（这台机器确实建不了）；其它创建错误是
+  // 夹具故障，必须报出来，而不是静默缩小覆盖面。
+  bool file_link = false;
+  bool dir_link = false;
+  try {
+    fs::create_symlink(sandbox / "outside" / "secret.pxl", sandbox / "root" / "link.pxl");
+    fs::create_symlink("parts/blade.pxl", sandbox / "root" / "alias.pxl");
+    file_link = true;
+  } catch (const fs::filesystem_error& failure) {
+    if (!is_permission_error(failure)) {
+      std::printf("FAIL symlink fixture (file): %s\n", failure.what());
+      return 1;
+    }
+    std::printf("SKIP file symlink: %s\n", failure.what());
+  }
+  try {
+    fs::create_directory_symlink(sandbox / "outside", sandbox / "root" / "outdir");
+    fs::create_directory_symlink("parts", sandbox / "root" / "indir");
+    dir_link = true;
+  } catch (const fs::filesystem_error& failure) {
+    if (!is_permission_error(failure)) {
+      std::printf("FAIL symlink fixture (dir): %s\n", failure.what());
+      return 1;
+    }
+    std::printf("SKIP dir symlink: %s\n", failure.what());
+  }
+  const bool symlinks = file_link && dir_link;
+
+  texel::FileResolver::ReadSources sources;
+  const auto resolver = texel::FileResolver::rooted_at((sandbox / "root").string(), &sources);
+
+  const std::string signature = "\x89PNG\r\n\x1a\n";
+  const std::string png = signature + std::string(150000, 'a');
+  write_file(sandbox / "root" / "large.png", png);
+  const auto prefix = resolver.resolve_png_for_diagnostics("large.png");
+  check(prefix.status == texel::ResolveStatus::kOk && prefix.bytes == signature,
+        "resolver: PNG diagnostic read retains only the signature");
+  check(resolver.resolve("large.png", "png").bytes == png,
+        "resolver: normal PNG read retains all bytes");
+  check(resolver.resolve_png_for_diagnostics("parts/blade.pxl").bytes == "hello",
+        "resolver: diagnostic read preserves short files for kind checking");
+  check(resolver.resolve_png_for_diagnostics("Large.png").status == texel::ResolveStatus::kCaseMismatch,
+        "resolver: diagnostic read checks path spelling");
+
+  auto ok = resolver.resolve("parts/blade.pxl", "");
+  check(ok.status == texel::ResolveStatus::kOk && ok.bytes == "hello", "resolver: exact spelling");
+  check(resolver.resolve("Parts/blade.pxl", "").status == texel::ResolveStatus::kCaseMismatch,
+        "resolver: case mismatch is distinct from missing");
+  check(resolver.resolve("parts/missing.pxl", "").status == texel::ResolveStatus::kMissing,
+        "resolver: missing");
+  // 混合用例：目录段只有大小写不同（实际是 parts/），末段却不存在 —— 整条逻辑路径折叠后
+  // 并不等于任何现有文件，所以是 MISSING（PXL009），不是拼写不符（PXL008）。
+  check(resolver.resolve("Parts/missing.pxl", "").status == texel::ResolveStatus::kMissing,
+        "resolver: folded directory with a missing leaf is MISSING");
+  check(resolver.resolve("Parts/Blade.pxl", "").status == texel::ResolveStatus::kCaseMismatch,
+        "resolver: whole path matching only after folding is still a case mismatch");
+  // Extension 8.3：内存 fixture 必须给出与真实目录相同的三分判定，否则大小写规则只能
+  // 在 Windows 上被测到，平台无关的语料就用不上它了。
+  texel::MemoryResolver memory;
+  memory.add("parts/blade.pxl", "hello");
+  check(memory.resolve("parts/blade.pxl", "").status == texel::ResolveStatus::kOk,
+        "memory resolver: exact spelling");
+  check(memory.resolve("Parts/blade.pxl", "").status == texel::ResolveStatus::kCaseMismatch,
+        "memory resolver: case mismatch is distinct from missing");
+  check(memory.resolve("parts/absent.pxl", "").status == texel::ResolveStatus::kMissing,
+        "memory resolver: missing");
+  check(memory.resolve("Parts/missing.pxl", "").status == texel::ResolveStatus::kMissing,
+        "memory resolver: folded directory with a missing leaf is MISSING");
+  check(resolver.resolve("../outside/secret.pxl", "").status == texel::ResolveStatus::kEscape,
+        "resolver: dotdot segment is escape");
+  if (file_link) {
+    check(resolver.resolve("link.pxl", "").status == texel::ResolveStatus::kEscape,
+          "resolver: symlink out of root is escape");
+    const auto blade = fs::canonical(sandbox / "root" / "parts" / "blade.pxl");
+    const auto alias = sandbox / "root" / "alias.pxl";
+    fs::remove(sandbox / "outside" / "secret.pxl");
+    check(resolver.resolve("link.pxl", "").status == texel::ResolveStatus::kEscape,
+          "resolver: dangling external file link is still escape");
+    check(resolver.resolve("alias.pxl", "").bytes == "hello", "resolver: reads internal alias");
+    const auto root = sandbox / "root";
+    fs::create_symlink("link.pxl", root / "outer.pxl");
+    fs::create_symlink("parts/absent/leaf.pxl", root / "missing.pxl");
+    fs::create_symlink("missing.pxl", root / "inner.pxl");
+    check(resolver.resolve("outer.pxl", "").status == texel::ResolveStatus::kEscape,
+          "resolver: indirect dangling external link is escape");
+    check(resolver.resolve("inner.pxl", "").status == texel::ResolveStatus::kMissing,
+          "resolver: indirect dangling internal link is missing");
+    fs::create_symlink("loop-b.pxl", root / "loop-a.pxl");
+    fs::create_symlink("loop-a.pxl", root / "loop-b.pxl");
+    bool loop_io = false;
+    try {
+      resolver.resolve("loop-a.pxl", "");
+    } catch (const texel::IoException&) {
+      loop_io = true;
+    }
+    check(loop_io, "resolver: link cycle is a bounded host I/O error");
+    fs::remove(alias);
+    write_file(alias, "replacement");
+    check(!sources.empty() && sources.back().first == "alias.pxl"
+              && sources.back().second == blade,
+          "resolver: read log keeps physical path after logical path changes");
+  }
+  if (dir_link) {
+    write_file(sandbox / "outside" / "secret.pxl", "secret");
+    check(resolver.resolve("outdir/secret.pxl", "").status == texel::ResolveStatus::kEscape,
+          "resolver: symlinked directory out of root is escape");
+    check(resolver.resolve("outdir/absent.pxl", "").status == texel::ResolveStatus::kEscape,
+          "resolver: outside leaf existence does not affect escape");
+    fs::create_directory_symlink(sandbox / "root" / "parts", sandbox / "outside" / "return");
+    check(resolver.resolve("outdir/return/blade.pxl", "").status == texel::ResolveStatus::kEscape,
+          "resolver: an external directory hop remains an escape");
+    if (file_link) {
+      fs::create_symlink("outdir/return/blade.pxl", sandbox / "root" / "roundtrip.pxl");
+      check(resolver.resolve("roundtrip.pxl", "").status == texel::ResolveStatus::kEscape,
+            "resolver: one link destination cannot leave and reenter root");
+    }
+    fs::remove_all(sandbox / "outside");
+    check(resolver.resolve("outdir/absent.pxl", "").status == texel::ResolveStatus::kEscape,
+          "resolver: dangling external directory link is still escape");
+    check(resolver.resolve("indir/blade.pxl", "").status == texel::ResolveStatus::kOk,
+          "resolver: follows internal directory link");
+    check(resolver.resolve("indir/Blade.pxl", "").status == texel::ResolveStatus::kCaseMismatch,
+          "resolver: exact spelling through internal directory link");
+  }
+
+  // 段级包含：Windows 上大小写不敏感、POSIX 上敏感。真机 Windows 门禁之外，
+  // 这条双断言是唯一能证明「平台差异被表达出来」的地方。
+  check(texel::path_within("/root/a/b", "/root", false), "path_within: posix segment prefix");
+  check(!texel::path_within("/root/bc", "/root/a", false), "path_within: no string prefix confusion");
+  check(!texel::path_within("/ROOT/a", "/root", false), "path_within: posix is case sensitive");
+  check(texel::path_within("/ROOT/a", "/root", true), "path_within: windows is case insensitive");
+  check(!texel::path_within("/root", "/ROOT/a", true), "path_within: a shorter candidate is not contained");
+  check(!texel::path_within("/other/a", "/root", true), "path_within: outside stays outside");
+  check(texel::path_within("/root", "/root", true), "path_within: root contains itself");
+
+  bool threw = false;
+  try {
+    texel::FileResolver::rooted_at((sandbox / "not-a-root").string());
+  } catch (const texel::IoException&) {
+    threw = true;
+  }
+  check(threw, "resolver: non-directory root is host io failure");
+
+  fs::remove_all(sandbox);
+  if (g_failures != 0) {
+    std::printf("%d resolver checks failed\n", g_failures);
+    return 1;
+  }
+  if (!symlinks) {
+    std::printf("resolver_tests: %d checks OK, symlink assertions SKIPPED (需要符号链接权限)\n", g_checks);
+    return 77;
+  }
+  std::printf("resolver_tests: OK\n");
+  return 0;
+}

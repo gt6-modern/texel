@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Differential runner: the C++ CLI against the Java CLI on the same corpus target.
+
+Why this exists: the conformance gate compares codes and pixels, never "what the line actually
+says". What drifts between two implementations is diagnostic text, usage messages, and the bytes
+`--deps -` writes to stdout. This runner executes both CLIs and compares exit code, stdout and
+stderr byte for byte; the only normalisation is the program-name prefix, which is supposed to
+differ (`texel-compiler: ` vs `texel-compiler-cpp: `).
+
+Every target of a bindings case is compared with its own bindings — running only the first target
+would silently skip the rest, which is how a "816 compared, 0 mismatches" claim can be true and
+still uninformative.
+"""
+import argparse
+import hashlib
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import conformance as corpus  # noqa: E402  (same runner, same corpus walk; not a copy)
+
+PREFIX = re.compile(rb"^texel-compiler(?:-cpp)?: ", re.MULTILINE)
+
+
+def command_of(spec):
+    return [spec]
+
+
+def run(command, args, cwd):
+    done = subprocess.run(command + args, capture_output=True, cwd=str(cwd))
+    return done.returncode, done.stdout, done.stderr
+
+
+def normalize(data):
+    # 行尾先归一：Java 在 Windows 上把 System.out/err 的 '\n' 翻成 "\r\n"（平台文本模式），
+    # 而本 CLI 用二进制模式只写 '\n'。不归一就会把"传输层的行尾约定"当成 180 处诊断文本
+    # 不一致——那既不是语义差异，也不是任何一侧的缺陷。
+    return PREFIX.sub(b"PROG: ", data.replace(b"\r\n", b"\n"))
+
+
+def preview(data, limit):
+    return repr(normalize(data)[:limit].decode("utf-8", errors="surrogateescape"))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cpp", required=True, help="C++ CLI binary")
+    parser.add_argument("--java", required=True, help="Java CLI executable")
+    # 批处理文件不能直接 exec：Windows 上必须经 cmd /c。单独一个开关比让调用方
+    # 去拼 "cmd /c ..." 更可靠（引号在 cmd 与 python 之间会被吞一层）。
+    parser.add_argument("--java-wrapper", action="store_true",
+                        help="run --java through cmd /c (Windows .bat launcher)")
+    parser.add_argument("--conformance-dir", default=None)
+    parser.add_argument("--only", default=None)
+    # check 只比诊断，比不了像素：default 是关，开了之后每个 target 多跑两次 compile
+    # 并比解码后的 (宽, 高, RGBA8 sha256)——这是"两个实现真的画出同一张图"的唯一证据。
+    parser.add_argument("--pixels", action="store_true", help="also compare compiled pixels")
+    parser.add_argument("--work-dir", default=None)
+    parser.add_argument("--jobs", type=int, default=8)
+    args = parser.parse_args()
+    if args.conformance_dir:
+        corpus.CONF = Path(args.conformance_dir)
+        # 用例以 cwd=case_dir 启动，CONF 会同时当作子进程工作目录与 --asset-root 用：
+        # 相对路径在父进程解析一次、在子进程 cwd 下再解析一次，两次落在不同位置。
+        corpus.CONF = corpus.CONF.resolve()
+    # 两个 CLI 也都在 cwd=case_dir 下启动，相对路径必须先绝对化。
+    args.cpp = str(Path(shutil.which(args.cpp) or args.cpp).resolve())
+    args.java = str(Path(shutil.which(args.java) or args.java).resolve())
+
+    pixel_mismatches = []
+    compile_mismatches = []
+    error_compared = 0
+    decode_failures = []
+    pixel_compared = 0
+    if args.pixels:
+        # 不用 tempfile：Windows 上 mkdtemp 建出的目录带受保护 DACL（不继承父目录），
+        # 被测 CLI 作为子进程写它会 EACCES，两个实现会一起报 CLI003——那是环境假失败。
+        # 必须绝对化：每个用例都在 cwd=case_dir 下启动，相对路径会被解析成用例目录里的那一份。
+        work_root = (Path(args.work_dir) if args.work_dir
+                     else (Path(args.cpp).parent / "texel-diff-work")).resolve()
+        work_root.mkdir(parents=True, exist_ok=True)
+    mismatches = []
+    compared = 0
+    for suite, case_dir, mode in corpus.cases(["base", "v1"]):
+        if mode == "importer":
+            continue
+        if args.only and args.only not in case_dir.name:
+            continue
+        document = corpus.document_of(case_dir)
+        if document is None:
+            continue
+        work = case_dir
+        for target, values in corpus.targets_of(case_dir):
+            label = suite + "/" + case_dir.name + ("" if target is None else "#" + target)
+            common = ["--asset-root", str(work)] + corpus.bind_args(values)
+            ours = run(command_of(args.cpp), ["check", document] + common, work)
+            java_command = ["cmd", "/c", args.java] if args.java_wrapper else [args.java]
+            theirs = run(java_command, ["check", document] + common, work)
+            compared += 1
+            if (ours[0] != theirs[0] or normalize(ours[1]) != normalize(theirs[1])
+                    or normalize(ours[2]) != normalize(theirs[2])):
+                mismatches.append((label, ours, theirs))
+
+            if args.pixels:
+                observed = []
+                for tag, command in (("cpp", command_of(args.cpp)), ("java", java_command)):
+                    out_png = work_root / (case_dir.name + "-" + str(target) + "-" + tag + ".png")
+                    if out_png.exists():
+                        out_png.unlink()
+                    argv = ["compile", document, "--asset-root", str(work), "-o", str(out_png)]
+                    code, _, err = run(command, argv + corpus.bind_args(values), work)
+                    if code != 0:
+                        # 失败也要可比：比**归一化后的完整 stderr**，不能截断——两个程序名
+                        # 前缀长度不同，任何定长截断都会在相同诊断上切出不同的尾巴。
+                        observed.append(("exit", code, normalize(err)))
+                        continue
+                    try:
+                        width, height, rgba = corpus.png_ref.decode_rgba8(out_png.read_bytes())
+                        observed.append((width, height, hashlib.sha256(rgba).hexdigest()))
+                    except Exception as exc:
+                        decode_failures.append((label, tag, str(exc)))
+                        observed.append(None)
+                left, right = observed
+                if left is None or right is None:
+                    continue  # A decode failure is already reported separately.
+                left_error, right_error = left[0] == "exit", right[0] == "exit"
+                if left_error or right_error:
+                    if left_error and right_error:
+                        error_compared += 1
+                    if left != right:
+                        compile_mismatches.append((label, left, right))
+                else:
+                    pixel_compared += 1
+                    if left != right:
+                        pixel_mismatches.append((label, left, right))
+
+    for label, ours, theirs in mismatches[:20]:
+        print("MISMATCH " + label, flush=True)
+        print("  cpp  rc=" + str(ours[0]) + " out=" + preview(ours[1], 120)
+              + " err=" + preview(ours[2], 160), flush=True)
+        print("  java rc=" + str(theirs[0]) + " out=" + preview(theirs[1], 120)
+              + " err=" + preview(theirs[2], 160), flush=True)
+    for label, ours, theirs in pixel_mismatches[:10]:
+        print("PIXEL MISMATCH " + label, flush=True)
+        print("  cpp  " + repr(ours), flush=True)
+        print("  java " + repr(theirs), flush=True)
+    for label, ours, theirs in compile_mismatches[:10]:
+        print("COMPILE MISMATCH " + label, flush=True)
+        print("  cpp  " + repr(ours), flush=True)
+        print("  java " + repr(theirs), flush=True)
+    for label, tag, message in decode_failures[:10]:
+        print("PIXEL DECODE FAILURE " + label + " (" + tag + "): " + repr(message), flush=True)
+    print("compared " + str(compared) + ", mismatches " + str(len(mismatches)), flush=True)
+    if args.pixels:
+        if pixel_compared:
+            print(f"pixels compared {pixel_compared}, mismatches {len(pixel_mismatches)}",
+                  flush=True)
+        else:
+            print("no pixel comparisons performed", flush=True)
+        print(f"compile errors compared {error_compared}, compile mismatches "
+              f"{len(compile_mismatches)}, decode failures {len(decode_failures)}", flush=True)
+    # 一个用例都没比对时不能报成功：那等于「两个实现一致」这个结论没有证据。
+    # 保留「确实比对过且没有差异」返回 0 的行为。
+    if compared == 0 and (not args.pixels or pixel_compared == 0):
+        print("differential: 没有可比对的用例（compared " + str(compared)
+              + ", pixels " + str(pixel_compared) + "）", file=sys.stderr, flush=True)
+        return 2
+    return 1 if (mismatches or pixel_mismatches or compile_mismatches or decode_failures) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

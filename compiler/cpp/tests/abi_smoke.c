@@ -1,0 +1,134 @@
+/* 以 C11 编译：证明 texel.h 没有 C++ 依赖，且 ABI 形状对宿主可用。 */
+#include <stdio.h>
+#include <string.h>
+
+#include "texel.h"
+
+/* 声明 png、实际是 PXL 文本、且超过 64 MiB：kind 不符(PXL009)必须优先于文档字节上限
+   (PXL002)。顺序颠倒时同一份资产在两实现下报不同码。判据只看前 8 字节，所以用静态
+   缓冲区，不真的在堆上分配 64 MiB。 */
+
+static const char* kOversizedDoc =
+    "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,\"encoding\":\"char\",\"palette\":[\"FF0000FF\"],\"layers\":[{\"name\":\"base\",\"blend\":\"normal\",\"ops\":[{\"op\":\"stamp\",\"asset\":\"big\",\"x\":0,\"y\":0}]}],\"assets\":{\"big\":{\"kind\":\"png\",\"path\":\"big.png\"}}}";
+
+static unsigned char oversized[67108865];
+
+static texel_asset_status oversized_pxl(void* user, const char* logical_path,
+                                         size_t logical_path_len,
+                                         const unsigned char** out_bytes, size_t* out_size) {
+  (void)user;
+  /* 入口文档照常交回：texel_compile 的第一个参数是**逻辑路径**，字节也要经 resolver 拿。 */
+  static const char kEntry[] = "entry.pxl";
+  if (logical_path_len == sizeof(kEntry) - 1
+      && memcmp(logical_path, kEntry, logical_path_len) == 0) {
+    *out_bytes = (const unsigned char*)kOversizedDoc;
+    *out_size = strlen(kOversizedDoc);
+    return TEXEL_ASSET_OK;
+  }
+  oversized[0] = '{';
+  *out_bytes = oversized;
+  *out_size = sizeof(oversized);
+  return TEXEL_ASSET_OK;
+}
+
+static texel_asset_status no_assets(void* user, const char* logical_path,
+                                   size_t logical_path_len,
+                                   const unsigned char** out_bytes, size_t* out_size) {
+  (void)user;
+  (void)logical_path;
+  (void)logical_path_len;
+  (void)out_bytes;
+  (void)out_size;
+  return TEXEL_ASSET_MISSING;
+}
+
+int main(void) {
+  if (texel_abi_version() != TEXEL_ABI_VERSION) {
+    return 1;
+  }
+  if (texel_version() == NULL || texel_version()[0] == 0) {
+    return 1;
+  }
+  const char* capabilities = texel_capabilities_json();
+  if (capabilities == NULL || strstr(capabilities, "conformance_profile") == NULL) {
+    return 1;
+  }
+  texel_resolver resolver;
+  resolver.user = NULL;
+  resolver.read = no_assets;
+  texel_result* result = NULL;
+  /* 不存在的入口：缺依赖是 PXL009（语言层），不是宿主 I/O 错。
+     这里必须**只**接受 TEXEL_FORMAT_ERROR 并核对码，否则「把缺失资产误分类成 I/O 错误」
+     的回归仍会静默通过——这正是这条断言曾经的样子。 */
+  int status = texel_check("missing.pxl", &resolver, NULL, &result);
+  if (status != TEXEL_FORMAT_ERROR) {
+    texel_result_free(result);
+    return 1;
+  }
+  {
+    const char* code = texel_result_error_code(result);
+    if (code == NULL || strcmp(code, "PXL009") != 0) {
+      texel_result_free(result);
+      return 1;
+    }
+  }
+  texel_result_free(result);
+
+  /* 用法错误也必须交回句柄：头文件承诺成功与失败都返回结果，宿主统一 free。
+     这条曾被实现漏掉（直接 return 而不写 *out_result），宿主会拿未初始化指针去 free。 */
+  /* 回调交回超过 64 MiB、却不是 PNG 的资产，而文档把 kind 声明成 png：必须报 kind 不符
+     (PXL009)，不是文档字节上限(PXL002)。这条**不能**证明分类发生在复制之前：回调已把
+     指针交到库手里，而断言只看返回值。它证明的是分类**结论**正确——外加消息确实指向
+     类型不符，而不是把两种失败混成一个码。 */
+  {
+    texel_resolver big;
+    big.user = NULL;
+    big.read = oversized_pxl;
+    texel_result* large = NULL;
+    const int large_status = texel_compile("entry.pxl", &big, NULL, &large);
+    if (large_status != TEXEL_FORMAT_ERROR) {
+      texel_result_free(large);
+      return 1;
+    }
+    const char* large_code = texel_result_error_code(large);
+    /* 只对码还不够：PXL009 也用于"资源缺失"，那种情况下这条断言会静默通过。
+       消息里必须出现"声明类型与实际资源不符"，才说明走的是 kind 不符这一支。 */
+    const char* large_message = texel_result_error_message(large);
+    const int ok = large_code != NULL && strcmp(large_code, "PXL009") == 0
+        && large_message != NULL && strstr(large_message, "声明类型与实际资源不符") != NULL;
+    texel_result_free(large);
+    if (!ok) return 1;
+  }
+
+  result = NULL;
+  status = texel_check(NULL, &resolver, NULL, &result);
+  if (status != TEXEL_USAGE_ERROR || result == NULL) {
+    texel_result_free(result);
+    return 1;
+  }
+  /* 失败句柄的三个输出参数必须全部归零：宿主会无差别地读这些访问器，一对"有尺寸却
+     没有像素"的数字会让它在失败之后照样按宽高分配缓冲。 */
+  {
+    int width = -1;
+    int height = -1;
+    size_t rgba_size = (size_t)-1;
+    const unsigned char* pixels = texel_result_pixels(result, &width, &height, &rgba_size);
+    if (pixels != NULL || width != 0 || height != 0 || rgba_size != 0) {
+      texel_result_free(result);
+      return 1;
+    }
+    /* 缺依赖的句柄拿不到像素，但错误码仍必须可读。 */
+    /* 用法错误的句柄拿不到像素，但清单访问器仍必须交回**空串**（不是 NULL）：
+     * 头文件承诺任何句柄都能安全地读这些访问器。只判 NULL 会放过"返回了非空
+     * 垃圾"这种情况，所以还要确认首字节是终止符。 */
+    const char* deps = texel_result_dependencies_tsv(result);
+    if (deps == NULL || deps[0] != '\0') {
+      texel_result_free(result);
+      return 1;
+    }
+  }
+  texel_result_free(result);
+
+  printf("abi_smoke: OK\n");
+  return 0;
+}

@@ -28,6 +28,7 @@ from .doc import MAX_DOCUMENT_BYTES, Builder, ResolvedAsset
 from .errors import PxlError
 from .jsonx import JsonNumber
 from .resolver import CASE_MISMATCH, MISSING, OK
+from .raster import clip_area
 
 SUPPORTED_VERSIONS = (1,)
 
@@ -391,8 +392,10 @@ class Session(object):
         for name in sorted(asset_decls):
             normalized[name] = logicalpath.normalize(asset_decls[name].path, base_directory)
         # ---- 阶段 R2:按 ASCII 升序解析**被选中**的依赖
+        self.node_budget.add(1, logical_path, self.chain(logical_path))
+        self.raster_budget.add(builder.work, logical_path, self.chain(logical_path))
         resolved = {}
-        for name in _selected_assets(builder):
+        for name, stamps in _selected_assets(builder):
             decl = asset_decls[name]
             target = normalized[name]
             if decl.kind == "pxl":
@@ -423,8 +426,11 @@ class Session(object):
                 asset.height = image.height
                 asset.rgba = image.rgba
                 resolved[name] = asset
+            for stamp in stamps:
+                work = clip_area(builder.width, builder.height, stamp.ints["x"], stamp.ints["y"],
+                                 asset.width, asset.height)
+                self.raster_budget.add(work, logical_path, self.chain(logical_path))
         builder.assets = resolved
-        builder.recheck_raster()
         doc = builder.build()
         node = _Node(logical_path, doc, node_key, order)
         for asset in resolved.values():
@@ -449,11 +455,6 @@ class Session(object):
                     if seen_deep is None or joined > seen_deep:
                         node.max_depth[descendant] = joined
         self.nodes[node_key] = node
-        self.node_budget.add(1, logical_path, self.chain(logical_path))
-        # 会话全局光栅 = 本文档内部 op 的工作(每唯一节点一次) + asset stamp 的写入面积
-        # (每次 stamp 都计,§10.3)。与 Java 侧口径逐句一致。
-        self.raster_budget.add(doc.work + builder.asset_stamp_work(), logical_path,
-                               self.chain(logical_path))
         return node
 
     def _decode_png(self, target):
@@ -478,6 +479,10 @@ class Session(object):
             # §11.1:PXL009 含「声明类型与实际资源不符」。链由外层补(这里没有栈帧)。
             raise self.error("PXL009", "asset 声明为 png,但实际字节不是 PNG: " + target, target)
         self.add_file(target, "png", payload)
+        if any(budget.exceeded() for budget in (self.node_budget, self.file_budget,
+                                                self.byte_budget, self.pixel_budget,
+                                                self.raster_budget)):
+            return pngdec.Image(0, 0, None)
         try:
             width, height = pngdec.read_header(payload)
         except PxlError as failure:
@@ -626,13 +631,13 @@ def conflicting_source(candidate, asset_root, dependencies):
 
 
 def _selected_assets(builder):
-    """当前 target 实际选中的 asset 名(§9.1)。按 ASCII 升序返回。"""
-    selected = set()
+    """Group stamps by selected asset, in ASCII order (§9.1)."""
+    selected = {}
     for layer in builder.draft_layers:
         for op in layer.ops:
             if op.known and op.name == "stamp" and "asset" in op.raw:
-                selected.add(op.raw["asset"])
-    return sorted(selected)
+                selected.setdefault(op.raw["asset"], []).append(op)
+    return sorted(selected.items())
 
 
 def _dispatch_version(root):

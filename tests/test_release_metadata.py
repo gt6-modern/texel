@@ -50,6 +50,11 @@ FILES = {
         'class Capabilities {\n'
         '    static final String TEXT = "  \\"compiler_version\\": \\"0.2.0\\",\\n";\n'
         '}\n',
+    "compiler/cpp/CMakeLists.txt":
+        'project(texel_cpp VERSION 0.2.0 LANGUAGES CXX C)\n',
+    "compiler/cpp/src/cli/capabilities.cpp":
+        'const char* text = "  \\"compiler_version\\": \\"0.2.0\\",\\n";\n',
+    "compiler/cpp/include/texel.h": '#define TEXEL_VERSION_STRING "0.2.0"\n',
     "spec/conformance/capabilities/pxl-v1.json":
         '{\n  "compiler_version": "0.2.0"\n}\n',
     "CHANGELOG.md": "# Changelog\n\n## [0.2.0] - 2026-11-21\n\n- 升版。\n",
@@ -103,6 +108,11 @@ STALE = {
         'class Capabilities {\n'
         '    static final String TEXT = "  \\"compiler_version\\": \\"0.1.0\\",\\n";\n'
         '}\n',
+    "compiler/cpp/CMakeLists.txt":
+        'project(texel_cpp VERSION 0.1.0 LANGUAGES CXX C)\n',
+    "compiler/cpp/src/cli/capabilities.cpp":
+        'const char* text = "  \\"compiler_version\\": \\"0.1.0\\",\\n";\n',
+    "compiler/cpp/include/texel.h": '#define TEXEL_VERSION_STRING "0.1.0"\n',
 }
 
 
@@ -184,7 +194,7 @@ class ReleaseMetadataGateTest(unittest.TestCase):
         text = (ROOT / "docs" / "releasing.md").read_text(encoding="utf-8")
         missing = [relative for relative in read if relative not in text]
         self.assertEqual([], missing, "docs/releasing.md 的升版清单漏了: " + repr(missing))
-        self.assertIn("seven files", text, "清单口径要与实际数量一致")
+        self.assertIn("ten files", text, "清单口径要与实际数量一致")
 
     def page_of(self, relative):
         return (self.tree / relative).read_text(encoding="utf-8")

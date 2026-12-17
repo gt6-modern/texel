@@ -17,7 +17,7 @@
 from . import numlit
 from .errors import PxlError
 from .jsonx import JsonNumber
-from .raster import Surface, ZERO, blend_layer, clip_area, execute_ops, raster_work, to_texel
+from .raster import Surface, ZERO, blend_layer, execute_ops, raster_work, to_texel
 
 TIER_WIDTH = {"char": 1, "index": 2, "index4": 4}
 TIER_MAX_SLOT = {"char": 61, "index": 255, "index4": 65535}
@@ -563,24 +563,6 @@ class Builder(object):
                                              False, False, asset))
         return ("stamp", [b"\x00" * (cols * 4)] * height, op.ints["x"], op.ints["y"],
                 bool(op.raw.get("flipX", False)), bool(op.raw.get("flipY", False)), cols)
-
-    def asset_stamp_work(self):
-        """asset stamp 的写入面积之和(§10.3):按实际裁剪后的面积、每次 stamp 各计一次。
-
-        与 Java 侧 PxlCompiler.resolveAssets 逐句对应:同一口径,只是那边的累加发生在
-        R2 里、这里在 R2 之后统一算。
-        """
-        total = 0
-        for layer in self.draft_layers:
-            for op in layer.ops:
-                if not op.known or op.name != "stamp" or "asset" not in op.raw:
-                    continue
-                asset = self.assets.get(op.raw["asset"])
-                if asset is None or asset.width is None:
-                    continue
-                total += clip_area(self.width, self.height, op.ints["x"], op.ints["y"],
-                                   asset.width, asset.height)
-        return total
 
     # ------------------------------------------------------------ 阶段 7
 
