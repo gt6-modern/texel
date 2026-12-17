@@ -80,42 +80,53 @@ class FileSystemResolver(object):
         segments = [part for part in logical_path.split("/") if part]
         if not segments:
             return ESCAPE, None
-        current = self.root
-        folded_any = False
-        for segment in segments:
+        return self._fetch_from(self.root, segments, 0, False)
+
+    def _fetch_from(self, current, segments, index, folded_any):
+        folded = folded_any
+        while index < len(segments):
+            segment = segments[index]
             if _file_type(current) != 0o040000:
                 return MISSING, None
             try:
                 names = sorted(entry.name for entry in current.iterdir())
             except (FileNotFoundError, NotADirectoryError, RuntimeError):
                 return MISSING, None
-            actual = None
             if segment in names:
-                actual = segment
+                candidates = [segment]
+                is_folded = False
             else:
-                folded = segment.lower()
-                for name in names:
-                    if name.lower() == folded:
-                        actual = name
-                        break
-                if actual is None:
+                folded_segment = segment.lower()
+                candidates = [name for name in names if name.lower() == folded_segment]
+                if not candidates:
                     return MISSING, None
-                # 逐段折叠命中还不能定论：§8.2 的 CASE_MISMATCH 判的是整条逻辑路径折叠后
-                # 与现有文件相等。按实际拼写继续走，到尽头确认文件存在后再报。
-                folded_any = True
-            current = current / actual
-            # 越界必须在枚举下一段之前判掉（A2）：否则外部目录项的存在性会泄露成 PXL009。
-            if _escapes(current, self.root):
-                return ESCAPE, None
+                is_folded = True
+            if len(candidates) == 1:
+                nxt = current / candidates[0]
+                if _escapes(nxt, self.root):
+                    return ESCAPE, None
+                current = nxt
+                folded = folded or is_folded
+                index += 1
+                continue
+            escaped = False
+            for candidate in candidates:
+                nxt = current / candidate
+                if _escapes(nxt, self.root):
+                    escaped = True
+                    continue
+                status, data = self._fetch_from(nxt, segments, index + 1, folded or is_folded)
+                if status in (OK, CASE_MISMATCH):
+                    return status, data
+                if status == ESCAPE:
+                    escaped = True
+            return (ESCAPE, None) if escaped else (MISSING, None)
         try:
             real_root = self.root.resolve(strict=True)
             real_target = current.resolve(strict=True)
         except (FileNotFoundError, NotADirectoryError, RuntimeError):
-            # 悬垂链接：目标不存在。若它**指向 root 之外**，判 ESCAPE —— 否则错误码取决于
-            # 「root 外那个文件恰好存不存在」，而且会与 Java 分叉（发布态复核 F-R7-03）。
             try:
                 if _file_type(current, follow_symlinks=False) == 0o120000:
-                    # Path.readlink() 是 3.9+；3.8 上会抛 AttributeError（发布态复核 P2）。
                     link = Path(os.readlink(str(current)))
                     resolved = link if link.is_absolute() else (current.parent / link)
                     root_now = self.root.resolve(strict=False)
@@ -128,8 +139,7 @@ class FileSystemResolver(object):
             return ESCAPE, None
         if _file_type(real_target) != 0o100000:
             return MISSING, None
-        if folded_any:
-            # 整条路径存在、在 root 内、是普通文件，只是拼写只能靠大小写折叠对上。
+        if folded:
             return CASE_MISMATCH, None
         try:
             return OK, real_target.read_bytes()
