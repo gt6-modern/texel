@@ -39,8 +39,8 @@ class GovernanceWorkflowTest(unittest.TestCase):
     def test_gradle_distribution_is_verified(self):
         # Update distributionUrl, its SHA-256, and this assertion together on upgrades.
         text = (ROOT / 'compiler/java/gradle/wrapper/gradle-wrapper.properties').read_text(encoding='utf-8')
-        self.assertIn('gradle-9.2.1-bin.zip', text)
-        self.assertIn('distributionSha256Sum=72f44c9f8ebcb1af43838f45ee5c4aa9c5444898b3468ab3f4af7b6076c5bc3f', text)
+        self.assertIn('gradle-9.9.3-bin.zip', text)
+        self.assertIn('distributionSha256Sum=4f2135b741f272acc88c168a52202a0a63fceee0cd61ee753da79694cd2b1e4b', text)
 
 
 if __name__ == '__main__':
