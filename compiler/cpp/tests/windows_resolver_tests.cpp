@@ -110,6 +110,10 @@ int main() {
         "windows: case folding is CASE_MISMATCH, not OK");
   check(resolver.resolve("Parts/missing.pxl", "").status == texel::ResolveStatus::kMissing,
         "windows: missing stays distinct from case mismatch");
+  // 混合用例：目录段只差大小写（实际存在的是 parts/），末段不存在 → 整条路径折叠后不
+  // 等于任何现有文件，按 §8.2 是 MISSING 而不是 CASE_MISMATCH。
+  check(resolver.resolve("parts/missing.pxl", "").status == texel::ResolveStatus::kMissing,
+        "windows: folded directory with a missing leaf is MISSING");
   // 规范 Extension §7 把反斜杠与 .. 都判成 PXL008（逻辑路径非法），那个判定在 logical_path 层，
   // 不在这里。resolver 的契约是「绝不把根外的内容当成功读回来」，所以这里断言的是那条性质。
   const texel::ResolveResult backslash = resolver.resolve("..\\outside\\secret.pxl", "");

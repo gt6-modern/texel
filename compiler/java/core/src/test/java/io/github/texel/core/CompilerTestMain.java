@@ -101,6 +101,23 @@ public final class CompilerTestMain {
                         "显式声明的拼写不匹配");
                 equal(AssetResolver.Status.CASE_MISMATCH, mem.resolve("A.pxl").status(),
                         "折叠后才相等的键也算拼写不匹配");
+                equal(AssetResolver.Status.MISSING, mem.resolve("Parts/missing.pxl").status(),
+                        "折叠目录+不存在末段 → 整条路径不存在，MISSING");
+            }
+        });
+        run("v1.resolver-file-case-scope", new Body() {
+            public void run() throws Exception {
+                java.nio.file.Path root = java.nio.file.Files.createTempDirectory("resolver-case");
+                java.nio.file.Path parts = root.resolve("parts");
+                java.nio.file.Files.createDirectory(parts);
+                java.nio.file.Files.write(parts.resolve("blade.pxl"), "x".getBytes(UTF8));
+                FileAssetResolver resolver = FileAssetResolver.rootedAt(root);
+                equal(AssetResolver.Status.OK, resolver.resolve("parts/blade.pxl").status(),
+                        "精确拼写 OK");
+                equal(AssetResolver.Status.CASE_MISMATCH, resolver.resolve("Parts/blade.pxl").status(),
+                        "整条路径折叠后与现有文件相等 → CASE_MISMATCH");
+                equal(AssetResolver.Status.MISSING, resolver.resolve("Parts/missing.pxl").status(),
+                        "折叠目录+不存在末段 → MISSING");
             }
         });
     }
@@ -1283,7 +1300,7 @@ public final class CompilerTestMain {
      * exit 0；CI 里 grep "COMPILER_UNITS=68" 会把「66 跑 + 2 跳过」和「68 全跑」混为一谈。
      * 断言 executed + SKIPPED == 总数，并限定跳过名单，才让这个数字可信。
      */
-    private static final int EXPECTED_TOTAL = 75;
+    private static final int EXPECTED_TOTAL = 76;
 
     private static final java.util.Set<String> ALLOWED_SKIPS =
             new java.util.HashSet<String>(java.util.Arrays.asList(

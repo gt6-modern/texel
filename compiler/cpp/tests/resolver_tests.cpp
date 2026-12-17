@@ -112,6 +112,12 @@ int main() {
         "resolver: case mismatch is distinct from missing");
   check(resolver.resolve("parts/missing.pxl", "").status == texel::ResolveStatus::kMissing,
         "resolver: missing");
+  // 混合用例：目录段只有大小写不同（实际是 parts/），末段却不存在 —— 整条逻辑路径折叠后
+  // 并不等于任何现有文件，所以是 MISSING（PXL009），不是拼写不符（PXL008）。
+  check(resolver.resolve("Parts/missing.pxl", "").status == texel::ResolveStatus::kMissing,
+        "resolver: folded directory with a missing leaf is MISSING");
+  check(resolver.resolve("Parts/Blade.pxl", "").status == texel::ResolveStatus::kCaseMismatch,
+        "resolver: whole path matching only after folding is still a case mismatch");
   // Extension 8.3：内存 fixture 必须给出与真实目录相同的三分判定，否则大小写规则只能
   // 在 Windows 上被测到，平台无关的语料就用不上它了。
   texel::MemoryResolver memory;
@@ -122,6 +128,8 @@ int main() {
         "memory resolver: case mismatch is distinct from missing");
   check(memory.resolve("parts/absent.pxl", "").status == texel::ResolveStatus::kMissing,
         "memory resolver: missing");
+  check(memory.resolve("Parts/missing.pxl", "").status == texel::ResolveStatus::kMissing,
+        "memory resolver: folded directory with a missing leaf is MISSING");
   check(resolver.resolve("../outside/secret.pxl", "").status == texel::ResolveStatus::kEscape,
         "resolver: dotdot segment is escape");
   if (file_link) {

@@ -81,6 +81,7 @@ class FileSystemResolver(object):
         if not segments:
             return ESCAPE, None
         current = self.root
+        folded_any = False
         for segment in segments:
             if _file_type(current) != 0o040000:
                 return MISSING, None
@@ -88,13 +89,21 @@ class FileSystemResolver(object):
                 names = sorted(entry.name for entry in current.iterdir())
             except (FileNotFoundError, NotADirectoryError, RuntimeError):
                 return MISSING, None
-            if segment not in names:
+            actual = None
+            if segment in names:
+                actual = segment
+            else:
                 folded = segment.lower()
                 for name in names:
                     if name.lower() == folded:
-                        return CASE_MISMATCH, None
-                return MISSING, None
-            current = current / segment
+                        actual = name
+                        break
+                if actual is None:
+                    return MISSING, None
+                # 逐段折叠命中还不能定论：§8.2 的 CASE_MISMATCH 判的是整条逻辑路径折叠后
+                # 与现有文件相等。按实际拼写继续走，到尽头确认文件存在后再报。
+                folded_any = True
+            current = current / actual
             # 越界必须在枚举下一段之前判掉（A2）：否则外部目录项的存在性会泄露成 PXL009。
             if _escapes(current, self.root):
                 return ESCAPE, None
@@ -119,6 +128,9 @@ class FileSystemResolver(object):
             return ESCAPE, None
         if _file_type(real_target) != 0o100000:
             return MISSING, None
+        if folded_any:
+            # 整条路径存在、在 root 内、是普通文件，只是拼写只能靠大小写折叠对上。
+            return CASE_MISMATCH, None
         try:
             return OK, real_target.read_bytes()
         except (FileNotFoundError, NotADirectoryError, RuntimeError):

@@ -67,19 +67,25 @@ public final class FileAssetResolver implements AssetResolver {
         }
         String[] segments = logicalPath.split("/");
         Path current = root;
+        boolean foldedAny = false;
         for (int index = 0; index < segments.length; index++) {
             String segment = segments[index];
             if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment)) {
                 return Result.of(Status.ESCAPE);
             }
-            Path next = current.resolve(segment);
             // (1) 逐段校验实际拼写：目录里必须有**逐字节相同**的这个名字。
-            if (!hasExactChild(current, segment)) {
-                if (hasCaseInsensitiveChild(current, segment)) {
-                    return Result.of(Status.CASE_MISMATCH);
+            String actual = exactChild(current, segment);
+            if (actual == null) {
+                String folded = caseInsensitiveChild(current, segment);
+                if (folded == null) {
+                    return Result.of(Status.MISSING);
                 }
-                return Result.of(Status.MISSING);
+                // 只靠大小写折叠命中还不能定论：§8.2 的 CASE_MISMATCH 判的是**整条逻辑路径**
+                // 折叠后与现有文件相等。按实际拼写继续走，走到尽头确认文件存在后再报。
+                foldedAny = true;
+                actual = folded;
             }
+            Path next = current.resolve(actual);
             // 越界必须在**枚举下一段之前**判掉：否则外部目录的存在性会泄露成 PXL009
             // （目标存在报 PXL008、不存在报 PXL009；发布态复核 A2）。
             if (escapesRoot(next)) {
@@ -98,6 +104,10 @@ public final class FileAssetResolver implements AssetResolver {
             Path real = current.toRealPath();
             if (!real.startsWith(root)) {
                 return Result.of(Status.ESCAPE);
+            }
+            if (foldedAny) {
+                // 整条路径存在、在 root 内、类型也对，只是拼写只能靠大小写折叠对上。
+                return Result.of(Status.CASE_MISMATCH);
             }
             // 必须先看大小再读：64 MiB + 1 的源文件在 48 MiB 堆下会先死在 readAllBytes，
             // 规范要求的 PXL002 根本没机会抛（R04）。
@@ -172,18 +182,22 @@ public final class FileAssetResolver implements AssetResolver {
             return false;
         }
     }
-    private static boolean hasExactChild(Path directory, String name) {
-        List<String> children = list(directory);
-        return children.contains(name);
-    }
-
-    private static boolean hasCaseInsensitiveChild(Path directory, String name) {
+    private static String exactChild(Path directory, String name) {
         for (String child : list(directory)) {
-            if (child.equalsIgnoreCase(name)) {
-                return true;
+            if (child.equals(name)) {
+                return child;
             }
         }
-        return false;
+        return null;
+    }
+
+    private static String caseInsensitiveChild(Path directory, String name) {
+        for (String child : list(directory)) {
+            if (child.equalsIgnoreCase(name)) {
+                return child;
+            }
+        }
+        return null;
     }
 
     private static List<String> list(Path directory) {

@@ -583,7 +583,8 @@ bool escapes_root(const fs::path& path, const fs::path& root) {
 }
 
 ResolveStatus match_segment(const fs::path& current, const fs::path& root,
-                            const fs::path& checked, const std::string& segment, FileHandle& dir) {
+                            const fs::path& checked, const std::string& segment, FileHandle& dir,
+                            std::string* actual) {
   const auto missing = [&] {
     return escapes_root(current, root)
         ? ResolveStatus::kEscape : ResolveStatus::kMissing;
@@ -613,10 +614,14 @@ ResolveStatus match_segment(const fs::path& current, const fs::path& root,
 
   bool folded = false;
   const std::string folded_segment = ascii_lower(segment);
+  std::string folded_name;  // 只靠大小写折叠命中的实际拼写（回给调用方继续走）
   const auto match = [&](const fs::path& filename) {
     const std::string name = to_bytes(filename);
     if (name == segment) return true;
-    folded = folded || ascii_lower(name) == folded_segment;
+    if (ascii_lower(name) == folded_segment) {
+      if (!folded) folded_name = name;
+      folded = true;
+    }
     return false;
   };
 #ifdef _WIN32
@@ -660,7 +665,11 @@ ResolveStatus match_segment(const fs::path& current, const fs::path& root,
   }
   if (failure) throw_io("枚举目录失败: " + current.string() + ": " + failure.message());
 #endif
-  return folded ? ResolveStatus::kCaseMismatch : ResolveStatus::kMissing;
+  if (folded) {
+    if (actual != nullptr) *actual = folded_name;
+    return ResolveStatus::kCaseMismatch;
+  }
+  return ResolveStatus::kMissing;
 }
 
 }  // namespace
@@ -700,19 +709,29 @@ ResolveResult FileResolver::resolve_file(const std::string& logical_path,
   fs::path checked = root;
   unsigned hops = 0;
   bool missing = false;
+  bool folded_any = false;  // 途中某段只靠大小写折叠命中
   for (const std::string& segment : split_segments(logical_path)) {
     if (segment.empty() || segment == "." || segment == "..") {
       return ResolveResult::of(ResolveStatus::kEscape);
     }
     FileHandle dir;
-    const ResolveStatus spelling = match_segment(current, root, checked, segment, dir);
+    std::string actual;
+    ResolveStatus spelling = match_segment(current, root, checked, segment, dir, &actual);
+    if (spelling == ResolveStatus::kCaseMismatch) {
+      // 逐段折叠命中还不能定论：§8.2/§8.3 的 CASE_MISMATCH 判的是**整条逻辑路径**在折叠后
+      // 与现有文件相等。中途折叠然而后段不存在属于「该逻辑路径不存在」，要报 MISSING。
+      // 继续按实际拼写往下走，走到尽头确认文件存在后再报拼写不符。
+      folded_any = true;
+      spelling = ResolveStatus::kOk;
+    }
     if (spelling != ResolveStatus::kOk) return ResolveResult::of(spelling);
     // Check the new component before enumerating its children. Keep the
     // verified parent open rather than rewalking the logical path from root.
-    if (!walk_inside(fs::path(segment), root, checked, hops, missing, &dir)) {
+    const std::string& navigated = actual.empty() ? segment : actual;
+    if (!walk_inside(fs::path(navigated), root, checked, hops, missing, &dir)) {
       return ResolveResult::of(ResolveStatus::kEscape);
     }
-    current /= segment;
+    current /= navigated;
   }
 
   std::error_code failure;
@@ -748,6 +767,11 @@ ResolveResult FileResolver::resolve_file(const std::string& logical_path,
   if (!handle_real_path(file, &real, &handle_why)) throw_io(handle_why + ": " + current.string());
   if (!is_within(real, root) || !matches_validated_object(file, expected)) {
     return ResolveResult::of(ResolveStatus::kEscape);
+  }
+  if (folded_any) {
+    // 整条路径存在、在 root 内、类型也对，只是拼写只能靠大小写折叠对上——这才是
+    // CASE_MISMATCH（PXL008）。此前在读字节之前就返回，省掉无谓的 I/O。
+    return ResolveResult::of(ResolveStatus::kCaseMismatch);
   }
   // 先看大小再读：超大文件在整块读取之前就必须被分类。
   std::uintmax_t size = 0;
