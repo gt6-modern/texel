@@ -185,21 +185,50 @@ int main() {
           "resolver: follows internal directory link");
     check(resolver.resolve("indir/Blade.pxl", "").status == texel::ResolveStatus::kCaseMismatch,
           "resolver: exact spelling through internal directory link");
-    // 24 层、每层两个仅大小写不同的目录别名：不记忆失败子树就会走成 2^24 条分支。
+    // 24 层、每层两个仅大小写不同的目录别名（AA / Aa）：不记忆失败子树就会走成 2^24 条分支。
+    // 大小写不敏感的文件系统（Windows / macOS 默认）上 AA 与 Aa 是同一个目录项，第二个别名
+    // 建不出来，多别名歧义也不存在——这条回归只在区分大小写的文件系统上有意义。
     const auto root = sandbox / "root";
+    bool alias_chain = true;
     fs::path previous = root;
-    for (int level = 0; level < 24; ++level) {
+    for (int level = 0; level < 24 && alias_chain; ++level) {
       const auto following = root / (".level" + std::to_string(level + 1));
       fs::create_directory(following);
-      fs::create_directory_symlink(following, previous / "AA");
-      fs::create_directory_symlink(following, previous / "Aa");
+      try {
+        fs::create_directory_symlink(following, previous / "AA");
+      } catch (const fs::filesystem_error& failure) {
+        if (!is_permission_error(failure)) {
+          std::printf("FAIL alias chain fixture: %s\n", failure.what());
+          return 1;
+        }
+        alias_chain = false;
+        break;
+      }
+      if (fs::exists(previous / "Aa")) {
+        alias_chain = false;   // 大小写不敏感：两个名字是同一个目录项。
+        break;
+      }
+      try {
+        fs::create_directory_symlink(following, previous / "Aa");
+      } catch (const fs::filesystem_error& failure) {
+        if (!is_permission_error(failure)) {
+          std::printf("FAIL alias chain fixture: %s\n", failure.what());
+          return 1;
+        }
+        alias_chain = false;
+        break;
+      }
       previous = following;
     }
-    std::string aliased;
-    for (int level = 0; level < 24; ++level) aliased += "aa/";
-    aliased += "missing.pxl";
-    check(resolver.resolve(aliased, "").status == texel::ResolveStatus::kMissing,
-          "resolver: repeated alias searches are remembered by directory identity");
+    if (alias_chain) {
+      std::string aliased;
+      for (int level = 0; level < 24; ++level) aliased += "aa/";
+      aliased += "missing.pxl";
+      check(resolver.resolve(aliased, "").status == texel::ResolveStatus::kMissing,
+            "resolver: repeated alias searches are remembered by directory identity");
+    } else {
+      std::printf("SKIP alias chain: 文件系统区分大小写或无法建两个仅大小写不同的别名\n");
+    }
   }
 
   // 同一段有两个仅大小写不同的兄弟目录时，完整折叠路径在哪个分支里都必须被找到。
