@@ -386,6 +386,33 @@ public final class CompilerTestMain {
                         "悬垂的越界链接也必须判逃逸");
             }
         });
+        run("v1.resolver-case-alias-chain", new Body() {
+            public void run() throws Exception {
+                // 24 层、每层两个仅大小写不同的目录别名（AA / Aa）：不按目录身份记忆失败搜索
+                // 就会走成 2^24 条分支，命中记忆后应为线性且很快返回。
+                java.nio.file.Path root = java.nio.file.Files.createTempDirectory("resolver-alias");
+                java.nio.file.Path previous = root;
+                for (int level = 0; level < 24; ++level) {
+                    java.nio.file.Path following = root.resolve(".level" + (level + 1));
+                    java.nio.file.Files.createDirectory(following);
+                    try {
+                        java.nio.file.Files.createSymbolicLink(previous.resolve("AA"), following);
+                        java.nio.file.Files.createSymbolicLink(previous.resolve("Aa"), following);
+                    } catch (UnsupportedOperationException | java.io.IOException notAllowed) {
+                        skipped("该平台不允许建符号链接");
+                    }
+                    previous = following;
+                }
+                StringBuilder logical = new StringBuilder();
+                for (int level = 0; level < 24; ++level) {
+                    logical.append("aa/");
+                }
+                logical.append("missing.pxl");
+                FileAssetResolver resolver = FileAssetResolver.rootedAt(root);
+                equal(AssetResolver.Status.MISSING, resolver.resolve(logical.toString()).status(),
+                        "同一目录经多个别名重复到达时必须按目录身份记忆，不能指数级重复搜索");
+            }
+        });
     }
 
     // ------------------------------------------------------------ 缓存不得绕过深度校验（§10.4）
@@ -1300,12 +1327,13 @@ public final class CompilerTestMain {
      * exit 0；CI 里 grep "COMPILER_UNITS=68" 会把「66 跑 + 2 跳过」和「68 全跑」混为一谈。
      * 断言 executed + SKIPPED == 总数，并限定跳过名单，才让这个数字可信。
      */
-    private static final int EXPECTED_TOTAL = 76;
+    private static final int EXPECTED_TOTAL = 77;
 
     private static final java.util.Set<String> ALLOWED_SKIPS =
             new java.util.HashSet<String>(java.util.Arrays.asList(
                     "v1.resolver-follows-final-symlink",
-                    "v1.resolver-rejects-symlink-escape"));
+                    "v1.resolver-rejects-symlink-escape",
+                    "v1.resolver-case-alias-chain"));
 
     private static void run(String name, Body body) {
         executed++;

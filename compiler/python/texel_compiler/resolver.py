@@ -80,9 +80,36 @@ class FileSystemResolver(object):
         segments = [part for part in logical_path.split("/") if part]
         if not segments:
             return ESCAPE, None
-        return self._fetch_from(self.root, segments, 0, False)
+        return self._fetch_from(self.root, segments, 0, False, {})
 
-    def _fetch_from(self, current, segments, index, folded_any):
+    @staticmethod
+    def _directory_identity(path):
+        """目录身份（(st_dev, st_ino)）；不可得或退化值时返回 None，此时不记忆。"""
+        try:
+            info = os.stat(str(path))
+        except (FileNotFoundError, NotADirectoryError, RuntimeError):
+            return None
+        if info.st_ino == 0:
+            return None
+        return (info.st_dev, info.st_ino)
+
+    def _fetch_from(self, current, segments, index, folded_any, memo):
+        """带记忆的入口：把失败（MISSING / ESCAPE）的子树搜索按「目录身份 + 剩余路径起点」
+        记下，同一目录经不同大小写别名再次到达时直接复用，避免歧义分支沿别名指数级重复
+        搜索（契约 2）。成功分支直接返回，不缓存；包含/逃逸检查每次进入前照常执行。
+        """
+        if index >= len(segments):
+            return self._fetch_from_uncached(current, segments, index, folded_any, memo)
+        identity = self._directory_identity(current)
+        key = (identity, index) if identity is not None else None
+        if key is not None and key in memo:
+            return memo[key]
+        status = self._fetch_from_uncached(current, segments, index, folded_any, memo)
+        if key is not None and status[0] in (MISSING, ESCAPE):
+            memo[key] = status
+        return status
+
+    def _fetch_from_uncached(self, current, segments, index, folded_any, memo):
         folded = folded_any
         while index < len(segments):
             segment = segments[index]
@@ -115,7 +142,7 @@ class FileSystemResolver(object):
                 if _escapes(nxt, self.root):
                     escaped = True
                     continue
-                status, data = self._fetch_from(nxt, segments, index + 1, folded or is_folded)
+                status, data = self._fetch_from(nxt, segments, index + 1, folded or is_folded, memo)
                 if status in (OK, CASE_MISMATCH):
                     return status, data
                 if status == ESCAPE:

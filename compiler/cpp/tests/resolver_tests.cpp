@@ -185,6 +185,37 @@ int main() {
           "resolver: follows internal directory link");
     check(resolver.resolve("indir/Blade.pxl", "").status == texel::ResolveStatus::kCaseMismatch,
           "resolver: exact spelling through internal directory link");
+    // 24 层、每层两个仅大小写不同的目录别名：不记忆失败子树就会走成 2^24 条分支。
+    const auto root = sandbox / "root";
+    fs::path previous = root;
+    for (int level = 0; level < 24; ++level) {
+      const auto following = root / (".level" + std::to_string(level + 1));
+      fs::create_directory(following);
+      fs::create_directory_symlink(following, previous / "AA");
+      fs::create_directory_symlink(following, previous / "Aa");
+      previous = following;
+    }
+    std::string aliased;
+    for (int level = 0; level < 24; ++level) aliased += "aa/";
+    aliased += "missing.pxl";
+    check(resolver.resolve(aliased, "").status == texel::ResolveStatus::kMissing,
+          "resolver: repeated alias searches are remembered by directory identity");
+  }
+
+  // 同一段有两个仅大小写不同的兄弟目录时，完整折叠路径在哪个分支里都必须被找到。
+  // 目录名避开已有的 parts，否则精确匹配会先命中。大小写不敏感的文件系统上两个名字
+  // 是同一个目录，这条断言退化为单分支，由 Linux CI 覆盖多分支情形。
+  {
+    const auto root = sandbox / "root";
+    fs::create_directory(root / "GEAR");
+    fs::create_directory(root / "Gear");
+    write_file(root / "Gear" / "blade.pxl", "hello");
+    if (!fs::exists(root / "GEAR" / "blade.pxl")) {
+      check(resolver.resolve("gear/blade.pxl", "").status == texel::ResolveStatus::kCaseMismatch,
+            "resolver: folded match found in a later sibling branch");
+      check(resolver.resolve("gear/absent.pxl", "").status == texel::ResolveStatus::kMissing,
+            "resolver: missing in every folded sibling branch is MISSING");
+    }
   }
 
   // 段级包含：Windows 上大小写不敏感、POSIX 上敏感。真机 Windows 门禁之外，

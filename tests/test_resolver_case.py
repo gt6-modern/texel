@@ -1,8 +1,10 @@
 """§8.2：CASE_MISMATCH 判的是**整条逻辑路径**折叠后与现有文件相等——
 目录段仅大小写不同而末段不存在时，该逻辑路径并不存在，应为 MISSING（PXL009）。"""
 
+import os
 import shutil
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -41,6 +43,59 @@ class CaseMismatchScopeTest(unittest.TestCase):
         mem = resolver.MemoryResolver({"parts/blade.pxl": b"hello"})
         self.assertEqual(resolver.CASE_MISMATCH, mem.fetch("Parts/blade.pxl")[0])
         self.assertEqual(resolver.MISSING, mem.fetch("Parts/missing.pxl")[0])
+
+
+class CaseFoldedSiblingBranchTest(unittest.TestCase):
+    """兄弟目录仅大小写不同（GEAR 与 Gear）：完整折叠路径在任何一支里都必须被找到。"""
+
+    def test_folded_match_in_later_sibling_branch(self):
+        base = WORK / "siblings"
+        if base.exists():
+            shutil.rmtree(base)
+        root = base / "root"
+        (root / "GEAR").mkdir(parents=True)
+        (root / "Gear").mkdir(exist_ok=True)
+        (root / "Gear" / "blade.pxl").write_text("hello", encoding="utf-8")
+        try:
+            if (root / "GEAR" / "blade.pxl").exists():
+                self.skipTest("大小写不敏感的文件系统上两个名字是同一个目录")
+            resolver_ = resolver.FileSystemResolver(root)
+            self.assertEqual(resolver.CASE_MISMATCH, resolver_.fetch("gear/blade.pxl")[0])
+            self.assertEqual(resolver.MISSING, resolver_.fetch("gear/absent.pxl")[0])
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+
+class AmbiguousAliasTerminationTest(unittest.TestCase):
+    """24 层、每层两个仅大小写不同的目录别名（AA / Aa）：不记忆失败子树就会走成 2^24。"""
+
+    def test_chain_of_case_aliases_terminates_quickly(self):
+        base = WORK / "memo"
+        if base.exists():
+            shutil.rmtree(base)
+        base.mkdir(parents=True)
+        try:
+            root = base / "root"
+            root.mkdir()
+            depth = 24
+            previous = root
+            try:
+                for level in range(depth):
+                    following = root / (".level%d" % (level + 1))
+                    following.mkdir()
+                    for alias in ("AA", "Aa"):
+                        os.symlink(str(following), str(previous / alias), target_is_directory=True)
+                    previous = following
+            except (OSError, NotImplementedError):
+                self.skipTest("该平台不允许创建符号链接（Windows 需开发者模式/特权）")
+            logical = ("aa/" * depth) + "missing.pxl"
+            started = time.monotonic()
+            status = resolver.FileSystemResolver(root).fetch(logical)[0]
+            elapsed = time.monotonic() - started
+            self.assertEqual(resolver.MISSING, status)
+            self.assertLess(elapsed, 10.0, "失败搜索必须按目录身份记忆，不能指数级重复")
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
 
 
 if __name__ == "__main__":

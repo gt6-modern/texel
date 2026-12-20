@@ -65,7 +65,76 @@ public final class FileAssetResolver implements AssetResolver {
         if (logicalPath == null || logicalPath.isEmpty()) {
             throw new NullPointerException("logicalPath");
         }
-        return resolveFrom(root, logicalPath.split("/"), 0, false, expectedKind);
+        return resolveFrom(root, logicalPath.split("/"), 0, false, expectedKind,
+                new java.util.HashMap<SearchKey, Status>());
+    }
+
+    /**
+     * 带记忆的入口：把失败（MISSING / ESCAPE）的子树搜索按「目录身份 + 剩余路径起点」记下，
+     * 同一目录经不同大小写别名再次到达时直接复用，避免歧义分支沿别名指数级重复搜索
+     * （契约 2）。成功分支直接返回，不缓存；包含/逃逸检查每次进入前照常执行。
+     */
+    private Result resolveFrom(Path current, String[] segments, int index, boolean foldedAny,
+                               String expectedKind, java.util.Map<SearchKey, Status> memo) {
+        Object identity = index < segments.length ? directoryKey(current) : null;
+        SearchKey key = identity == null ? null : new SearchKey(identity, index);
+        if (key != null) {
+            Status remembered = memo.get(key);
+            if (remembered != null) {
+                return Result.of(remembered);
+            }
+        }
+        Result result = resolveFromUncached(current, segments, index, foldedAny, expectedKind, memo);
+        if (key != null) {
+            Status status = result.status();
+            if (status == Status.MISSING || status == Status.ESCAPE) {
+                memo.put(key, status);
+            }
+        }
+        return result;
+    }
+
+    /** 目录身份（fileKey）；不可得时返回 null，此时不记忆、行为与未优化一致。 */
+    private static Object directoryKey(Path path) {
+        try {
+            return Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class)
+                    .fileKey();
+        } catch (NoSuchFileException missing) {
+            return null;
+        } catch (NotDirectoryException notDirectory) {
+            return null;
+        } catch (java.nio.file.FileSystemLoopException loop) {
+            return null;
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
+    }
+
+    /** 记忆键：目录身份 + 剩余路径起点。 */
+    private static final class SearchKey {
+        private final Object directory;
+        private final int index;
+        private final int hash;
+
+        SearchKey(Object directory, int index) {
+            this.directory = directory;
+            this.index = index;
+            this.hash = directory.hashCode() * 31 + index;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (!(other instanceof SearchKey)) {
+                return false;
+            }
+            SearchKey that = (SearchKey) other;
+            return index == that.index && directory.equals(that.directory);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
     }
 
     /**
@@ -73,8 +142,8 @@ public final class FileAssetResolver implements AssetResolver {
      * （排序后）顺序试一遍：任一支能走到完整文件即算命中，一支都不行才是 MISSING。
      * 结果因此与目录枚举顺序无关（契约 2），也不会在一支缺失时漏掉另一支里的完整折叠路径。
      */
-    private Result resolveFrom(Path current, String[] segments, int index, boolean foldedAny,
-                               String expectedKind) {
+    private Result resolveFromUncached(Path current, String[] segments, int index, boolean foldedAny,
+                                       String expectedKind, java.util.Map<SearchKey, Status> memo) {
         boolean folded = foldedAny;
         for (; index < segments.length; ++index) {
             String segment = segments[index];
@@ -110,7 +179,8 @@ public final class FileAssetResolver implements AssetResolver {
                     escaped = true;
                     continue;
                 }
-                Result result = resolveFrom(next, segments, index + 1, folded || isFolded, expectedKind);
+                Result result = resolveFrom(next, segments, index + 1, folded || isFolded,
+                        expectedKind, memo);
                 if (result.status() == Status.OK || result.status() == Status.CASE_MISMATCH
                         || result.status() == Status.TOO_LARGE) {
                     return result;

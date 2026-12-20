@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -686,21 +687,105 @@ struct ResolveWalk {
   bool folded = false;
 };
 
+// 目录身份：同一个目录经不同的大小写别名到达时身份相同，用来记住「该目录 + 该剩余路径」
+// 已经搜过且失败，避免歧义分支沿符号链接别名指数级重复搜索（契约 2）。
+struct DirectoryIdentity {
+  std::uint64_t device = 0;
+  std::uint64_t unit = 0;
+  std::uint64_t high = 0;
+  bool operator<(const DirectoryIdentity& other) const {
+    if (device != other.device) return device < other.device;
+    if (unit != other.unit) return unit < other.unit;
+    return high < other.high;
+  }
+};
+
+bool directory_identity(const FileHandle& dir, DirectoryIdentity* out) {
+#ifdef _WIN32
+  FILE_ID_INFO info{};
+  if (!GetFileInformationByHandleEx(dir.handle, FileIdInfo, &info, sizeof(info))) return false;
+  std::uint64_t low = 0;
+  std::uint64_t high = 0;
+  std::memcpy(&low, info.FileId.Identifier, sizeof(low));
+  std::memcpy(&high, info.FileId.Identifier + sizeof(low), sizeof(high));
+  out->device = info.VolumeSerialNumber;
+  out->unit = low;
+  out->high = high;
+  return true;
+#else
+  struct stat info {};
+  if (::fstat(dir.fd, &info) != 0 || info.st_ino == 0) return false;
+  out->device = static_cast<std::uint64_t>(info.st_dev);
+  out->unit = static_cast<std::uint64_t>(info.st_ino);
+  out->high = 0;
+  return true;
+#endif
+}
+
+bool path_directory_identity(const fs::path& path, DirectoryIdentity* out) {
+  FileHandle dir;
+#ifdef _WIN32
+  dir.handle = CreateFileW(path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+#else
+  dir.fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#endif
+  if (!dir.valid()) return false;
+  return directory_identity(dir, out);
+}
+
+// 已完成的一次失败搜索。键是目录身份 + 剩余路径的起点（index）+ 累计的链接跳数与
+// 悬垂标志；只记失败（MISSING / kEscape），成功分支返回后不会再次搜索。
+struct SearchKey {
+  DirectoryIdentity directory;
+  std::size_t index = 0;
+  unsigned hops = 0;
+  bool missing = false;
+  bool operator<(const SearchKey& other) const {
+    if (directory < other.directory) return true;
+    if (other.directory < directory) return false;
+    if (index != other.index) return index < other.index;
+    if (hops != other.hops) return hops < other.hops;
+    return missing < other.missing;
+  }
+};
+
+using WalkMemo = std::map<SearchKey, ResolveStatus>;
+
 // 解析剩余各段。某段没有逐字节相同的名字时，**所有**仅大小写折叠命中的兄弟项都按固定
 // （排序后）顺序试一遍：任一支能走到完整文件即 kOk（调用方据此报 CASE_MISMATCH），
 // 一支都不行才是 MISSING。结果因此与文件系统枚举顺序无关。
-// 只有存在歧义的段才会递归，普通路径仍走循环——递归深度因此不随路径长度增长。
+// 每进入一个「目录 + 剩余路径起点」先查记忆（目录身份 + index + 链接跳数 + 悬垂标志）：
+// 失败（kMissing / kEscape）记下来，经别名或路径收敛再次到达同一状态时直接复用，
+// 避免歧义分支指数级重复搜索；成功分支不缓存。普通路径仍走循环——递归深度不随
+// 路径长度增长。
 ResolveStatus walk_segments(const std::vector<std::string>& segments, std::size_t index,
-                            const fs::path& root, const ResolveWalk& state, ResolveWalk* found) {
+                            const fs::path& root, const ResolveWalk& state, ResolveWalk* found,
+                            WalkMemo* memo) {
   ResolveWalk current_state = state;
   for (; index < segments.size(); ++index) {
+    DirectoryIdentity identity;
+    SearchKey key;
+    const bool identified = path_directory_identity(current_state.current, &identity);
+    if (identified) {
+      key = SearchKey{identity, index, current_state.hops, current_state.missing};
+      const auto remembered = memo->find(key);
+      if (remembered != memo->end()) return remembered->second;
+    }
+    const auto remember = [&](ResolveStatus status) {
+      if (identified && status != ResolveStatus::kOk) (*memo)[key] = status;
+      return status;
+    };
     const std::string& segment = segments[index];
-    if (segment.empty() || segment == "." || segment == "..") return ResolveStatus::kEscape;
+    if (segment.empty() || segment == "." || segment == "..") {
+      return remember(ResolveStatus::kEscape);
+    }
     FileHandle dir;
     std::vector<std::string> folded;
     const ResolveStatus spelling =
         match_segment(current_state.current, root, current_state.checked, segment, dir, &folded);
-    if (spelling == ResolveStatus::kEscape) return ResolveStatus::kEscape;
+    if (spelling == ResolveStatus::kEscape) return remember(ResolveStatus::kEscape);
     std::vector<std::string> candidates;
     bool is_folded = false;
     if (spelling == ResolveStatus::kOk) {
@@ -709,13 +794,13 @@ ResolveStatus walk_segments(const std::vector<std::string>& segments, std::size_
       candidates = folded;
       is_folded = true;
     } else {
-      return ResolveStatus::kMissing;
+      return remember(ResolveStatus::kMissing);
     }
     if (candidates.size() == 1) {
       ResolveWalk next = current_state;
       next.folded = current_state.folded || is_folded;
       if (!walk_inside(fs::path(candidates[0]), root, next.checked, next.hops, next.missing, &dir)) {
-        return ResolveStatus::kEscape;
+        return remember(ResolveStatus::kEscape);
       }
       next.current = current_state.current / candidates[0];
       current_state = std::move(next);
@@ -731,14 +816,14 @@ ResolveStatus walk_segments(const std::vector<std::string>& segments, std::size_
       }
       next.current = current_state.current / candidate;
       ResolveWalk deeper;
-      const ResolveStatus status = walk_segments(segments, index + 1, root, next, &deeper);
+      const ResolveStatus status = walk_segments(segments, index + 1, root, next, &deeper, memo);
       if (status == ResolveStatus::kOk) {
         *found = deeper;
         return ResolveStatus::kOk;
       }
       if (status == ResolveStatus::kEscape) escaped = true;
     }
-    return escaped ? ResolveStatus::kEscape : ResolveStatus::kMissing;
+    return remember(escaped ? ResolveStatus::kEscape : ResolveStatus::kMissing);
   }
   *found = current_state;
   return ResolveStatus::kOk;
@@ -779,8 +864,9 @@ ResolveResult FileResolver::resolve_file(const std::string& logical_path,
   const fs::path root(root_);
   const std::vector<std::string> segments = split_segments(logical_path);
   ResolveWalk found;
+  WalkMemo memo;
   const ResolveStatus walked = walk_segments(
-      segments, 0, root, ResolveWalk{root, root, 0, false, false}, &found);
+      segments, 0, root, ResolveWalk{root, root, 0, false, false}, &found, &memo);
   if (walked != ResolveStatus::kOk) return ResolveResult::of(walked);
   const fs::path current = found.current;
   const fs::path checked = found.checked;
