@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <cstdio>
 #include <fstream>
 #include <thread>
@@ -14,6 +15,7 @@
 #include <windows.h>
 #else
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -25,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "cli/capabilities.h"
@@ -42,6 +45,58 @@
 namespace {
 
 const char* const kProgram = "texel-compiler-cpp";
+
+// 路径诊断文本统一走 UTF-8：Windows 上 path::string() 按活动代码页转换，非 ACP 字符会退化成
+// '?' 或替换字符；path_to_utf8 按 UTF-16 码元手工编码（未配对代理项写成 U+FFFD），
+// POSIX 上返回原始字节。
+std::string path_text(const std::filesystem::path& path) { return texel::path_to_utf8(path); }
+
+// 宿主路径参数（--asset-root / -o / --deps）从 wmain 进来就保持原生形式（Windows 上是
+// UTF-16 宽串），一直到 Options 与 resolver/publish 调用都不经过 UTF-8 往返：NTFS 允许
+// 文件名里出现未配对的代理项，转成 UTF-8 会抛出（generic_u8string）或静默变成 U+FFFD
+// 指向另一个文件。严格 UTF-8 转换只用于文本/逻辑参数（mode、入口逻辑路径、--bind 值）。
+using NativeString = std::filesystem::path::string_type;
+using NativeChar = NativeString::value_type;
+using NativeKey = std::filesystem::path::string_type;
+
+NativeKey ascii_key(const char* text) {
+  NativeKey out;
+  for (; *text != '\0'; ++text) {
+    out.push_back(static_cast<NativeChar>(static_cast<unsigned char>(*text)));
+  }
+  return out;
+}
+
+bool native_equals(const NativeString& value, const char* ascii) {
+  std::size_t index = 0;
+  for (; ascii[index] != '\0'; ++index) {
+    if (index >= value.size()
+        || value[index] != static_cast<NativeChar>(static_cast<unsigned char>(ascii[index]))) {
+      return false;
+    }
+  }
+  return index == value.size();
+}
+
+// 文本参数严格转 UTF-8：Windows 上未配对的 UTF-16 代理项不是合法 Unicode，报用法错误
+// （CLI004）；POSIX 上参数本来就是字节串，原样使用。
+bool native_to_utf8_strict(const NativeString& value, std::string* out) {
+#ifdef _WIN32
+  return texel::utf16_to_utf8_strict(value.c_str(), value.size(), out);
+#else
+  *out = value;
+  return true;
+#endif
+}
+
+// 仅用于诊断：未配对代理项换成 U+FFFD（不会抛异常）。
+std::string native_to_utf8_display(const NativeString& value) {
+#ifdef _WIN32
+  return texel::utf16_to_utf8(value.c_str(), value.size());
+#else
+  return value;
+#endif
+}
 
 std::string usage_text() {
   return std::string("usage: texel-compiler-cpp capabilities --json\n")
@@ -167,14 +222,14 @@ bool stage_file(const std::filesystem::path& target, const std::string& bytes, S
     std::error_code probe;
     const auto status = std::filesystem::symlink_status(candidate, probe);
     if (probe || !std::filesystem::exists(status)) {
-      *failure = candidate.string() + ": 无法创建";
+      *failure = path_text(candidate) + ": 无法创建";
       return false;
     }
   }
   if (handle == nullptr) {
     // 八个候选全被占用：一个都不是我们创建的，所以 out->temp 保持为空，
     // discard_staged 不会去删任何**别人的**文件。
-    *failure = target.string() + ": 暂存文件名连续冲突";
+    *failure = path_text(target) + ": 暂存文件名连续冲突";
     return false;
   }
   const std::size_t written = bytes.empty() ? 0 : std::fwrite(bytes.data(), 1, bytes.size(), handle);
@@ -183,7 +238,7 @@ bool stage_file(const std::filesystem::path& target, const std::string& bytes, S
   if (written != bytes.size() || !flushed || !closed) {
     std::error_code ignored;
     std::filesystem::remove(out->temp, ignored);
-    *failure = out->temp.string() + ": 写入不完整";
+    *failure = path_text(out->temp) + ": 写入不完整";
     return false;
   }
   return true;
@@ -211,7 +266,7 @@ class PublishDirectory {
     original_ = target.parent_path();
     if (original_.empty()) original_ = ".";
     if (pin()) return true;
-    *failure = original_.string() + ": 无法固定输出目录";
+    *failure = path_text(original_) + ": 无法固定输出目录";
     return false;
   }
 
@@ -251,7 +306,7 @@ class PublishDirectory {
     if (current >= 0) ::close(current);
 #endif
     if (same) return true;
-    *failure = original_.string() + ": 输出目录在发布前已更换或无法验证";
+    *failure = path_text(original_) + ": 输出目录在发布前已更换或无法验证";
     return false;
   }
 
@@ -374,12 +429,12 @@ class PublishLock {
       if (result == LockResult::kFailure) {
         // 打不开锁文件（只读目录、路径上是目录、权限不足）与"被别人持有"是两件事：
         // 混成一句"被另一个进程占用"会把可修复的配置错误报成并发冲突。
-        *failure = path_.string() + ": 无法打开锁文件: " + why;
+        *failure = path_text(path_) + ": 无法打开锁文件: " + why;
         return false;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    *failure = path_.string() + ": 输出目标被另一个进程占用（锁等待超时）";
+    *failure = path_text(path_) + ": 输出目标被另一个进程占用（锁等待超时）";
     return false;
   }
 
@@ -470,6 +525,16 @@ class PublishLock {
 };
 
 std::filesystem::path realish(const std::filesystem::path& path) {
+#ifdef _WIN32
+  // \?\ 前缀关闭了 Win32 的名字规范化（末尾的点/空格有意义），而 weakly_canonical 会
+  // 剥掉这个前缀，随后 comparable_spelling 就按普通路径去尾点，把两个不同文件判成同一个。
+  // verbatim 路径已经是绝对且不做规范化的，直接原样保留。
+  const std::filesystem::path::string_type& native = path.native();
+  if (native.size() >= 4 && native[0] == L'\\' && native[1] == L'\\'
+      && native[2] == L'?' && native[3] == L'\\') {
+    return path;
+  }
+#endif
   std::error_code code;
   const std::filesystem::path absolute = std::filesystem::absolute(path, code);
   const std::filesystem::path base = code ? path : absolute;
@@ -478,128 +543,116 @@ std::filesystem::path realish(const std::filesystem::path& path) {
 }
 
 #ifdef _WIN32
-// 非 ASCII 名称段 -> 比较键：按 Windows NLS 的简单大写映射（LCMapStringEx），与 NTFS 的
-// $UpCase 名称比较表一致（实测 σ/Σ 共键，而 ς、µ、ſ、K 开尔文符号不与同形字母共键）。
-// 旧实现对 UTF-8 第二个字节机械 +0x20，跨字节边界的希腊/西里尔字母会算出错误的键
-// （Σ -> 0xCE 0xC3，σ 保持不变），同一目标的两种拼写于是绕过 CLI002，清单覆盖 PNG
-// 且命令仍返回 0。
-std::string fold_case(const char* data, std::size_t length) {
-  std::uint32_t code_point = 0;
-  if (length == 2) {
-    code_point = (static_cast<std::uint32_t>(static_cast<unsigned char>(data[0]) & 0x1Fu) << 6)
-        | (static_cast<std::uint32_t>(static_cast<unsigned char>(data[1])) & 0x3Fu);
-  } else if (length == 3) {
-    code_point = (static_cast<std::uint32_t>(static_cast<unsigned char>(data[0]) & 0x0Fu) << 12)
-        | (static_cast<std::uint32_t>(static_cast<unsigned char>(data[1]) & 0x3Fu) << 6)
-        | (static_cast<std::uint32_t>(static_cast<unsigned char>(data[2])) & 0x3Fu);
-  } else if (length == 4) {
-    code_point = (static_cast<std::uint32_t>(static_cast<unsigned char>(data[0]) & 0x07u) << 18)
-        | (static_cast<std::uint32_t>(static_cast<unsigned char>(data[1]) & 0x3Fu) << 12)
-        | (static_cast<std::uint32_t>(static_cast<unsigned char>(data[2]) & 0x3Fu) << 6)
-        | (static_cast<std::uint32_t>(static_cast<unsigned char>(data[3])) & 0x3Fu);
-  } else {
-    return std::string(data, length);
+// 单个原生 UTF-16 码元的比较键：A-Z 折成小写；其余码元送进 Windows NLS 的简单大写映射
+// （LCMapStringEx），与 NTFS 的 $UpCase 名称比较表一致（实测 σ/Σ 共键，而 ς、µ、ſ、K
+// 开尔文符号不与同形字母共键）。只有 BMP 一个码元时才折叠：NTFS 的 $UpCase 表只覆盖
+// U+0000..U+FFFF 的单个 UTF-16 码元，非 BMP 名字（𐐨 U+10428 与 𐐀 U+10400）在 NTFS 上
+// 是两个不同文件，把代理对当整体送进 LCMapStringEx 会误报 CLI002。未配对的代理项在映射表
+// 里没有表项，LCMapStringEx 原样返回，键也就不变——NTFS 允许这样的名字，比较键必须同样无损。
+std::uint16_t fold_unit(std::uint16_t unit) {
+  if (unit >= 'A' && unit <= 'Z') {
+    return static_cast<std::uint16_t>(unit - 'A' + 'a');
   }
-  wchar_t source[2];
-  int units = 0;
-  if (code_point >= 0x10000) {
-    const std::uint32_t offset = code_point - 0x10000;
-    source[0] = static_cast<wchar_t>(0xD800 + (offset >> 10));
-    source[1] = static_cast<wchar_t>(0xDC00 + (offset & 0x3FF));
-    units = 2;
-  } else {
-    source[0] = static_cast<wchar_t>(code_point);
-    units = 1;
-  }
+  if (unit < 0x80) return unit;
+  wchar_t source[1];
+  source[0] = static_cast<wchar_t>(unit);
   wchar_t mapped[4];
-  const int written = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, source, units,
+  const int written = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, source, 1,
                                     mapped, 4, nullptr, nullptr, 0);
-  if (written <= 0 || written > 4) return std::string(data, length);
-  // 结果若落回 ASCII 大写（理论上不会，但保持与 ASCII 分支的小写键一致）。
+  if (written <= 0 || written > 4) return unit;
   if (written == 1 && mapped[0] >= L'A' && mapped[0] <= L'Z') {
-    mapped[0] = static_cast<wchar_t>(mapped[0] + (L'a' - L'A'));
+    return static_cast<std::uint16_t>(mapped[0] + (L'a' - L'A'));
   }
-  std::uint32_t first = mapped[0];
-  if (written == 1 && first == code_point) return std::string(data, length);
-  std::string out;
-  for (int step = 0; step < written; ++step) {
-    std::uint32_t value = static_cast<std::uint32_t>(mapped[step]);
-    if (value >= 0xD800 && value <= 0xDBFF && step + 1 < written) {
-      const std::uint32_t low = static_cast<std::uint32_t>(mapped[step + 1]);
-      if (low >= 0xDC00 && low <= 0xDFFF) {
-        value = 0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00);
-        ++step;
-      }
-    }
-    texel::append_code_point(out, value);
-  }
-  return out;
+  if (written == 1) return static_cast<std::uint16_t>(mapped[0]);
+  return unit;
 }
 #endif
 
-std::string comparable_spelling(const std::filesystem::path& path) {
-  std::string text = path.generic_u8string();
+// Windows 上两个路径是否指向同一文件由**文件系统命名规则**决定，而不是字节相等：
+// 大小写不敏感（含非 ASCII 的 Unicode 折叠），且每个路径分量末尾的点与空格会被 Win32 去掉
+// （"out.png." 与 "out.png" 是同一个文件）。这里不依赖 std::filesystem::equivalent：两个目标
+// 都还不存在时它判不了身份。
+//
+// 比较键直接建立在原生表示上（Windows 是 UTF-16 码元序列，POSIX 是字节串）：此前的实现走
+// path.generic_u8string()，对含未配对代理项的 NTFS 名字直接抛 system_error（CLI001），
+// 而这类名字是合法的宿主路径。POSIX 上保持原始字节串（区分大小写）。
+NativeKey comparable_spelling(const std::filesystem::path& path, bool verbatim_hint = false) {
+  const NativeString& native = path.native();
 #ifdef _WIN32
-  // Windows 上两个路径是否指向同一文件由**文件系统命名规则**决定，而不是字节相等：
-  // 大小写不敏感（含非 ASCII 的 Unicode 折叠），且文件名末尾的点与空格会被 Win32 去掉
-  // （"out.png." 与 "out.png" 是同一个文件）。只折叠 A-Z 会漏掉两点，导致两个输出路径
-  // 绕过 CLI002，随后清单把 PNG 顶掉而命令仍返回 0。
-  //
-  // 这里不依赖 std::filesystem::equivalent：两个目标都还不存在时它判不了身份。
-  std::string folded;
-  folded.reserve(text.size());
-  // 游标只在一个地方前进：每轮恰好走掉一个**字符**的字节数。早先在分支里 `++index`/`index += length`
-  // 之外又让 for 的增量再 +1，于是每轮跳过一个字节——`a1.png` 与 `a2.png` 折叠成同一个串，
-  // 保留名检查也把 `.texel-lock.*` 吞成别的样子。
-  for (std::size_t index = 0; index < text.size();) {
-    const unsigned char lead = static_cast<unsigned char>(text[index]);
-    std::size_t length = 1;
-    if (lead >= 0xF0) {
-      length = 4;
-    } else if (lead >= 0xE0) {
-      length = 3;
-    } else if (lead >= 0xC0) {
-      length = 2;
-    }
-    if (index + length > text.size()) length = text.size() - index;
-    if (length == 1) {
-      folded.push_back(static_cast<char>(std::tolower(lead)));
-    } else {
-      // 非 ASCII：按简单 Unicode 折叠（只处理有大小写对偶的常见区段）。
-      folded += fold_case(text.data() + index, length);
-    }
-    index += length;
+  // \\?\ 前缀关闭了 Win32 的名字规范化：末尾的点与空格有意义（x.png. 与 x.png 是两个文件），
+  // 而普通路径会被去掉。键里先把这个前缀剥掉（这样 verbatim 拼写仍能与普通拼写比较——
+  // 源文件冲突、输出与清单同一路径这些判定不会因为写法不同而漏掉），再按 verbatim 与否
+  // 决定要不要去尾点。verbatim 标志由调用方在整条路径上判断后传入（lock_path 只拿文件名）。
+  NativeString text = native;
+  bool verbatim = verbatim_hint;
+  if (text.size() >= 8 && text.compare(0, 8, LR"(\\?\UNC\)") == 0) {
+    text = LR"(\\)" + text.substr(8);
+    verbatim = true;
+  } else if (text.size() >= 4 && text.compare(0, 4, LR"(\\?\)") == 0) {
+    text = text.substr(4);
+    verbatim = true;
   }
-  // Win32 会去掉每个路径分量末尾的点与空格。
-  std::string trimmed;
+  NativeKey folded;
+  folded.reserve(text.size());
+  for (const NativeChar raw : text) {
+    folded.push_back(static_cast<NativeChar>(fold_unit(static_cast<std::uint16_t>(raw))));
+  }
+  if (verbatim) return folded;
+  // Win32 会去掉每个路径分量末尾的点与空格（分隔符是 '\\'，也可能混入 '/'）。
+  NativeKey trimmed;
   trimmed.reserve(folded.size());
   std::size_t segment = 0;
   for (std::size_t index = 0; index <= folded.size(); ++index) {
-    if (index == folded.size() || folded[index] == '/') {
+    if (index == folded.size() || folded[index] == L'/' || folded[index] == L'\\') {
       std::size_t stop = index;
-      while (stop > segment && (folded[stop - 1] == '.' || folded[stop - 1] == ' ')) {
+      while (stop > segment && (folded[stop - 1] == L'.' || folded[stop - 1] == L' ')) {
         --stop;
       }
       trimmed.append(folded, segment, stop - segment);
-      if (index < folded.size()) trimmed.push_back('/');
+      if (index < folded.size()) trimmed.push_back(folded[index]);
       segment = index + 1;
     }
   }
   return trimmed;
 #else
-  return text;
+  (void)verbatim_hint;
+  return native;
 #endif
 }
 
-std::string comparable(const std::filesystem::path& path) {
+NativeKey comparable(const std::filesystem::path& path) {
   return comparable_spelling(realish(path));
+}
+
+// 锁文件名必须是确定的原生短名（ASCII）：从比较键的原生字节取 SHA-256。
+// Windows 上取 UTF-16 码元的小端字节序列（含未配对代理项，无损、确定）；
+// POSIX 上取原始字节串。哈希结果只取决于比较键，与平台文本编码无关。
+std::string native_key_bytes_hex(const NativeKey& key) {
+#ifdef _WIN32
+  std::string bytes;
+  bytes.reserve(key.size() * 2);
+  for (const NativeChar unit : key) {
+    const std::uint16_t value = static_cast<std::uint16_t>(unit);
+    bytes.push_back(static_cast<char>(value & 0xFFu));
+    bytes.push_back(static_cast<char>((value >> 8) & 0xFFu));
+  }
+  return texel::sha256_hex(bytes);
+#else
+  return texel::sha256_hex(key);
+#endif
 }
 
 std::filesystem::path lock_path(const std::filesystem::path& target) {
   // The lock lives in the target directory, so parent aliases already share it.
   // Hash only the final name: rename replaces that directory entry, even if it is a link.
+  bool verbatim = false;
+#ifdef _WIN32
+  const NativeString& native = target.native();
+  verbatim = native.size() >= 4 && native[0] == L'\\' && native[1] == L'\\'
+      && native[2] == L'?' && native[3] == L'\\';
+#endif
   return target.parent_path() /
-      (".texel-lock." + texel::sha256_hex(comparable_spelling(target.filename())));
+      (".texel-lock." + native_key_bytes_hex(comparable_spelling(target.filename(), verbatim)));
 }
 
 bool same_target(const std::filesystem::path& first, const std::filesystem::path& second) {
@@ -610,7 +663,7 @@ bool same_target(const std::filesystem::path& first, const std::filesystem::path
 
 bool strict_ancestor(const std::filesystem::path& first, const std::filesystem::path& second) {
   // Compare canonical parent components using the same host spelling rules as same_target.
-  const std::string ancestor = comparable(first);
+  const NativeKey ancestor = comparable(first);
   const auto directory = second.parent_path();
   for (auto parent = realish(directory.empty() ? "." : directory); !parent.empty();) {
     if (comparable_spelling(parent) == ancestor) return true;
@@ -625,7 +678,7 @@ bool strict_ancestor(const std::filesystem::path& first, const std::filesystem::
 // 只解析发布目标；源路径是在读取时从已打开的句柄取得的。
 std::string conflicting_source(const std::filesystem::path& target,
                                const texel::FileResolver::ReadSources& sources) {
-  const std::string wanted = comparable(target);
+  const NativeKey wanted = comparable(target);
   for (const auto& [logical, physical] : sources) {
     if (comparable_spelling(physical) == wanted) {
       return logical;
@@ -644,7 +697,7 @@ bool is_symlink_loop(const std::error_code& code) {
 
 int check_pinned_source(const std::filesystem::path& target, const std::string& requested,
                         const char* label, const texel::FileResolver::ReadSources& sources) {
-  const std::string wanted = comparable(target);
+  const NativeKey wanted = comparable(target);
   for (const auto& [logical, physical] : sources) {
     std::error_code code;
     if (comparable_spelling(physical) == wanted
@@ -662,17 +715,17 @@ int check_output_target(const std::filesystem::path& target, const char* label) 
   if (!code && std::filesystem::exists(status)) {
     const auto kind = std::filesystem::status(target, code).type();
     if (!code && kind == std::filesystem::file_type::directory) {
-      return usage(std::string(label) + "是一个目录: " + target.string());
+      return usage(std::string(label) + "是一个目录: " + path_text(target));
     }
     if (!code && kind != std::filesystem::file_type::regular) {
-      return usage(std::string(label) + "是已存在的非常规文件: " + target.string());
+      return usage(std::string(label) + "是已存在的非常规文件: " + path_text(target));
     }
   }
   if (is_symlink_loop(code)) {
-    return usage(std::string("CLI002: ") + label + "包含符号链接环: " + target.string());
+    return usage(std::string("CLI002: ") + label + "包含符号链接环: " + path_text(target));
   }
   if (code && code != std::errc::no_such_file_or_directory) {
-    return io_failure("CLI003", target.string() + ": 无法查询目标");
+    return io_failure("CLI003", path_text(target) + ": 无法查询目标");
   }
   return 0;
 }
@@ -773,7 +826,7 @@ bool make_backup(const std::filesystem::path& target, std::filesystem::path* bac
   std::error_code status_error;
   const auto status = std::filesystem::symlink_status(target, status_error);
   if (status_error) {
-    *why = target.string() + ": 无法查看目标类型: " + status_error.message();
+    *why = path_text(target) + ": 无法查看目标类型: " + texel::error_message_utf8(status_error);
     return false;
   }
   const bool link_target = std::filesystem::is_symlink(status);
@@ -785,7 +838,7 @@ bool make_backup(const std::filesystem::path& target, std::filesystem::path* bac
       std::error_code read_error;
       const auto link = std::filesystem::read_symlink(target, read_error);
       if (read_error) {
-        *why = target.string() + ": 无法读取符号链接目标: " + read_error.message();
+        *why = path_text(target) + ": 无法读取符号链接目标: " + texel::error_message_utf8(read_error);
         return false;
       }
       std::error_code type_error;
@@ -802,15 +855,15 @@ bool make_backup(const std::filesystem::path& target, std::filesystem::path* bac
     }
     if (link_error == std::errc::file_exists) continue;
     if (link_target) {
-      *why = target.string() + ": 无法为符号链接产物建立备份: " + link_error.message();
+      *why = path_text(target) + ": 无法为符号链接产物建立备份: " + texel::error_message_utf8(link_error);
       return false;
     }
     // 硬链接不可用（或这卷不支持）：只有能证明目标没有别的名字时才允许复制。
     std::error_code count_error;
     const auto links = std::filesystem::hard_link_count(target, count_error);
     if (count_error || links != 1) {
-      *why = target.string() + ": 无法为与其它名字共享 inode 的产物建立保身份备份: "
-             + link_error.message();
+      *why = path_text(target) + ": 无法为与其它名字共享 inode 的产物建立保身份备份: "
+             + texel::error_message_utf8(link_error);
       return false;
     }
     std::FILE* out = nullptr;
@@ -825,7 +878,7 @@ bool make_backup(const std::filesystem::path& target, std::filesystem::path* bac
       }
     }
     if (out == nullptr) {
-      *why = target.string() + ": 备份文件名连续冲突";
+      *why = path_text(target) + ": 备份文件名连续冲突";
       return false;
     }
     // 句柄与半成品都挂在 guard 名下：复制期间任何抛出（含 bad_alloc）都会关闭句柄并删掉半成品。
@@ -873,14 +926,14 @@ bool make_backup(const std::filesystem::path& target, std::filesystem::path* bac
     const bool closed = std::fclose(out) == 0;
     out = nullptr;
     if (!ok || !flushed || !closed) {
-      *why = target.string() + ": 备份复制失败";
+      *why = path_text(target) + ": 备份复制失败";
       return false;
     }
     guard.armed = false;
     backup_out->swap(partial);
     return true;
   }
-  *why = target.string() + ": 备份文件名连续冲突";
+  *why = path_text(target) + ": 备份文件名连续冲突";
   return false;
 }
 
@@ -912,22 +965,22 @@ bool commit_staged(std::vector<Staged>& staged, const PublishDirectory& out_dir,
     }
     std::string message;
     try {
-      message = target.string() + ": " + detail;
+      message = path_text(target) + ": " + detail;
       if (first_restore_failure < staged.size()) {
         const auto& item = staged[first_restore_failure];
         const auto directory = (first_restore_failure == 0 ? out_dir : deps_dir).display_directory();
-        message += "；无法恢复 " + item.target.filename().string();
+        message += "；无法恢复 " + path_text(item.target.filename());
         if (!directory.empty()) {
-          message += "，备份保留在 " + (directory / item.backup.filename()).string();
+          message += "，备份保留在 " + path_text(directory / item.backup.filename());
         } else {
-          message += "，无法获取备份目录；备份文件名为 " + item.backup.filename().string();
+          message += "，无法获取备份目录；备份文件名为 " + path_text(item.backup.filename());
         }
       }
       if (first_remove_failure < staged.size()) {
-        message += "；无法移除新目标 " + staged[first_remove_failure].target.string();
+        message += "；无法移除新目标 " + path_text(staged[first_remove_failure].target);
       }
     } catch (...) {
-      message = target.string() + ": " + detail + "；回滚已完成，但诊断文本分配失败";
+      message = path_text(target) + ": " + detail + "；回滚已完成，但诊断文本分配失败";
     }
     *failure = std::move(message);  // 移动赋值不分配，不会再抛
     return false;
@@ -983,23 +1036,27 @@ bool commit_staged(std::vector<Staged>& staged, const PublishDirectory& out_dir,
 
 
 // Reserve internal file names, including the suffixes used by older builds.
+// 比较键是原生类型（Windows 上是 UTF-16 码元串）：含未配对代理项的组件不能再经过 UTF-8。
 bool is_internal_name(const std::filesystem::path& component) {
-  const std::string name = comparable_spelling(component);
+  const NativeKey name = comparable_spelling(component);
+  const NativeKey digits_set = ascii_key("0123456789");
   for (const char* prefix : { ".texel-lock.", ".texel-tmp.", ".texel-bak." }) {
-    if (name.rfind(prefix, 0) == 0) return true;
+    if (name.rfind(ascii_key(prefix), 0) == 0) return true;
   }
-  constexpr std::string_view lock_suffix = ".texel-lock";
+  const NativeKey lock_suffix = ascii_key(".texel-lock");
   if (name.size() >= lock_suffix.size()
       && name.compare(name.size() - lock_suffix.size(), lock_suffix.size(), lock_suffix) == 0) {
     return true;
   }
-  for (const std::string_view marker : {".texel-tmp.", ".texel-bak."}) {
+  for (const char* marker_text : {".texel-tmp.", ".texel-bak."}) {
+    const NativeKey marker = ascii_key(marker_text);
     const auto pos = name.rfind(marker);
-    if (pos == std::string::npos) continue;
-    const auto digits = name.find_first_not_of("0123456789", pos + marker.size());
-    if (digits != std::string::npos && digits > pos + marker.size() && name[digits] == '-'
+    if (pos == NativeKey::npos) continue;
+    const auto digits = name.find_first_not_of(digits_set, pos + marker.size());
+    if (digits != NativeKey::npos && digits > pos + marker.size()
+        && name[digits] == static_cast<NativeChar>('-')
         && digits + 1 < name.size()
-        && name.find_first_not_of("0123456789", digits + 1) == std::string::npos) {
+        && name.find_first_not_of(digits_set, digits + 1) == NativeKey::npos) {
       return true;
     }
   }
@@ -1018,7 +1075,7 @@ int ensure_output_parent(const std::filesystem::path& target) {
   if (parent.empty()) return 0;
   std::error_code code;
   std::filesystem::create_directories(parent, code);
-  if (code) return io_failure("CLI003", parent.string() + ": 无法创建输出目录: " + code.message());
+  if (code) return io_failure("CLI003", path_text(parent) + ": 无法创建输出目录: " + texel::error_message_utf8(code));
   return 0;
 }
 
@@ -1032,7 +1089,7 @@ bool write_file_atomically(const PublishDirectory& directory, const std::filesys
   if (!directory.verify(failure)) return false;
   std::string why;
   if (!replace_file(staged.temp, path, &why)) {
-    *failure = path.string() + ": " + why;
+    *failure = path_text(path) + ": " + why;
     return false;
   }
   // 替换成功：暂存文件已经变成目标文件，不能再删。
@@ -1040,12 +1097,14 @@ bool write_file_atomically(const PublishDirectory& directory, const std::filesys
   return true;
 }
 
-int publish_manifest(const std::string& deps, const std::string& manifest,
+// deps 是原生宿主路径参数：空 = 不写清单；"-" = 写到 stdout；其余按原生路径发布。
+// 不经过 UTF-8 往返，含未配对代理项的 NTFS 名字也能无损落盘。
+int publish_manifest(const std::filesystem::path& deps, const std::string& manifest,
                      const texel::FileResolver::ReadSources& sources, std::string* failure) {
   if (deps.empty()) {
     return 0;
   }
-  if (deps == "-") {
+  if (native_equals(deps.native(), "-")) {
     const std::size_t written = std::fwrite(manifest.data(), 1, manifest.size(), stdout);
     const bool flushed = std::fflush(stdout) == 0;
     if (written != manifest.size() || !flushed) {
@@ -1053,13 +1112,14 @@ int publish_manifest(const std::string& deps, const std::string& manifest,
     }
     return 0;
   }
+  const std::filesystem::path& deps_path = deps;
   PublishDirectory directory;
-  if (!directory.pin(deps, failure)) return io_failure("CLI003", *failure);
-  const auto target = directory.target(deps);
+  if (!directory.pin(deps_path, failure)) return io_failure("CLI003", *failure);
+  const auto target = directory.target(deps_path);
   PublishLock lock;
   if (!lock.acquire(lock_path(target), failure)) return io_failure("CLI003", *failure);
   if (const int result = check_output_target(target, "--deps 路径"); result != 0) return result;
-  if (const int result = check_pinned_source(target, deps, "--deps 路径", sources); result != 0) return result;
+  if (const int result = check_pinned_source(target, path_text(deps), "--deps 路径", sources); result != 0) return result;
   if (!write_file_atomically(directory, target, manifest, failure)) {
     return io_failure("CLI003", *failure);
   }
@@ -1069,24 +1129,32 @@ int publish_manifest(const std::string& deps, const std::string& manifest,
 struct Options {
   std::string mode;
   std::string entry;
-  std::string asset_root;
-  std::string out;
-  std::string deps;
+  // 宿主路径参数保持原生形式（Windows 上是 UTF-16）：不转成 UTF-8 再转回来，
+  // NTFS 名字里的未配对代理项才不会在往返中抛异常或变成 U+FFFD。
+  std::filesystem::path asset_root;
+  std::filesystem::path out;
+  std::filesystem::path deps;
 };
 
 }  // namespace
 
-int run_main(int argc, char** argv) {
-  std::vector<std::string> args(argv + 1, argv + argc);
-  if (!args.empty() && args[0] == "capabilities") {
-    if (args.size() == 2 && args[1] == "--json") {
+// 宿主路径参数（--asset-root / -o / --deps）在参数表里已经是原生形式：wmain 给出的宽参数
+// 直接落到 std::filesystem::path，不经过 UTF-8 往返。文本/逻辑参数（子命令、入口逻辑路径、
+// --bind 的键值）在这里严格转成 UTF-8，未配对代理项按 CLI004 拒绝。
+int run_main(const std::vector<NativeString>& args) {
+  if (!args.empty() && native_equals(args[0], "capabilities")) {
+    if (args.size() == 2 && native_equals(args[1], "--json")) {
       const std::string json = texel::capabilities_json();
-      std::fwrite(json.data(), 1, json.size(), stdout);
+      const std::size_t written = std::fwrite(json.data(), 1, json.size(), stdout);
+      const bool flushed = std::fflush(stdout) == 0;
+      if (written != json.size() || !flushed) {
+        return io_failure("CLI003", "stdout: 能力档案写入不完整");
+      }
       return 0;
     }
     return usage("capabilities 只接受 --json");
   }
-  if (!args.empty() && (args[0] == "--help" || args[0] == "-h")) {
+  if (!args.empty() && (native_equals(args[0], "--help") || native_equals(args[0], "-h"))) {
     const std::string text = usage_text();
     const std::size_t written = std::fwrite(text.data(), 1, text.size(), stdout);
     const bool flushed = std::fflush(stdout) == 0;
@@ -1100,55 +1168,64 @@ int run_main(int argc, char** argv) {
   }
 
   Options options;
-  options.mode = args[0];
+  if (!native_to_utf8_strict(args[0], &options.mode)) {
+    return usage("未知子命令 " + native_to_utf8_display(args[0]));
+  }
   if (options.mode != "compile" && options.mode != "check") {
     return usage("未知子命令 " + options.mode);
   }
   std::map<std::string, std::string> binds;
   for (std::size_t i = 1; i < args.size(); ++i) {
-    const std::string& argument = args[i];
+    const NativeString& argument = args[i];
     const bool has_value = i + 1 < args.size();
-    if (argument == "--asset-root" || argument == "--deps" || argument == "-o" || argument == "--out"
-        || argument == "--bind") {
+    if (native_equals(argument, "--asset-root") || native_equals(argument, "--deps")
+        || native_equals(argument, "-o") || native_equals(argument, "--out")
+        || native_equals(argument, "--bind")) {
       if (!has_value) {
-        return usage(argument + " 缺少参数");
+        return usage(native_to_utf8_display(argument) + " 缺少参数");
       }
-      const std::string value = args[++i];
-      if (argument == "--asset-root") {
-        options.asset_root = value;
-      } else if (argument == "--deps") {
+      const NativeString& value = args[++i];
+      if (native_equals(argument, "--asset-root")) {
+        options.asset_root = std::filesystem::path(value);
+      } else if (native_equals(argument, "--deps")) {
         // 显式给出空值是用法错误：`--deps ""` 会让 options.deps 变成空串，而空串与「没给
         // --deps」在这里不可区分，结果是不写清单却退出 0——调用方以为拿到了依赖表。
         // 省略 --deps 与 `--deps -` 的行为不变。
         if (value.empty()) {
           return usage("--deps 需要非空路径（省略 --deps 不写清单，--deps - 写到标准输出）");
         }
-        options.deps = value;
-      } else if (argument == "-o" || argument == "--out") {
+        options.deps = std::filesystem::path(value);
+      } else if (native_equals(argument, "-o") || native_equals(argument, "--out")) {
         if (!options.out.empty()) {
           return usage("只能给出一个输出参数（-o / --out）");
         }
-        options.out = value;
+        options.out = std::filesystem::path(value);
       }
-      if (argument == "--bind") {
-        const std::size_t equals = value.find('=');
+      if (native_equals(argument, "--bind")) {
+        std::string text;
+        if (!native_to_utf8_strict(value, &text)) {
+          return usage("--bind 的取值包含未配对的 UTF-16 代理项，不是合法 UTF-8 文本");
+        }
+        const std::size_t equals = text.find('=');
         // 与 Main.java:1058-1063 一致：缺 '=' 或 '=' 在首位都是用法错误，不能把空名塞进绑定表
         //（那样它会被当成"未声明参数"，报出与用法无关的 PXL012）。
         if (equals == std::string::npos || equals == 0) {
-          return usage("--bind 需要 name=value，收到 " + value);
+          return usage("--bind 需要 name=value，收到 " + text);
         }
         // 与 Main.java:1063 一致：裸文本入 map，同名后者覆盖前者。
-        binds[value.substr(0, equals)] = value.substr(equals + 1);
+        binds[text.substr(0, equals)] = text.substr(equals + 1);
       }
       continue;
     }
-    if (!argument.empty() && argument[0] == '-') {
-      return usage("未知选项 " + argument);
+    if (!argument.empty() && argument[0] == static_cast<NativeChar>('-')) {
+      return usage("未知选项 " + native_to_utf8_display(argument));
     }
     if (!options.entry.empty()) {
       return usage("一次调用只接受一个入口（PRD §17.1）");
     }
-    options.entry = argument;
+    if (!native_to_utf8_strict(argument, &options.entry)) {
+      return usage("入口逻辑路径包含未配对的 UTF-16 代理项，不是合法 UTF-8 文本");
+    }
   }
   if (options.entry.empty()) {
     return usage(options.mode + " 需要入口的逻辑路径");
@@ -1162,6 +1239,13 @@ int run_main(int argc, char** argv) {
   if (options.mode == "compile" && options.out.empty()) {
     return usage("compile 需要一个显式 -o 输出路径");
   }
+
+  // 宿主路径已经是原生形式（Windows 上是 wmain 的宽参数逐字拷入，POSIX 上是原始字节），
+  // 落盘、查询、冲突判定都直接用它们，不再让 std::string 构造 path（那会走活动代码页）。
+  const std::filesystem::path out_path = options.out;
+  const bool deps_is_stdout = native_equals(options.deps.native(), "-");
+  const std::filesystem::path deps_path =
+      options.deps.empty() || deps_is_stdout ? std::filesystem::path() : options.deps;
 
   // 三相位编译（Extension §9/§10）：依赖图、会话预算与光栅化都在 core/session 里，入口也由它
   // 经 resolver 读入——这样「声明 pxl、实际是 PNG」这类类型不符才能先于 JSON 解析报出。
@@ -1193,59 +1277,59 @@ int run_main(int argc, char** argv) {
 
   // 三个输出冲突必须在**写任何文件之前**判掉（Java Main.java:1130-1162 的同一条判据）：
   // 覆盖入口或依赖会把源文件顶掉却仍报成功；输出与清单同路径会互相覆盖。
-  const bool writes_manifest = !options.deps.empty() && options.deps != "-";
+  const bool writes_manifest = !options.deps.empty() && !deps_is_stdout;
   // 内部命名空间（锁、暂存、备份）不能被业务输出占用：B 用 -o out.png.texel-lock 就能把
   // A 正在持有的锁文件替换掉——POSIX 上 A 的锁绑在旧 inode，C 随后锁住新 inode，两个发布
   // 同时进行，留下「C 的 PNG + A 的清单」。所以业务目标一律禁止落在这些后缀上。
   if (options.mode != "check") {
-    if (uses_internal_namespace(options.out)) {
-      return usage("输出路径占用了内部文件的命名空间: " + options.out);
+    if (uses_internal_namespace(out_path)) {
+      return usage("输出路径占用了内部文件的命名空间: " + path_text(options.out));
     }
   }
-  if (writes_manifest && uses_internal_namespace(options.deps)) {
-    return usage("--deps 路径占用了内部文件的命名空间: " + options.deps);
+  if (writes_manifest && uses_internal_namespace(deps_path)) {
+    return usage("--deps 路径占用了内部文件的命名空间: " + path_text(options.deps));
   }
   if (options.mode != "check" && writes_manifest
-      && (strict_ancestor(options.out, options.deps)
-          || strict_ancestor(options.deps, options.out))) {
+      && (strict_ancestor(out_path, deps_path)
+          || strict_ancestor(deps_path, out_path))) {
     return io_failure("CLI003", "输出与清单路径不能互相嵌套");
   }
   if (options.mode != "check") {
-    if (const int result = check_output_target(options.out, "输出路径"); result != 0) return result;
+    if (const int result = check_output_target(out_path, "输出路径"); result != 0) return result;
   }
   if (writes_manifest) {
-    if (const int result = check_output_target(options.deps, "--deps 路径"); result != 0) return result;
+    if (const int result = check_output_target(deps_path, "--deps 路径"); result != 0) return result;
   }
   if (writes_manifest) {
     const std::string clash =
-        conflicting_source(options.deps, sources);
+        conflicting_source(deps_path, sources);
     if (!clash.empty()) {
-      return usage("CLI002: --deps 路径与源文件相同: " + options.deps + "（" + clash + "）");
+      return usage("CLI002: --deps 路径与源文件相同: " + path_text(options.deps) + "（" + clash + "）");
     }
   }
   if (options.mode != "check") {
     const std::string clash =
-        conflicting_source(options.out, sources);
+        conflicting_source(out_path, sources);
     if (!clash.empty()) {
-      return usage("CLI002: 输出路径与源文件相同: " + options.out + "（" + clash + "）");
+      return usage("CLI002: 输出路径与源文件相同: " + path_text(options.out) + "（" + clash + "）");
     }
-    if (writes_manifest && same_target(options.out, options.deps)) {
-      return usage("CLI002: 输出与清单指向同一路径: " + options.out);
+    if (writes_manifest && same_target(out_path, deps_path)) {
+      return usage("CLI002: 输出与清单指向同一路径: " + path_text(options.out));
     }
     // 清单路径不能落在**内部锁文件**上，理由是路径本身，不是内容：
     //   Windows —— 句柄以 dwShareMode=0 打开，而 commit 阶段要把清单 rename 到该路径，
     //              共享模式禁止这种替换，rename 必然失败；
     //   POSIX   —— rename 会**替换 inode**，我们持有的 fd 指向旧 inode，之后另一个进程
     //              加锁落在新 inode 上，互斥从那一刻起真的失效。
-    if (writes_manifest && comparable(options.deps) == comparable(lock_path(options.out))) {
-      return usage("CLI002: 清单路径与内部锁文件相同: " + options.deps);
+    if (writes_manifest && comparable(deps_path) == comparable(lock_path(out_path))) {
+      return usage("CLI002: 清单路径与内部锁文件相同: " + path_text(options.deps));
     }
   }
   if (options.mode != "check") {
-    if (const int result = ensure_output_parent(options.out); result != 0) return result;
+    if (const int result = ensure_output_parent(out_path); result != 0) return result;
   }
   if (writes_manifest) {
-    if (const int result = ensure_output_parent(options.deps); result != 0) return result;
+    if (const int result = ensure_output_parent(deps_path); result != 0) return result;
   }
   if (options.mode == "check") {
     // check 不产出 PNG，清单就是它唯一的产物（集成层靠 check --deps 收集依赖）。
@@ -1255,12 +1339,12 @@ int run_main(int argc, char** argv) {
   // 磁盘上留下「新 PNG + 旧清单」，而调用方只看到一个退出码 4。
   // 锁必须覆盖"两个目标都提交完"这一段；提前拿、commit 之后自然析构释放。
   PublishDirectory out_dir, deps_dir;
-  if (!out_dir.pin(options.out, &failure)
-      || (writes_manifest && !deps_dir.pin(options.deps, &failure))) {
+  if (!out_dir.pin(out_path, &failure)
+      || (writes_manifest && !deps_dir.pin(deps_path, &failure))) {
     return io_failure("CLI003", failure);
   }
-  const auto out_target = out_dir.target(options.out);
-  const auto deps_target = writes_manifest ? deps_dir.target(options.deps) : std::filesystem::path();
+  const auto out_target = out_dir.target(out_path);
+  const auto deps_target = writes_manifest ? deps_dir.target(deps_path) : std::filesystem::path();
   auto first_lock_path = lock_path(out_target);
   std::filesystem::path second_lock_path;
   if (writes_manifest) {
@@ -1299,9 +1383,9 @@ int run_main(int argc, char** argv) {
   if (writes_manifest) {
     if (const int result = check_output_target(deps_target, "--deps 路径"); result != 0) return result;
   }
-  if (const int result = check_pinned_source(out_target, options.out, "输出路径", sources); result != 0) return result;
+  if (const int result = check_pinned_source(out_target, path_text(options.out), "输出路径", sources); result != 0) return result;
   if (writes_manifest) {
-    if (const int result = check_pinned_source(deps_target, options.deps, "--deps 路径", sources); result != 0) return result;
+    if (const int result = check_pinned_source(deps_target, path_text(options.deps), "--deps 路径", sources); result != 0) return result;
   }
   if (!writes_manifest) {
     if (!out_dir.verify(&failure)) return io_failure("CLI003", failure);
@@ -1309,7 +1393,7 @@ int run_main(int argc, char** argv) {
     // 两步之间读侧看不到文件，进程此时退出还会把旧 PNG 留在备份路径。
     std::string why;
     if (!replace_file(staged[0].temp, out_target, &why)) {
-      return io_failure("CLI003", options.out + ": " + why);
+      return io_failure("CLI003", path_text(options.out) + ": " + why);
     }
     all_committed = true;
     // 单文件路径不等于没有清单：--deps - 要把清单写到 stdout（writes_manifest 为 false
@@ -1320,21 +1404,29 @@ int run_main(int argc, char** argv) {
     return io_failure("CLI003", failure);
   }
   all_committed = true;
-  return options.deps == "-" ? publish_manifest(options.deps, manifest, sources, &failure) : 0;
+  return deps_is_stdout ? publish_manifest(options.deps, manifest, sources, &failure) : 0;
 }
 
-int main(int argc, char** argv) {
 #ifdef _WIN32
+// 窄 argv 的转换在 CRT 启动阶段按**进程活动代码页**完成，代码页 936 下 `root-😀` 会变成
+// `root-??`，合法路径因此指向别的目录（exit 4 / CLI001）。走 wmain 拿宽参数、按原生
+// 宽字符串原样传给 run_main：宿主路径参数不经过任何代码页或 UTF-8 往返，NTFS 名字里
+// 合法的未配对代理项也能无损落盘。文本/逻辑参数由 run_main 自己严格转成 UTF-8。
+int wmain(int argc, wchar_t** argv) {
   // stdout/stderr 必须是**二进制**模式：Windows 文本模式会把 '\n' 翻成 CRLF，而 Java CLI
   // 与 texel_capabilities_json() 都只写 '\n'。翻了之后 `--deps -` 与 capabilities 的字节
   // 就不一致，与 Java CLI 的逐字节差分也会在 Windows 上假红。
   _setmode(_fileno(stdout), _O_BINARY);
   _setmode(_fileno(stderr), _O_BINARY);
-#endif
   // 最外层兜底：发布阶段的 bad_alloc（备份路径、暂存表、清单缓冲）不该让进程异常终止。
   // 规范 Extension §10.2.1 要求以受控方式报告内存不足，所以这里只写静态文本、不分配。
   try {
-    return run_main(argc, argv);
+    std::vector<NativeString> args;
+    args.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0);
+    for (int index = 1; index < argc; ++index) {
+      args.emplace_back(argv[index], std::wcslen(argv[index]));
+    }
+    return run_main(args);
   } catch (const std::bad_alloc&) {
     std::fputs("texel-compiler-cpp: CLI001: 内存不足\n", stderr);
     return 4;
@@ -1343,3 +1435,22 @@ int main(int argc, char** argv) {
     return 4;
   }
 }
+#else
+int main(int argc, char** argv) {
+  // 管道被读端提前关闭时，默认处置是 SIGPIPE 直接杀死进程（返回码 -13），受控的 I/O 错误
+  // 路径（fwrite/fflush 返回错误 -> CLI003 / exit 4）根本执行不到。忽略它，写入改为返回
+  // EPIPE，让现有的检查照常触发。只在 CLI 入口设置：库代码（core/capi）不安装任何处理器。
+  std::signal(SIGPIPE, SIG_IGN);
+  // 最外层兜底：发布阶段的 bad_alloc（备份路径、暂存表、清单缓冲）不该让进程异常终止。
+  // 规范 Extension §10.2.1 要求以受控方式报告内存不足，所以这里只写静态文本、不分配。
+  try {
+    return run_main(std::vector<std::string>(argv + 1, argv + argc));
+  } catch (const std::bad_alloc&) {
+    std::fputs("texel-compiler-cpp: CLI001: 内存不足\n", stderr);
+    return 4;
+  } catch (...) {
+    std::fputs("texel-compiler-cpp: CLI001: 未预期的内部失败\n", stderr);
+    return 4;
+  }
+}
+#endif

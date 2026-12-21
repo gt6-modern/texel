@@ -247,6 +247,22 @@ int main() {
     }
   }
 
+  // 末段是目录（不是常规文件）的折叠候选不能把搜索停在 MISSING：候选分支走完所有段
+  // 不算走通，必须继续试排在后面的 branch。布局：root/ICONS/icon.pxl 是目录，
+  // root/Icons/icon.pxl 是常规文件，逻辑路径 icons/icon.pxl 应得 CASE_MISMATCH。
+  // 目录名不能复用夹具里已有的 root/parts（它已精确存在），否则精确匹配先命中，永远
+  // 走不到折叠候选分支。仅在两个大小写变体可共存（区分大小写）的文件系统上有意义：
+  // 大小写不敏感的文件系统上它们是同一个目录项，这里直接跳过。
+  {
+    const auto root = sandbox / "root";
+    fs::create_directories(root / "ICONS" / "icon.pxl");
+    if (!fs::exists(root / "Icons" / "icon.pxl")) {
+      write_file(root / "Icons" / "icon.pxl", "hello");
+      check(resolver.resolve("icons/icon.pxl", "").status == texel::ResolveStatus::kCaseMismatch,
+            "resolver: directory leaf in first folded candidate does not stop the search");
+    }
+  }
+
   // 段级包含：Windows 上大小写不敏感、POSIX 上敏感。真机 Windows 门禁之外，
   // 这条双断言是唯一能证明「平台差异被表达出来」的地方。
   check(texel::path_within("/root/a/b", "/root", false), "path_within: posix segment prefix");

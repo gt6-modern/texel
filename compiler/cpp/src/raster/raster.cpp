@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -23,9 +22,6 @@ constexpr char kCharTokens[] =
     "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy";
 
 constexpr std::uint8_t kTransparent[kChannels] = {0, 0, 0, 0};
-
-using SpriteSlots = std::vector<std::vector<int>>;
-using SpriteCache = std::map<std::string, SpriteSlots>;
 
 // Core §6.2：唯一的取整规则，整数除法向零取整；要求 0 <= value <= 65025。
 int div255(int value) { return (value + 127) / 255; }
@@ -135,44 +131,28 @@ void draw_grid(std::uint8_t* buffer, int width, int height, const Doc& doc, cons
   }
 }
 
-const SpriteSlots& sprite_slots_of(const Doc& doc, const std::string& name, SpriteCache& cache) {
-  auto cached = cache.find(name);
-  if (cached != cache.end()) {
-    return cached->second;
-  }
-  if (doc.sprites == nullptr || doc.sprites->find(name) == doc.sprites->end()) {
+// Core §5.8：先 X 后 Y 翻转，逐点越界裁剪。sprite 的 slot 取自同一份 palette，
+// 与 encoding 共用同一 token 宽度。
+// 只解码可见 token：整张 sprite 可以到 65536×65536，而裁剪后可见的常常只有几个像素。
+// 旧实现每次 stamp 都把整张 sprite 解成 slot 表并缓存，被同一文档大量引用时按素材尺寸
+// 乘以引用次数计成本；现在按可见像素逐个 decode，成本与可见面积成正比。
+void draw_sprite_stamp(std::uint8_t* buffer, int width, int height, const Doc& doc, const Op& op) {
+  if (doc.sprites == nullptr || doc.sprites->find(op.sprite) == doc.sprites->end()) {
     // 校验器不变量：被 stamp 引用的 sprite 必然存在（Core §5.8）。
     // 相邻字面量拼接："a""b" 是 "ab"，运算符根本不参与。要把名字拼进去，左操作数必须
     // 是 std::string，否则诊断永远是同一句固定文本，看不出是哪个 sprite 出的问题。
-    fail(codes::k005, std::string("渲染时 stamp 引用了未声明的 sprite \"") + name + "\"");
+    fail(codes::k005, std::string("渲染时 stamp 引用了未声明的 sprite \"") + op.sprite + "\"");
   }
-  const std::vector<std::string>& sprite_rows = *doc.sprites->at(name);
-  const int width_per_token = token_width(doc.encoding);
-  SpriteSlots slots;
-  slots.reserve(sprite_rows.size());
-  for (const std::string& row : sprite_rows) {
-    const std::size_t columns = row.size() / static_cast<std::size_t>(width_per_token);
-    std::vector<int> decoded;
-    decoded.reserve(columns);
-    for (std::size_t column_index = 0; column_index < columns; ++column_index) {
-      decoded.push_back(decode_slot(
-          row, column_index * static_cast<std::size_t>(width_per_token), width_per_token));
-    }
-    slots.push_back(std::move(decoded));
-  }
-  return cache.emplace(name, std::move(slots)).first->second;
-}
-
-// Core §5.8：先 X 后 Y 翻转，逐点越界裁剪。sprite 的 slot 取自同一份 palette，
-// 与 encoding 共用同一 token 宽度。
-void draw_sprite_stamp(std::uint8_t* buffer, int width, int height, const Doc& doc, const Op& op,
-                       SpriteCache& cache) {
-  const SpriteSlots& slots = sprite_slots_of(doc, op.sprite, cache);
-  if (slots.empty() || slots[0].empty()) {
+  const std::vector<std::string>& sprite_rows = *doc.sprites->at(op.sprite);
+  if (sprite_rows.empty()) {
     return;
   }
-  const std::size_t rows = slots.size();
-  const std::size_t columns = slots[0].size();
+  const int width_per_token = token_width(doc.encoding);
+  const std::size_t rows = sprite_rows.size();
+  const std::size_t columns = sprite_rows[0].size() / static_cast<std::size_t>(width_per_token);
+  if (columns == 0) {
+    return;
+  }
   // 与 asset stamp 同理：先把目标矩形和画布求交。不裁剪时，一条完全落在画布外的 sprite
   // stamp 仍要按 sprite 尺寸逐像素判断，成本按素材而不是可见像素计。
   const long x_begin = std::max(0L, static_cast<long>(op.x));
@@ -186,11 +166,14 @@ void draw_sprite_stamp(std::uint8_t* buffer, int width, int height, const Doc& d
     const long destination_row = y - static_cast<long>(op.y);
     const std::size_t row_index = static_cast<std::size_t>(
         op.flip_y ? (static_cast<long>(rows) - 1 - destination_row) : destination_row);
+    const std::string& row = sprite_rows[row_index];
     for (long x = x_begin; x < x_end; ++x) {
       const long destination_column = x - static_cast<long>(op.x);
       const std::size_t column_index = static_cast<std::size_t>(
           op.flip_x ? (static_cast<long>(columns) - 1 - destination_column) : destination_column);
-      const std::uint8_t* pixel = pixel_of(doc, slots[row_index][column_index]);
+      const std::uint8_t* pixel = pixel_of(
+          doc, decode_slot(row, column_index * static_cast<std::size_t>(width_per_token),
+                           width_per_token));
       std::memcpy(buffer + offset_of(width, x, y), pixel, kChannels);
     }
   }
@@ -284,8 +267,7 @@ void draw_mirror(std::uint8_t* buffer, int width, int height, const Op& op) {
   }
 }
 
-void apply(std::uint8_t* buffer, int width, int height, const Doc& doc, const Op& op,
-           SpriteCache& cache) {
+void apply(std::uint8_t* buffer, int width, int height, const Doc& doc, const Op& op) {
   if (op.kind == "fill") {
     fill_rect(buffer, width, height, 0, 0, width, height, pixel_of(doc, op.slot));
   } else if (op.kind == "rect") {
@@ -310,7 +292,7 @@ void apply(std::uint8_t* buffer, int width, int height, const Doc& doc, const Op
         draw_asset_stamp(buffer, width, height, op);
       }
     } else {
-      draw_sprite_stamp(buffer, width, height, doc, op, cache);
+      draw_sprite_stamp(buffer, width, height, doc, op);
     }
   } else {
     // 校验器只会放行八条图元（Core §3.3）；到这里说明前一层漏了检查。
@@ -423,11 +405,10 @@ Raster render(const Doc& doc) {
   // 每个图层先在自己的全透明缓冲上执行 ops，再整体合到累加器（Core §6.1）。
   // 图层缓冲复用一块内存：面积上界 2^22，每层重新分配毫无意义。
   std::vector<std::uint8_t> layer(bytes, 0);
-  SpriteCache sprite_cache;
   for (const Layer& current : doc.layers) {
     std::fill(layer.begin(), layer.end(), static_cast<std::uint8_t>(0));
     for (const Op& op : current.ops) {
-      apply(layer.data(), doc.width, doc.height, doc, op, sprite_cache);
+      apply(layer.data(), doc.width, doc.height, doc, op);
     }
     if (current.blend == "normal") {
       compose_blend(canvas.rgba.data(), layer.data(), bytes, false);

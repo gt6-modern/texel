@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <string>
 #include <utility>
 #include <vector>
@@ -518,6 +519,38 @@ void run_sprite_tests() {
                 "778899FF" "445566FF" "00000000",
                 "stamp: asset 整图贴上，flipX 与 sprite 逐像素同语义");
     report("stamp-asset-3x2", raster);
+  }
+  {
+    // 回归：大 sprite 裁剪到 1x1 画布。旧实现每次 render 都把整张 sprite 解码成 slot 表，
+    // 成本按素材尺寸乘以绑定组数计；现在只解码可见的 token。4096x4096 的 char sprite
+    // 约 16 MiB，两个角各放一个不同的 slot，只有可见的那个像素应当被读出。
+    const std::size_t large_rows = 4096;
+    const std::size_t large_columns = 4096;
+    const std::string blank(large_columns, '.');
+    std::vector<std::string> large_text(large_rows, blank);
+    large_text[0][0] = '0';
+    large_text[large_rows - 1][large_columns - 1] = '1';
+    Doc doc = make_doc(1, 1, "char", {color("FF0000FF"), color("00FF00FF")});
+    doc.sprites = texel::sprites_of({{"big", std::move(large_text)}});
+    const int offset = -static_cast<int>(large_rows - 1);
+    doc.layers.push_back(
+        make_layer("normal", {op_stamp("big", offset, offset, false, false)}));
+    const auto started = std::chrono::steady_clock::now();
+    const Raster corner = texel::render(doc);
+    check_equal(hex_of(corner), "00FF00FF",
+                "stamp: 4096x4096 sprite 裁剪到 1x1 只解码右下角可见 token");
+    report("stamp-large-1x1", corner);
+    // 两轴翻转：可见目标像素改取 sprite 的左上角。
+    Doc flipped = doc;
+    flipped.layers[0] =
+        make_layer("normal", {op_stamp("big", offset, offset, true, true)});
+    const Raster rotated = texel::render(flipped);
+    check_equal(hex_of(rotated), "FF0000FF",
+                "stamp: 4096x4096 sprite 翻转后 1x1 只解码左上角可见 token");
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started)
+            .count();
+    std::printf("  [耗时] 4096x4096 sprite -> 1x1 画布两次 render: %.2f ms\n", elapsed_ms);
   }
 }
 

@@ -255,10 +255,18 @@ def document_of(case_dir):
     return None
 
 
+def pixel_oracle_names(names):
+    """Pixel-oracle file names in a directory: the default one plus named targets."""
+    return [n for n in names
+            if n == "expected.pixels.sha256"
+            or (n.startswith("expected.") and n.endswith(".pixels.sha256"))]
+
+
 def classify(case_dir):
     document = document_of(case_dir)
-    has_error = (case_dir / "expected.error").exists()
-    has_pixels = (case_dir / "expected.pixels.sha256").exists()
+    names = {path.name for path in case_dir.iterdir() if path.is_file()}
+    has_error = "expected.error" in names
+    has_pixels = bool(pixel_oracle_names(names))
     if document is not None and has_error:
         return "negative"
     if document is not None:
@@ -274,8 +282,13 @@ def classify(case_dir):
         # 强行映射会得到 exit 0 的假失败。
         if expected_code(case_dir / "expected.error") == "PXL006":
             return "png"
+        return "importer"
     if (case_dir / "input.png").is_file() and not has_error:
         return "decode"
+    # 没有 input.png 却有编译器侧的产物（expected.error / bindings.json / 像素基准 /
+    # 依赖清单）：这是源文档被删掉的编译器用例，不能当成 importer 用例静默跳过。
+    if has_error or has_pixels or "bindings.json" in names or "expected.dependencies.tsv" in names:
+        return "missing-source"
     return "importer"
 
 
@@ -298,7 +311,11 @@ def cases(suites):
             names = set(filenames)
             if "manifest.tsv" in names:
                 out.append((suite, case_dir, "batch"))
-            if not (names & (set(DOCUMENT_NAMES) | {"input.png", "expected.error"})):
+            # expected.pixels.sha256 is included so an orphaned positive (its document
+            # deleted) is still enumerated and fails in check_case instead of vanishing.
+            if not (names & (set(DOCUMENT_NAMES) | {"input.png", "expected.error",
+                                                   "bindings.json", "expected.dependencies.tsv"}
+                             | set(pixel_oracle_names(names)))):
                 continue
             out.append((suite, case_dir, classify(case_dir)))
     return out
@@ -308,10 +325,16 @@ class Report(object):
     def __init__(self):
         self.ok = 0
         self.skipped = 0
+        self.metadata = 0
         self.failures = []
 
     def pass_(self):
         self.ok += 1
+
+    def metadata_pass(self):
+        # Batch manifest validation is not an executed compile target; counting it in ok
+        # would let a corpus with zero runnable cases satisfy the zero-execution guard.
+        self.metadata += 1
 
     def skip(self, name, reason):
         self.skipped += 1
@@ -320,6 +343,87 @@ class Report(object):
     def fail(self, name, message):
         self.failures.append(name + ": " + message)
         print("FAIL " + name + ": " + message)
+
+
+def _batch_member_problem(member_dir, probe):
+    """Why one batch member cannot be run, or None when it has a runnable target and oracle.
+
+    A member holds either a PXL compile target (with its pixel oracle) or only an
+    importer-side fixture (input.png + expected.error), such as the palette-overflow
+    members of real-fluid-source-255. Both shapes are runnable; an empty directory or a
+    missing oracle is not.
+    """
+    if not member_dir.is_dir():
+        return "member directory does not exist"
+    if document_of(member_dir) is not None:
+        if (member_dir / "expected.error").exists():
+            # Negative member: expected.error is its oracle.
+            return None
+        try:
+            targets = targets_of(member_dir)
+        except (OSError, ValueError, SystemExit) as error:
+            return "member bindings are invalid: " + str(error)
+        for target, _values in targets:
+            if target is None:
+                digest = member_dir / "expected.pixels.sha256"
+            else:
+                digest = member_dir / ("expected." + str(target) + ".pixels.sha256")
+            if not digest.is_file():
+                return ("member target " + ("<default>" if target is None else str(target))
+                        + " has no oracle " + digest.name)
+        return None
+    if (member_dir / "expected.error").exists() and (member_dir / "input.png").is_file():
+        # Importer-side member (for example a PNG the importer must reject with PXL006):
+        # its target is the PNG decoder assertion, not a PXL document.
+        probe_error = _importer_member_problem(member_dir, probe)
+        if probe_error is not None:
+            return probe_error
+        return None
+    if (pixel_oracle_names({path.name for path in member_dir.iterdir() if path.is_file()})
+            or (member_dir / "bindings.json").exists()):
+        # Positive member shape (pixel oracle present) whose source document was deleted:
+        # a copied corpus that dropped a member's .pxl must fail, not be accepted as a
+        # fixture of some other kind.
+        return "member has no source document (entry.pxl/expected.pxl/input.pxl)"
+    return "member has no compile target (entry.pxl/expected.pxl/input.pxl) or importer fixture (input.png + expected.error)"
+
+
+def _importer_member_problem(member_dir, probe):
+    """Validate an importer-side batch member the same way check_png_case treats it."""
+    want = expected_code(member_dir / "expected.error")
+    if want is None:
+        return "member expected.error has no PXL code"
+    if want == "PXL006":
+        # Importer rejects the PNG itself: the independent reference decoder must agree.
+        try:
+            png_ref.decode_rgba8((member_dir / "input.png").read_bytes())
+        except png_ref.PngRefError:
+            return None
+        except OSError as error:
+            return "member input.png unreadable: " + str(error)
+        return "member expects PXL006 but the reference decoder accepts input.png"
+    probe_name = "png_probe.exe" if os.name == "nt" else "png_probe"
+    code, _, _err = run(str(Path(probe).with_name(probe_name)), ["decode", "input.png"],
+                        str(member_dir))
+    if code != 1:
+        return "member png_probe decode exit " + str(code) + ", want 1"
+    return None
+
+
+def _matches_only(suite, case_dir, only):
+    """True when --only names this case or any ancestor below the suite cases dir.
+
+    A batch parent (e.g. real-chain-overlay-dedupe) owns members/<name> cases whose own
+    directory names need not contain the parent name. Matching ancestors lets
+    --only <batch-parent> run the batch member targets instead of metadata only.
+    """
+    base = (CONF / "cases" if suite == "base" else CONF / "v1" / "cases").resolve()
+    current = case_dir.resolve()
+    while current != base and current != current.parent:
+        if only in current.name:
+            return True
+        current = current.parent
+    return False
 
 
 def run(binary, argv, workdir):
@@ -400,6 +504,13 @@ def check_png_case(binary, suite, case_dir, report, tmpdir):
     if ccode != 3:
         report.fail(name, "compile exit " + str(ccode) + ", want 3: " + cerr.strip()[:120])
         return
+    cseen = CODE_PATTERN.search(cerr)
+    if cseen is None or cseen.group(0) != want:
+        report.fail(name, "compile stderr code " + (cseen.group(0) if cseen else "none")
+                     + ", want " + want + ": " + cerr.strip()[:120])
+        return
+    if not check_detail(report, name, cerr, case_dir / "expected.error"):
+        return
     if out_png.exists() or out_deps.exists():
         report.fail(name, "negative case produced an output file")
         return
@@ -425,7 +536,7 @@ def check_png_decode(probe, case_dir, name, report):
 def check_case(binary, suite, case_dir, mode, report, tmpdir):
     name = suite + "/" + case_dir.name
     root = str(case_dir)
-    document = document_of(case_dir) or "entry.pxl"
+    document = document_of(case_dir) or ("expected.pxl" if mode == "single" else "entry.pxl")
     if mode == "negative":
         want = expected_code(case_dir / "expected.error")
         if want is None:
@@ -460,6 +571,13 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
             if ccode != 3:
                 report.fail(label, "compile exit " + str(ccode) + ", want 3: " + cerr.strip()[:120])
                 return
+            cseen = CODE_PATTERN.search(cerr)
+            if cseen is None or cseen.group(0) != want:
+                report.fail(label, "compile stderr code " + (cseen.group(0) if cseen else "none")
+                             + ", want " + want + ": " + cerr.strip()[:120])
+                return
+            if not check_detail(report, label, cerr, case_dir / "expected.error"):
+                return
             if out_png.exists() or out_deps.exists():
                 report.fail(label, "negative case produced an output file")
                 return
@@ -468,7 +586,9 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
 
     entry = document
     if not (case_dir / entry).exists():
-        report.skip(name, "no " + entry)
+        # compile/single are compiler positives recognised by their artifacts; a missing
+        # source document means the corpus copy is incomplete, never an importer-only skip.
+        report.fail(name, "no source document " + entry)
         return
     deps = case_dir / "expected.dependencies.tsv"
     for target, values in targets_of(case_dir):
@@ -549,7 +669,8 @@ def main():
     # 同一段代码在 Windows 上能过、在 Ubuntu 上 FileNotFoundError，就是这一处差别。
     args.binary = str(Path(args.binary).resolve())
 
-    selected = [c for c in cases(suites) if args.only is None or args.only in c[1].name]
+    selected = [c for c in cases(suites)
+                if args.only is None or _matches_only(c[0], c[1], args.only)]
     if args.list:
         counts = {}
         for suite, case_dir, mode in selected:
@@ -586,11 +707,24 @@ def main():
                         if not rows.fieldnames or "member" not in rows.fieldnames:
                             raise ValueError("batch manifest is missing its member column")
                         listed = [row.get("member") or "" for row in rows]
-                    actual = [path.name for path in (case_dir / "members").iterdir() if path.is_dir()]
+                    if not listed:
+                        local.fail(name, "batch manifest lists no members")
+                        return local
+                    members_root = case_dir / "members"
+                    actual = ([path.name for path in members_root.iterdir() if path.is_dir()]
+                              if members_root.is_dir() else [])
                     if sorted(listed) != sorted(actual):
                         local.fail(name, "manifest.tsv does not match the member directories")
                     else:
-                        local.pass_()
+                        problems = []
+                        for member in listed:
+                            problem = _batch_member_problem(members_root / member, probe)
+                            if problem is not None:
+                                problems.append(member + ": " + problem)
+                        if problems:
+                            local.fail(name, "unrunnable batch member(s): " + "; ".join(problems))
+                        else:
+                            local.metadata_pass()
                     return local
                 if not (case_dir / "expected.error").exists() and (case_dir / "input.png").is_file():
                     if not check_png_decode(probe, case_dir, name, local):
@@ -608,10 +742,14 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             for local in pool.map(one, runnable):
                 report.ok += local.ok
+                report.metadata += local.metadata
                 report.skipped += local.skipped
                 report.failures.extend(local.failures)
 
     print("passed " + str(report.ok) + ", skipped " + str(report.skipped) + ", failed " + str(len(report.failures)))
+    if report.metadata:
+        print("metadata checks passed " + str(report.metadata)
+              + " (not counted as executed cases)")
     # 一条都没有真正跑过（空语料、--only 拼错）时退 0 是假绿：门禁必须响。
     # 已经有用例失败时不再补这一句：那时失败原因已经写清楚了。
     if report.ok == 0 and not report.failures:

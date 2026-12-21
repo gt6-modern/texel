@@ -1,14 +1,19 @@
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string>
+#include <system_error>
 
 #include "cli/capabilities.h"
 #include "core/error.h"
 #include "core/json.h"
 #include "core/logical_path.h"
 #include "core/num.h"
+#include "core/resolver.h"
 #include "core/text.h"
+#include "core/utf8.h"
 #include "texel.h"
 
 namespace {
@@ -155,6 +160,88 @@ int main() {
         "}\n";
     check_equal(json, want, "capabilities: exact bytes");
     check(texel::parse_json(json).is_object(), "capabilities: valid json");
+  }
+
+
+#ifdef _WIN32
+  // UTF-16 -> UTF-8：合法代理对按一个码点编码；未配对的代理项写成 U+FFFD，绝不能
+  // 产出 ED A0 80（代理项的 UTF-8 编码不是合法 UTF-8）。
+  {
+    const wchar_t paired[] = {static_cast<wchar_t>(0xD83D), static_cast<wchar_t>(0xDE00), 0};
+    check_equal(texel::utf16_to_utf8(paired, 2), std::string("\xF0\x9F\x98\x80"),
+                "utf16_to_utf8: surrogate pair is one code point");
+    const wchar_t lone_high[] = {L'a', static_cast<wchar_t>(0xD800), L'b', 0};
+    check_equal(texel::utf16_to_utf8(lone_high, 3), std::string("a\xEF\xBF\xBD" "b"),
+                "utf16_to_utf8: lone high surrogate becomes U+FFFD");
+    const wchar_t lone_low[] = {static_cast<wchar_t>(0xDC00), 0};
+    check_equal(texel::utf16_to_utf8(lone_low, 1), std::string("\xEF\xBF\xBD"),
+                "utf16_to_utf8: lone low surrogate becomes U+FFFD");
+    const wchar_t reversed[] = {static_cast<wchar_t>(0xDC00), static_cast<wchar_t>(0xD800), 0};
+    check_equal(texel::utf16_to_utf8(reversed, 2), std::string("\xEF\xBF\xBD\xEF\xBF\xBD"),
+                "utf16_to_utf8: reversed pair becomes two U+FFFD");
+    bool valid = true;
+    for (const std::string& sample : {std::string("a\xEF\xBF\xBD" "b"), std::string("\xEF\xBF\xBD")}) {
+      try { texel::validate_utf8(sample); } catch (const texel::PxlException&) { valid = false; }
+    }
+    check(valid, "utf16_to_utf8: replacement bytes are valid UTF-8");
+
+    // 严格版：操作路径（--asset-root / -o / --deps）必须拒绝未配对代理项，不能替换成 U+FFFD。
+    std::string out;
+    check(texel::utf16_to_utf8_strict(paired, 2, &out) && out == std::string("\xF0\x9F\x98\x80"),
+          "utf16_to_utf8_strict: accepts a surrogate pair");
+    out = "untouched";
+    check(!texel::utf16_to_utf8_strict(lone_high, 3, &out),
+          "utf16_to_utf8_strict: rejects a lone high surrogate");
+    check(out == "untouched", "utf16_to_utf8_strict: leaves output untouched on failure");
+    check(!texel::utf16_to_utf8_strict(lone_low, 1, &out),
+          "utf16_to_utf8_strict: rejects a lone low surrogate");
+    check(!texel::utf16_to_utf8_strict(reversed, 2, &out),
+          "utf16_to_utf8_strict: rejects a reversed pair");
+  }
+
+  // 原生路径入口（FileResolver::rooted_at 的 path 重载）不得把根目录转成 UTF-8：
+  // NTFS 允许名字里出现未配对的 UTF-16 代理项，转码会抛异常或变成 U+FFFD 指向另一个目录。
+  {
+    namespace fs = std::filesystem;
+    std::error_code ignored;
+    const fs::path base = fs::temp_directory_path(ignored) / L"texel_core_tests_surrogate_root";
+    fs::remove_all(base, ignored);
+    std::wstring leaf = L"root-";
+    leaf.push_back(static_cast<wchar_t>(0xD800));
+    leaf += L"-dir";
+    const fs::path root = base / leaf;
+    fs::create_directories(root, ignored);
+    check(!ignored, "native root: create directory containing a lone surrogate");
+    {
+      std::ofstream entry(root / L"entry.pxl", std::ios::binary);
+      entry << "hello";
+    }
+    bool ok = false;
+    try {
+      texel::FileResolver resolver = texel::FileResolver::rooted_at(root);
+      const auto result = resolver.resolve("entry.pxl", "pxl");
+      ok = result.status == texel::ResolveStatus::kOk && result.bytes == "hello";
+      const fs::path canonical = fs::canonical(root, ignored);
+      if (!ignored) ok = ok && resolver.root().native() == canonical.native();
+    } catch (const std::exception&) {
+      ok = false;
+    }
+    check(ok, "native root: lone-surrogate root resolves without UTF-8 round trip");
+    fs::remove_all(base, ignored);
+  }
+#endif
+
+  // FileResolver::rooted_at 同时有 std::string 与 std::filesystem::path 重载；字面量会隐式转成
+  // 两者，没有 const char* 转发时是二义调用（MSVC C2668）。这里钉住该调用确实能编过。
+  {
+    bool literal_ok = true;
+    try {
+      const auto here = texel::FileResolver::rooted_at(".");
+      (void)here;
+    } catch (const texel::IoException&) {
+      literal_ok = false;
+    }
+    check(literal_ok, "resolver: rooted_at accepts a string literal");
   }
 
   if (failures != 0) {

@@ -5,6 +5,8 @@ reporting green while observing nothing (relative work dirs, missing baselines, 
 """
 
 import importlib.util
+import contextlib
+import io
 import os
 import shutil
 import sys
@@ -39,6 +41,29 @@ class ConformanceGateGuardTest(unittest.TestCase):
         (self.tmp / "v1" / "cases").mkdir(parents=True)
         return self.tmp
 
+    def make_batch(self, name, members):
+        batch = self.tmp / "cases" / name
+        batch.mkdir(parents=True, exist_ok=True)
+        lines = ["member\tinput\tencoding\tcolors"]
+        for member in members:
+            lines.append(member + "\tsample:item\tchar\t1")
+            (batch / "members" / member).mkdir(parents=True, exist_ok=True)
+        with (batch / "manifest.tsv").open("w", encoding="utf-8", newline="") as handle:
+            handle.write("\n".join(lines) + "\n")
+        return batch
+
+    def run_main(self, *extra):
+        argv = sys.argv
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            sys.argv = ["conformance.py", "--conformance-dir", str(self.tmp),
+                        "--work-dir", str(self.tmp / "work")] + list(extra)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = self.conformance.main()
+        finally:
+            sys.argv = argv
+        return code, out.getvalue(), err.getvalue()
+
     def test_empty_corpus_is_not_a_pass(self):
         corpus = self.make_corpus()
         argv = sys.argv
@@ -61,6 +86,36 @@ class ConformanceGateGuardTest(unittest.TestCase):
                          "a positive without expected.pixels.sha256 must fail, not skip")
         self.assertIn("expected.pixels.sha256", report.failures[0])
 
+    def test_orphan_compiler_artifacts_are_enumerated_and_fail(self):
+        # Deleting the document of a compiler case must not make it vanish or become an
+        # importer skip: named pixel oracles, bindings.json and expected.error without
+        # input.png are all compiler-side shapes.
+        corpus = self.make_corpus()
+        self.conformance.CONF = corpus
+        base = corpus / "v1" / "cases"
+        for name, files, want_mode in (
+            ("named-oracle", {"expected.t1.pixels.sha256": "00", "bindings.json": "{}"},
+             "single"),
+            ("bindings-only", {"bindings.json": "{}"}, "missing-source"),
+            ("error-only", {"expected.error": "PXL006"}, "missing-source"),
+        ):
+            case = base / name
+            case.mkdir()
+            for fname, body in files.items():
+                (case / fname).write_text(body, encoding="utf-8")
+            self.assertEqual(want_mode, self.conformance.classify(case), name)
+        # cases() must enumerate them, and check_case must fail (not skip) on a missing source.
+        enumerated = [c for c in self.conformance.cases(["v1"]) if c[1].name in
+                      ("named-oracle", "bindings-only", "error-only")]
+        self.assertEqual(3, len(enumerated))
+        report = self.conformance.Report()
+        for _, case_dir, mode in enumerated:
+            self.conformance.check_case("no-such-binary", "v1", case_dir, mode, report,
+                                        self.tmp / "work")
+        self.assertEqual(3, len(report.failures))
+        self.assertTrue(all("no source document" in f for f in report.failures), report.failures)
+        self.assertEqual(0, report.skipped)
+
     def test_relative_conformance_dir_is_made_absolute(self):
         corpus = self.make_corpus()
         old = os.getcwd()
@@ -75,6 +130,223 @@ class ConformanceGateGuardTest(unittest.TestCase):
         finally:
             sys.argv = argv
             os.chdir(old)
+
+    def test_batch_member_with_empty_directory_is_failure(self):
+        # (a) a manifest listing 'ghost' whose members/ghost is an empty dir must fail,
+        # not pass on metadata alone, even with a binary that does not exist.
+        corpus = self.make_corpus()
+        self.make_batch("batch-ghost", ["ghost"])
+        code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
+        self.assertEqual(1, code)
+        self.assertIn("no compile target", out)
+        self.assertIn("ghost", out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+
+    def test_batch_member_missing_oracle_is_failure(self):
+        corpus = self.make_corpus()
+        batch = self.make_batch("batch-no-oracle", ["alpha"])
+        (batch / "members" / "alpha" / "entry.pxl").write_text("{}", encoding="utf-8")
+        code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
+        self.assertEqual(1, code)
+        self.assertIn("expected.pixels.sha256", out)
+
+    def test_batch_named_target_missing_oracle_is_failure(self):
+        corpus = self.make_corpus()
+        batch = self.make_batch("batch-named-target", ["alpha"])
+        member = batch / "members" / "alpha"
+        (member / "entry.pxl").write_text("{}", encoding="utf-8")
+        (member / "bindings.json").write_text(
+            '{"targets": [{"name": "overlay", "bindings": {}}]}', encoding="utf-8")
+        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
+        self.assertEqual(1, code)
+        self.assertIn("expected.overlay.pixels.sha256", out)
+
+    def test_only_parent_batch_runs_member_targets(self):
+        # (b) --only naming the batch parent must select its members, so a nonexistent
+        # binary fails the member target instead of green-lighting metadata alone.
+        corpus = self.make_corpus()
+        batch = self.make_batch("batch-parent", ["alpha"])
+        member = batch / "members" / "alpha"
+        (member / "expected.pxl").write_text("{}", encoding="utf-8")
+        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"),
+                                     "--only", "batch-parent")
+        self.assertEqual(1, code)
+        self.assertIn("FAIL base/alpha", out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+        self.assertEqual(1, out.count("metadata checks passed 1"))
+
+    def test_only_single_case_name_still_selects_case(self):
+        corpus = self.make_corpus()
+        case = corpus / "cases" / "single-fill-4x4"
+        case.mkdir(parents=True)
+        (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"),
+                                     "--only", "single-fill-4x4")
+        self.assertEqual(1, code)
+        self.assertIn("FAIL base/single-fill-4x4", out)
+
+    def test_importer_side_batch_member_is_accepted(self):
+        # real-fluid-source-255 has ten importer-side members: input.png + expected.error
+        # (PXL006) and no PXL document. They are runnable fixtures, not empty members.
+        corpus = self.make_corpus()
+        batch = self.make_batch("batch-png", ["badpng"])
+        member = batch / "members" / "badpng"
+        (member / "input.png").write_bytes(b"not a png")
+        (member / "expected.error").write_text("PXL006\n", encoding="utf-8")
+        code, out, _err = self.run_main("--binary", str(corpus / "no-such-binary"),
+                                        "--only", "batch-png")
+        self.assertEqual(1, code)
+        self.assertNotIn("unrunnable batch member", out)
+        self.assertIn("FAIL base/badpng", out)
+
+    def test_metadata_only_selection_does_not_satisfy_zero_execution_guard(self):
+        corpus = self.make_corpus()
+        batch = self.make_batch("batch-meta", ["alpha"])
+        member = batch / "members" / "alpha"
+        (member / "expected.pxl").write_text("{}", encoding="utf-8")
+        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        original = self.conformance.cases
+        try:
+            self.conformance.cases = lambda suites: [("base", batch, "batch")]
+            code, out, err = self.run_main("--binary", str(corpus / "no-such-binary"))
+        finally:
+            self.conformance.cases = original
+        self.assertEqual(1, code)
+        self.assertIn("passed 0, skipped 0, failed 0", out)
+        self.assertIn("metadata checks passed 1", out)
+        self.assertIn("no case was executed", err)
+
+    def test_single_positive_missing_document_is_failure(self):
+        # A single-suite positive recognised by expected.pixels.sha256 whose document was
+        # deleted must fail, not skip: a copied corpus missing a member's .pxl is broken.
+        case = self.tmp / "orphan-single"
+        case.mkdir()
+        (case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        report = self.conformance.Report()
+        self.conformance.check_case("no-such-binary", "base", case, "single", report,
+                                    self.tmp / "work")
+        self.assertEqual(0, report.skipped, "a positive with a missing document must not skip")
+        self.assertEqual(1, len(report.failures))
+        self.assertIn("no source document expected.pxl", report.failures[0])
+
+    def test_positive_missing_document_is_failure_through_main(self):
+        # End to end: a directory that only kept expected.pixels.sha256 classifies as a
+        # single positive, and main must report FAIL, not SKIP or green.
+        corpus = self.make_corpus()
+        case = corpus / "cases" / "orphan-positive"
+        case.mkdir(parents=True)
+        (case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        self.assertEqual("single", self.conformance.classify(case))
+        code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"),
+                                     "--only", "orphan-positive")
+        self.assertEqual(1, code)
+        self.assertIn("FAIL base/orphan-positive: no source document expected.pxl", out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+
+    def test_batch_member_missing_document_is_failure(self):
+        # A member whose expected.pixels.sha256 survived but whose .pxl was deleted is an
+        # incomplete copy: the manifest validation must fail, not report metadata green.
+        corpus = self.make_corpus()
+        batch = self.make_batch("batch-orphan", ["alpha"])
+        member = batch / "members" / "alpha"
+        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
+        self.assertEqual(1, code)
+        self.assertIn("unrunnable batch member", out)
+        self.assertIn("member has no source document", out)
+        self.assertNotIn("metadata checks passed", out)
+
+    def stub_run(self, check_reply, compile_reply):
+        calls = []
+
+        def fake(binary, argv, workdir):
+            calls.append(list(argv))
+            return check_reply if argv[0] == "check" else compile_reply
+
+        self.conformance.run = fake
+        return calls
+
+    def test_negative_wrong_compile_error_code_is_failure(self):
+        case = self.tmp / "neg-wrong-code"
+        case.mkdir()
+        (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "expected.error").write_text("PXL006\n", encoding="utf-8")
+        self.stub_run((3, "", "PXL006: check rejects it\n"), (3, "", "PXL002: wrong code\n"))
+        report = self.conformance.Report()
+        self.conformance.check_case("stub", "base", case, "negative", report, self.tmp / "work")
+        self.assertEqual(0, report.ok, "compile reporting PXL002 for a PXL006 case must fail")
+        self.assertEqual(1, len(report.failures))
+        self.assertIn("compile stderr code PXL002, want PXL006", report.failures[0])
+
+    def test_negative_wrong_compile_reason_is_failure(self):
+        case = self.tmp / "neg-wrong-reason"
+        case.mkdir()
+        (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "expected.error").write_text("PXL006\n", encoding="utf-8")
+        (case / "expected.error_detail").write_text("pixel data is short\n", encoding="utf-8")
+        self.stub_run((3, "", "PXL006: pixel data is short\n"),
+                      (3, "", "PXL006: unrelated failure\n"))
+        report = self.conformance.Report()
+        self.conformance.check_case("stub", "base", case, "negative", report, self.tmp / "work")
+        self.assertEqual(0, report.ok, "compile with a wrong reason must fail")
+        self.assertEqual(1, len(report.failures))
+        self.assertIn("stderr lacks the expected reason", report.failures[0])
+
+    def test_negative_absent_compile_reason_is_failure(self):
+        case = self.tmp / "neg-empty-compile"
+        case.mkdir()
+        (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "expected.error").write_text("PXL006\n", encoding="utf-8")
+        (case / "expected.error_detail").write_text("pixel data is short\n", encoding="utf-8")
+        self.stub_run((3, "", "PXL006: pixel data is short\n"), (3, "", ""))
+        report = self.conformance.Report()
+        self.conformance.check_case("stub", "base", case, "negative", report, self.tmp / "work")
+        self.assertEqual(0, report.ok)
+        self.assertEqual(1, len(report.failures))
+        self.assertIn("compile stderr code none, want PXL006", report.failures[0])
+
+    def test_negative_compile_matches_then_passes(self):
+        case = self.tmp / "neg-good"
+        case.mkdir()
+        (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "expected.error").write_text("PXL006\n", encoding="utf-8")
+        (case / "expected.error_detail").write_text("pixel data is short\n", encoding="utf-8")
+        self.stub_run((3, "", "PXL006: pixel data is short\n"),
+                      (3, "", "PXL006: pixel data is short\n"))
+        report = self.conformance.Report()
+        self.conformance.check_case("stub", "base", case, "negative", report, self.tmp / "work")
+        self.assertEqual([], report.failures)
+        self.assertEqual(1, report.ok)
+
+    def test_png_negative_wrong_compile_code_is_failure(self):
+        case = self.tmp / "neg-png-wrong-code"
+        case.mkdir()
+        (case / "input.png").write_bytes(b"not a png")
+        (case / "expected.error").write_text("PXL006\n", encoding="utf-8")
+        self.stub_run((3, "", "PXL006: check rejects png\n"),
+                      (3, "", "PXL002: wrong code\n"))
+        report = self.conformance.Report()
+        self.conformance.check_png_case("stub", "base", case, report, self.tmp / "work")
+        self.assertEqual(0, report.ok)
+        self.assertEqual(1, len(report.failures))
+        self.assertIn("compile stderr code PXL002, want PXL006", report.failures[0])
+
+    def test_png_negative_wrong_compile_reason_is_failure(self):
+        case = self.tmp / "neg-png-wrong-reason"
+        case.mkdir()
+        (case / "input.png").write_bytes(b"not a png")
+        (case / "expected.error").write_text("PXL006\n", encoding="utf-8")
+        (case / "expected.error_detail").write_text("bad signature\n", encoding="utf-8")
+        self.stub_run((3, "", "PXL006: bad signature\n"),
+                      (3, "", "PXL006: something else\n"))
+        report = self.conformance.Report()
+        self.conformance.check_png_case("stub", "base", case, report, self.tmp / "work")
+        self.assertEqual(0, report.ok)
+        self.assertEqual(1, len(report.failures))
+        self.assertIn("stderr lacks the expected reason", report.failures[0])
 
 
 class DeterminismGateGuardTest(unittest.TestCase):

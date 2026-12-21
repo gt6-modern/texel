@@ -90,6 +90,12 @@ endif()
 if(WIN32)
     run_cli(2 "CLI002: " compile -o "${TEST_DIR}/Σ.png" --deps "${TEST_DIR}/σ.png")
     run_cli(2 "CLI002: " compile -o "${TEST_DIR}/Р.png" --deps "${TEST_DIR}/р.png")
+    # NTFS $UpCase 只覆盖 BMP：增补平面字母 𐐨 (U+10428) 与 𐐀 (U+10400) 是两个不同的文件。
+    # LCMapStringEx 把代理对折成同一键会误报 CLI002，所以这里必须成功并产出两个文件。
+    run_cli(0 "^$" compile -o "${TEST_DIR}/𐐀.png" --deps "${TEST_DIR}/𐐨.png")
+    if(NOT EXISTS "${TEST_DIR}/𐐀.png" OR NOT EXISTS "${TEST_DIR}/𐐨.png")
+      message(FATAL_ERROR "Non-BMP target spellings must produce two distinct files")
+    endif()
     foreach(name Σ σ Р р)
         if(EXISTS "${TEST_DIR}/${name}.png")
             message(FATAL_ERROR "Conflicting unicode targets wrote a file: ${name}.png")

@@ -55,21 +55,31 @@ class FileResolver : public AssetResolver {
   using ReadSources = std::vector<std::pair<std::string, std::filesystem::path>>;
   // Optional caller-owned log of logical names and handle-confirmed read paths.
   static FileResolver rooted_at(const std::string& root, ReadSources* sources = nullptr);
+  // 原生路径重载：不经过 UTF-8 往返。Windows 上 NTFS 名字允许未配对的 UTF-16 代理项，
+  // UTF-8 解码会把它们替换成 U+FFFD，指向另一个目录；CLI 用这个重载传 --asset-root。
+  static FileResolver rooted_at(const std::filesystem::path& root, ReadSources* sources = nullptr);
+  // 字面量（const char*）同时可隐式转成 std::string 与 std::filesystem::path，两个重载会变成
+  // 二义调用（MSVC C2668）。显式给出 const char* 版本，按 UTF-8 文本语义转发。
+  static FileResolver rooted_at(const char* root, ReadSources* sources = nullptr) {
+    return rooted_at(std::string(root), sources);
+  }
 
   ResolveResult resolve(const std::string& logical_path,
                         const std::string& expected_kind) const override;
 
   ResolveResult resolve_png_for_diagnostics(const std::string& logical_path) const override;
 
-  const std::string& root() const { return root_; }
+  const std::filesystem::path& root() const { return root_; }
 
  private:
   ResolveResult resolve_file(const std::string& logical_path, const std::string& expected_kind,
                              bool prefix_only) const;
 
-  FileResolver(std::string root, ReadSources* sources)
+  FileResolver(std::filesystem::path root, ReadSources* sources)
       : root_(std::move(root)), sources_(sources) {}
-  std::string root_;
+  // 根存**原生路径**，不存 UTF-8 文本：UTF-8 解码会把路径里的未配对代理项替换成 U+FFFD，
+  // 后续每次 resolve 都从文本还原就会指向另一个真实目录（路径身份必须是无损的）。
+  std::filesystem::path root_;
   ReadSources* sources_;
 };
 
