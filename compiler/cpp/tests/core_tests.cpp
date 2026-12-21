@@ -222,7 +222,14 @@ int main() {
       const auto result = resolver.resolve("entry.pxl", "pxl");
       ok = result.status == texel::ResolveStatus::kOk && result.bytes == "hello";
       const fs::path canonical = fs::canonical(root, ignored);
-      if (!ignored) ok = ok && resolver.root().native() == canonical.native();
+      // On Windows the resolver stores an extended-length (verbatim) root so that
+      // names differing only by a trailing dot stay distinct. Compare semantically
+      // instead of byte-for-byte: the stored root must still be the same directory.
+      std::error_code equivalent_error;
+      if (!ignored) {
+        ok = ok && fs::equivalent(resolver.root(), canonical, equivalent_error)
+            && !equivalent_error;
+      }
     } catch (const std::exception&) {
       ok = false;
     }

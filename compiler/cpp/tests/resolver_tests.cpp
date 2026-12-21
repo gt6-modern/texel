@@ -160,8 +160,10 @@ int main() {
     check(loop_io, "resolver: link cycle is a bounded host I/O error");
     fs::remove(alias);
     write_file(alias, "replacement");
+    std::error_code alias_error;
     check(!sources.empty() && sources.back().first == "alias.pxl"
-              && sources.back().second == blade,
+              && fs::equivalent(sources.back().second, blade, alias_error)
+              && !alias_error,
           "resolver: read log keeps physical path after logical path changes");
   }
   if (dir_link) {
@@ -261,6 +263,39 @@ int main() {
       check(resolver.resolve("icons/icon.pxl", "").status == texel::ResolveStatus::kCaseMismatch,
             "resolver: directory leaf in first folded candidate does not stop the search");
     }
+  }
+
+  // Windows 上 NTFS 允许同时存在 x.png 与 x.png.，而普通 Win32 路径会把分量末尾的点
+  // 规范化掉（x.png. 打开成 x.png）。resolver 的根由普通路径给出（与 CLI 相同），
+  // 但每一次文件系统操作必须保留扩展长度拼写，才能读到各自的文件。
+  {
+    const fs::path root = sandbox / "root";
+#ifdef _WIN32
+    const auto extended = [](const fs::path& path) {
+      const fs::path::string_type& native = path.native();
+      if (native.compare(0, 4, LR"(\\?\)") == 0) return path;
+      if (native.size() >= 2 && native[0] == L'\\' && native[1] == L'\\') {
+        return fs::path(LR"(\\?\UNC\)" + native.substr(2));
+      }
+      return fs::path(LR"(\\?\)" + native);
+    };
+#else
+    const auto extended = [](const fs::path& path) { return path; };
+#endif
+    write_file(root / "x.png", "nodot");
+    {
+      std::ofstream out(extended(root / "x.png."), std::ios::binary);
+      out << "dot";
+    }
+    const auto nodot = resolver.resolve("x.png", "");
+    const auto dot = resolver.resolve("x.png.", "");
+    check(nodot.status == texel::ResolveStatus::kOk && nodot.bytes == "nodot",
+          "resolver: plain name reads its own bytes beside a trailing-dot sibling");
+    check(dot.status == texel::ResolveStatus::kOk && dot.bytes == "dot",
+          "resolver: trailing-dot name reads its own bytes");
+    // 清理也必须走扩展拼写：普通路径删不掉 x.png.。
+    fs::remove(extended(root / "x.png."));
+    fs::remove(root / "x.png");
   }
 
   // 段级包含：Windows 上大小写不敏感、POSIX 上敏感。真机 Windows 门禁之外，
