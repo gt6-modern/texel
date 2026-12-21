@@ -66,6 +66,46 @@ class CaseFoldedSiblingBranchTest(unittest.TestCase):
             shutil.rmtree(base, ignore_errors=True)
 
 
+class ExactEmptyDirectoryDoesNotHideFoldedSiblingTest(unittest.TestCase):
+    """精确项存在但走不通时，仍要试折叠兄弟项：空的 root/parts/ 不能把
+    root/Parts/blade.pxl 的 CASE_MISMATCH 掩盖成 MISSING。"""
+
+    def test_folded_sibling_file_behind_empty_exact_directory(self):
+        base = WORK / "empty_exact_dir"
+        if base.exists():
+            shutil.rmtree(base)
+        root = base / "root"
+        (root / "parts").mkdir(parents=True)
+        (root / "Parts").mkdir(exist_ok=True)
+        (root / "Parts" / "blade.pxl").write_text("hello", encoding="utf-8")
+        try:
+            if (root / "parts" / "blade.pxl").exists():
+                self.skipTest("大小写不敏感的文件系统上两个名字是同一个目录")
+            resolver_ = resolver.FileSystemResolver(root)
+            self.assertEqual(resolver.CASE_MISMATCH, resolver_.fetch("parts/blade.pxl")[0])
+            self.assertEqual(resolver.OK, resolver_.fetch("Parts/blade.pxl")[0])
+            self.assertEqual(resolver.MISSING, resolver_.fetch("parts/absent.pxl")[0])
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    def test_folded_sibling_in_middle_segment_behind_empty_exact_directory(self):
+        base = WORK / "empty_exact_middle"
+        if base.exists():
+            shutil.rmtree(base)
+        root = base / "root"
+        (root / "DEEP").mkdir(parents=True)
+        (root / "deep" / "inner").mkdir(parents=True)
+        (root / "deep" / "inner" / "blade.pxl").write_text("hello", encoding="utf-8")
+        try:
+            if (root / "DEEP" / "inner" / "blade.pxl").exists():
+                self.skipTest("大小写不敏感的文件系统上两个名字是同一个目录")
+            resolver_ = resolver.FileSystemResolver(root)
+            self.assertEqual(resolver.CASE_MISMATCH, resolver_.fetch("DEEP/inner/blade.pxl")[0])
+            self.assertEqual(resolver.OK, resolver_.fetch("deep/inner/blade.pxl")[0])
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+
 class AmbiguousAliasTerminationTest(unittest.TestCase):
     """24 层、每层两个仅大小写不同的目录别名（AA / Aa）：不记忆失败子树就会走成 2^24。"""
 

@@ -138,8 +138,9 @@ public final class FileAssetResolver implements AssetResolver {
     }
 
     /**
-     * 逐段解析。某段没有逐字节相同的名字时，**所有**仅大小写折叠命中的兄弟项都按固定
-     * （排序后）顺序试一遍：任一支能走到完整文件即算命中，一支都不行才是 MISSING。
+     * 逐段解析。每段先试逐字节相同的名字（若有）；它缺失或在后续段走不通时，再把
+     * **所有**仅大小写折叠命中的兄弟项按固定（排序后）顺序试一遍：任一支能走到完整
+     * 常规文件即算命中，一支都不行才是 MISSING。精确分支的整条路径优先于折叠分支。
      * 结果因此与目录枚举顺序无关（契约 2），也不会在一支缺失时漏掉另一支里的完整折叠路径。
      */
     private Result resolveFromUncached(Path current, String[] segments, int index, boolean foldedAny,
@@ -150,20 +151,32 @@ public final class FileAssetResolver implements AssetResolver {
             if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment)) {
                 return Result.of(Status.ESCAPE);
             }
-            String exact = exactChild(current, segment);
-            List<String> candidates;
-            boolean isFolded;
-            if (exact != null) {
-                candidates = java.util.Collections.singletonList(exact);
-                isFolded = false;
-            } else {
-                candidates = caseInsensitiveChildren(current, segment);
-                if (candidates.isEmpty()) {
-                    return Result.of(Status.MISSING);
+            // 每段只列一次目录：精确项（若有）排第一且不折叠；随后是**全部**仅大小写折叠
+            // 命中的兄弟项（按 list() 的排序）。精确分支在后续段走不通时，仍要继续试折叠
+            // 兄弟项——否则 root/parts/（空目录）与 root/Parts/blade.pxl 并存时会把
+            // CASE_MISMATCH 误报成 MISSING（与 C++ resolver 对齐）。
+            List<String> children = list(current);
+            boolean hasExact = false;
+            for (String child : children) {
+                if (child.equals(segment)) {
+                    hasExact = true;
+                    break;
                 }
-                isFolded = true;
+            }
+            List<String> candidates = new ArrayList<String>();
+            if (hasExact) {
+                candidates.add(segment);
+            }
+            for (String child : children) {
+                if (!child.equals(segment) && child.equalsIgnoreCase(segment)) {
+                    candidates.add(child);
+                }
+            }
+            if (candidates.isEmpty()) {
+                return Result.of(Status.MISSING);
             }
             if (candidates.size() == 1) {
+                boolean isFolded = !hasExact;
                 Path next = current.resolve(candidates.get(0));
                 if (escapesRoot(next)) {
                     return Result.of(Status.ESCAPE);
@@ -173,13 +186,15 @@ public final class FileAssetResolver implements AssetResolver {
                 continue;
             }
             boolean escaped = false;
-            for (String candidate : candidates) {
+            for (int candidateIndex = 0; candidateIndex < candidates.size(); ++candidateIndex) {
+                String candidate = candidates.get(candidateIndex);
+                boolean candidateIsFolded = !hasExact || candidateIndex > 0;
                 Path next = current.resolve(candidate);
                 if (escapesRoot(next)) {
                     escaped = true;
                     continue;
                 }
-                Result result = resolveFrom(next, segments, index + 1, folded || isFolded,
+                Result result = resolveFrom(next, segments, index + 1, folded || candidateIsFolded,
                         expectedKind, memo);
                 if (result.status() == Status.OK || result.status() == Status.CASE_MISMATCH
                         || result.status() == Status.TOO_LARGE) {
@@ -284,25 +299,6 @@ public final class FileAssetResolver implements AssetResolver {
             return false;
         }
     }
-    private static String exactChild(Path directory, String name) {
-        for (String child : list(directory)) {
-            if (child.equals(name)) {
-                return child;
-            }
-        }
-        return null;
-    }
-
-    private static List<String> caseInsensitiveChildren(Path directory, String name) {
-        List<String> out = new ArrayList<String>();
-        for (String child : list(directory)) {
-            if (child.equalsIgnoreCase(name)) {
-                out.add(child);
-            }
-        }
-        return out;
-    }
-
     private static List<String> list(Path directory) {
         List<String> out = new ArrayList<String>();
         DirectoryStream<Path> stream = null;

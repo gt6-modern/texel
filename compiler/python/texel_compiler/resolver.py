@@ -119,30 +119,35 @@ class FileSystemResolver(object):
                 names = sorted(entry.name for entry in current.iterdir())
             except (FileNotFoundError, NotADirectoryError, RuntimeError):
                 return MISSING, None
+            # 精确项（若有）排第一：整条路径逐字节一致优先于任何折叠分支。精确分支在后续段
+            # 走不通或终点不是常规文件时，仍要按排序顺序试本段的折叠兄弟项——否则区分大小写
+            # 的文件系统上存在一个无关的空目录项（root/parts/ 与 root/Parts/blade.pxl 并存）
+            # 就会把 CASE_MISMATCH 变成 MISSING（与 C++ resolver.cpp 的候选列表一致）。
+            folded_segment = segment.lower()
+            candidates = []
             if segment in names:
-                candidates = [segment]
-                is_folded = False
-            else:
-                folded_segment = segment.lower()
-                candidates = [name for name in names if name.lower() == folded_segment]
-                if not candidates:
-                    return MISSING, None
-                is_folded = True
+                candidates.append((segment, False))
+            candidates.extend(
+                (name, True) for name in names
+                if name != segment and name.lower() == folded_segment)
+            if not candidates:
+                return MISSING, None
             if len(candidates) == 1:
-                nxt = current / candidates[0]
+                nxt = current / candidates[0][0]
                 if _escapes(nxt, self.root):
                     return ESCAPE, None
                 current = nxt
-                folded = folded or is_folded
+                folded = folded or candidates[0][1]
                 index += 1
                 continue
             escaped = False
-            for candidate in candidates:
-                nxt = current / candidate
+            for name, needs_fold in candidates:
+                nxt = current / name
                 if _escapes(nxt, self.root):
                     escaped = True
                     continue
-                status, data = self._fetch_from(nxt, segments, index + 1, folded or is_folded, memo)
+                status, data = self._fetch_from(
+                    nxt, segments, index + 1, folded or needs_fold, memo)
                 if status in (OK, CASE_MISMATCH):
                     return status, data
                 if status == ESCAPE:

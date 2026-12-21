@@ -120,6 +120,47 @@ public final class CompilerTestMain {
                         "折叠目录+不存在末段 → MISSING");
             }
         });
+        run("v1.resolver-case-sibling-fallback", new Body() {
+            public void run() throws Exception {
+                // 与 C++ resolver 对齐：精确项（此处是空目录 parts/）走不通时，必须继续试
+                // 其余仅大小写折叠命中的兄弟项（Parts/blade.pxl），整条路径折叠到常规文件
+                // 应报 CASE_MISMATCH（PXL008），而不是被空目录遮蔽成 MISSING（PXL009）。
+                java.nio.file.Path root = java.nio.file.Files.createTempDirectory("resolver-case-sibling");
+                java.nio.file.Path lowerParts = root.resolve("parts");
+                java.nio.file.Files.createDirectory(lowerParts);
+                java.nio.file.Path upperParts = root.resolve("Parts");
+                java.nio.file.Files.createDirectories(upperParts);
+                java.nio.file.Files.write(upperParts.resolve("blade.pxl"), "x".getBytes(UTF8));
+                java.nio.file.Path upperDeep = root.resolve("DEEP");
+                java.nio.file.Files.createDirectories(upperDeep);
+                java.nio.file.Path lowerDeep = root.resolve("deep").resolve("inner");
+                java.nio.file.Files.createDirectories(lowerDeep);
+                java.nio.file.Files.write(lowerDeep.resolve("blade.pxl"), "x".getBytes(UTF8));
+                // 大小写不敏感的文件系统上 parts/ 与 Parts/ 是同一个目录（DEEP/ 与 deep/ 同理），
+                // 这两个夹具无法成立，必须显式记为 SKIPPED。
+                boolean collapsed;
+                try {
+                    collapsed = java.nio.file.Files.exists(lowerParts.resolve("blade.pxl"))
+                            || java.nio.file.Files.isSameFile(lowerParts, upperParts)
+                            || java.nio.file.Files.exists(upperDeep.resolve("inner").resolve("blade.pxl"));
+                } catch (java.io.IOException collapse) {
+                    collapsed = true;
+                }
+                if (collapsed) {
+                    skipped("该文件系统大小写不敏感，无法区分 parts/ 与 Parts/");
+                }
+                FileAssetResolver resolver = FileAssetResolver.rootedAt(root);
+                equal(AssetResolver.Status.CASE_MISMATCH, resolver.resolve("parts/blade.pxl").status(),
+                        "空目录 parts/ 不得遮蔽折叠兄弟 Parts/blade.pxl → CASE_MISMATCH");
+                equal(AssetResolver.Status.OK, resolver.resolve("Parts/blade.pxl").status(),
+                        "精确分支 Parts/blade.pxl → OK");
+                equal(AssetResolver.Status.MISSING, resolver.resolve("parts/absent.pxl").status(),
+                        "两侧都没有 absent.pxl → MISSING");
+                equal(AssetResolver.Status.CASE_MISMATCH,
+                        resolver.resolve("DEEP/inner/blade.pxl").status(),
+                        "中间段的精确空目录 DEEP/ 不得遮蔽折叠兄弟 deep/inner/blade.pxl");
+            }
+        });
     }
 
     // ------------------------------------------------------------ asset stamp（§5.3）
@@ -1327,13 +1368,14 @@ public final class CompilerTestMain {
      * exit 0；CI 里 grep "COMPILER_UNITS=68" 会把「66 跑 + 2 跳过」和「68 全跑」混为一谈。
      * 断言 executed + SKIPPED == 总数，并限定跳过名单，才让这个数字可信。
      */
-    private static final int EXPECTED_TOTAL = 77;
+    private static final int EXPECTED_TOTAL = 78;
 
     private static final java.util.Set<String> ALLOWED_SKIPS =
             new java.util.HashSet<String>(java.util.Arrays.asList(
                     "v1.resolver-follows-final-symlink",
                     "v1.resolver-rejects-symlink-escape",
-                    "v1.resolver-case-alias-chain"));
+                    "v1.resolver-case-alias-chain",
+                    "v1.resolver-case-sibling-fallback"));
 
     private static void run(String name, Body body) {
         executed++;
