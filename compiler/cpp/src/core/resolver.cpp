@@ -9,6 +9,7 @@
 #include <map>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -638,6 +639,11 @@ bool escapes_root(const fs::path& path, const fs::path& root) {
   return !walk_inside(path, root, current, hops, missing);
 }
 
+// 枚举**整个**目录，不因先遇到逐字节相同的目录项而提前返回：调用方既要知道精确项是否存在，
+// 也要拿到全部仅大小写折叠命中的兄弟项。同一段可能同时有精确项与折叠兄弟（区分大小写的
+// 文件系统上 root/parts/ 与 root/Parts/ 并存），精确分支后面走不通时还得继续试折叠分支。
+// 返回 kOk 表示精确项存在（folded_out 仍填好其余折叠兄弟）；只有折叠命中返回 kCaseMismatch；
+// 两者都没有返回 kMissing。folded_out 始终按排序去重后的顺序填充，与枚举顺序无关。
 ResolveStatus match_segment(const fs::path& current, const fs::path& root,
                             const fs::path& checked, const std::string& segment, FileHandle& dir,
                             std::vector<std::string>* folded_out) {
@@ -668,16 +674,27 @@ ResolveStatus match_segment(const fs::path& current, const fs::path& root,
   if (!handle_real_path(dir, &real, &why)) throw_io(why + ": " + diagnostic_text(current));
   if (!is_within(real, root)) return ResolveStatus::kEscape;
 
-  bool folded = false;
+  bool exact = false;
   const std::string folded_segment = ascii_lower(segment);
+  std::vector<std::string> folded_matches;
   const auto match = [&](const fs::path& filename) {
     const std::string name = to_bytes(filename);
-    if (name == segment) return true;
-    if (ascii_lower(name) == folded_segment) {
-      folded = true;
-      if (folded_out != nullptr) folded_out->push_back(name);
+    if (name == segment) {
+      exact = true;
+      return;
     }
-    return false;
+    if (ascii_lower(name) == folded_segment) folded_matches.push_back(name);
+  };
+  const auto finish = [&]() {
+    const bool any_folded = !folded_matches.empty();
+    if (folded_out != nullptr) {
+      std::sort(folded_matches.begin(), folded_matches.end());
+      folded_matches.erase(std::unique(folded_matches.begin(), folded_matches.end()),
+                           folded_matches.end());
+      *folded_out = std::move(folded_matches);
+    }
+    if (exact) return ResolveStatus::kOk;
+    return any_folded ? ResolveStatus::kCaseMismatch : ResolveStatus::kMissing;
   };
 #ifdef _WIN32
   FILE_STANDARD_INFO info{};
@@ -701,7 +718,7 @@ ResolveStatus match_segment(const fs::path& current, const fs::path& root,
       std::memcpy(&entry, buffer + offset, header_size);
       std::wstring name(entry.FileNameLength / sizeof(wchar_t), L'\0');
       std::memcpy(name.data(), buffer + offset + header_size, entry.FileNameLength);
-      if (match(fs::path(name))) return ResolveStatus::kOk;
+      match(fs::path(name));
       if (entry.NextEntryOffset == 0) break;
       offset += entry.NextEntryOffset;
     }
@@ -716,21 +733,11 @@ ResolveStatus match_segment(const fs::path& current, const fs::path& root,
   fs::directory_iterator iterator(descriptor_path(dir), failure);
   const fs::directory_iterator end;
   for (; !failure && iterator != end; iterator.increment(failure)) {
-    if (match(iterator->path().filename())) return ResolveStatus::kOk;
+    match(iterator->path().filename());
   }
   if (failure) throw_io("枚举目录失败: " + diagnostic_text(current) + ": " + error_message_utf8(failure));
 #endif
-  if (folded) {
-    // 同一段可能有**多个**仅大小写不同的兄弟项（`PARTS` 与 `Parts`）。调用方要把它们
-    // 全部试一遍：只取枚举到的第一个，结果就取决于文件系统枚举顺序（违反契约 2），
-    // 而且会在一支缺失时漏掉另一支里的完整折叠路径。
-    if (folded_out != nullptr) {
-      std::sort(folded_out->begin(), folded_out->end());
-      folded_out->erase(std::unique(folded_out->begin(), folded_out->end()), folded_out->end());
-    }
-    return ResolveStatus::kCaseMismatch;
-  }
-  return ResolveStatus::kMissing;
+  return finish();
 }
 
 // 逐段解析的状态：实际路径（current）、已校验路径（checked）与链接跳数。
@@ -808,9 +815,10 @@ struct SearchKey {
 
 using WalkMemo = std::map<SearchKey, ResolveStatus>;
 
-// 解析剩余各段。某段没有逐字节相同的名字时，**所有**仅大小写折叠命中的兄弟项都按固定
-// （排序后）顺序试一遍：任一支能走到完整文件即 kOk（调用方据此报 CASE_MISMATCH），
-// 一支都不行才是 MISSING。结果因此与文件系统枚举顺序无关。
+// 解析剩余各段。某段先试逐字节相同的名字（若有）；它缺失或在后续段走不通，再把
+// **所有**仅大小写折叠命中的兄弟项按固定（排序后）顺序试一遍：任一支能走到完整文件
+// 即 kOk（调用方据此报 CASE_MISMATCH），一支都不行才是 MISSING。结果因此与文件系统
+// 枚举顺序无关。
 // 每进入一个「目录 + 剩余路径起点」先查记忆（目录身份 + index + 链接跳数 + 悬垂标志）：
 // 失败（kMissing / kEscape）记下来，经别名或路径收敛再次到达同一状态时直接复用，
 // 避免歧义分支指数级重复搜索；成功分支不缓存。普通路径仍走循环——递归深度不随
@@ -841,16 +849,13 @@ ResolveStatus walk_segments(const std::vector<std::string>& segments, std::size_
     const ResolveStatus spelling =
         match_segment(current_state.current, root, current_state.checked, segment, dir, &folded);
     if (spelling == ResolveStatus::kEscape) return remember(ResolveStatus::kEscape);
-    std::vector<std::string> candidates;
-    bool is_folded = false;
-    if (spelling == ResolveStatus::kOk) {
-      candidates.push_back(segment);
-    } else if (!folded.empty()) {
-      candidates = folded;
-      is_folded = true;
-    } else {
-      return remember(ResolveStatus::kMissing);
-    }
+    // 精确项（若有）排第一：整条路径逐字节一致优先于任何折叠分支。精确分支在后面某段
+    // 走不通时，仍要按排序顺序试本段的折叠兄弟项——否则区分大小写的文件系统上存在一个
+    // 无关的空目录项（root/parts/ 与 root/Parts/ 并存）就会把 CASE_MISMATCH 变成 MISSING。
+    std::vector<std::pair<std::string, bool>> candidates;
+    if (spelling == ResolveStatus::kOk) candidates.emplace_back(segment, false);
+    for (const std::string& name : folded) candidates.emplace_back(name, true);
+    if (candidates.empty()) return remember(ResolveStatus::kMissing);
     // 末段必须是**常规文件**才算走通：只消费完所有段不算数。否则 root/PARTS/icon.pxl/
     // （目录）会在第一个折叠候选上返回 kOk，调用方看到「不是常规文件」就报 MISSING，
     // 而后面还有一个 root/Parts/icon.pxl 常规文件——结果取决于排序，Java/Python 报的是
@@ -870,21 +875,21 @@ ResolveStatus walk_segments(const std::vector<std::string>& segments, std::size_
     };
     if (candidates.size() == 1) {
       ResolveWalk next = current_state;
-      next.folded = current_state.folded || is_folded;
-      if (!walk_inside(path_from_utf8(candidates[0]), root, next.checked, next.hops, next.missing, &dir)) {
+      next.folded = current_state.folded || candidates[0].second;
+      if (!walk_inside(path_from_utf8(candidates[0].first), root, next.checked, next.hops, next.missing, &dir)) {
         return remember(ResolveStatus::kEscape);
       }
-      next.current = current_state.current / path_from_utf8(candidates[0]);
+      next.current = current_state.current / path_from_utf8(candidates[0].first);
       const ResolveStatus status = terminal(next);
       if (status != ResolveStatus::kOk) return remember(status);
       current_state = std::move(next);
       continue;
     }
     bool escaped = false;
-    for (const std::string& candidate : candidates) {
+    for (const auto& candidate : candidates) {
       ResolveWalk next = current_state;
-      next.folded = current_state.folded || is_folded;
-      const fs::path candidate_path = path_from_utf8(candidate);
+      next.folded = current_state.folded || candidate.second;
+      const fs::path candidate_path = path_from_utf8(candidate.first);
       if (!walk_inside(candidate_path, root, next.checked, next.hops, next.missing, &dir)) {
         escaped = true;
         continue;

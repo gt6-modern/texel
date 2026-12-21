@@ -265,6 +265,37 @@ int main() {
     }
   }
 
+  // 区分大小写的文件系统上，一个目录可以同时有逐字节命中的空目录项 switch/parts/ 和仅大小写
+  // 不同的 switch/PARTS/blade.pxl。请求 switch/parts/blade.pxl 时精确分支走不通，必须继续试
+  // 折叠兄弟 PARTS 并报 CASE_MISMATCH（PXL008），而不是因为那个无关的空目录项报 MISSING；
+  // 精确完整路径 switch/PARTS/blade.pxl 则必须 kOk。同样适用于中间段：switch/DEEP/ 为空，
+  // 完整文件在 switch/deep/inner/blade.pxl。大小写不敏感的文件系统上大小写变体是同一个
+  // 目录项，多分支断言直接跳过。
+  {
+    const auto root = sandbox / "root";
+    fs::create_directories(root / "switch" / "parts");
+    std::error_code ignored;
+    fs::create_directory(root / "switch" / "PARTS", ignored);
+    write_file(root / "switch" / "PARTS" / "blade.pxl", "switched");
+    write_file(root / "switch" / "deep" / "inner" / "blade.pxl", "nested");
+    fs::create_directory(root / "switch" / "DEEP", ignored);
+    if (!fs::exists(root / "switch" / "parts" / "blade.pxl")
+        && !fs::exists(root / "switch" / "DEEP" / "inner" / "blade.pxl")) {
+      const auto exact = resolver.resolve("switch/PARTS/blade.pxl", "");
+      check(exact.status == texel::ResolveStatus::kOk && exact.bytes == "switched",
+            "resolver: exact complete path wins beside an empty folded sibling directory");
+      const auto nested_exact = resolver.resolve("switch/deep/inner/blade.pxl", "");
+      check(nested_exact.status == texel::ResolveStatus::kOk && nested_exact.bytes == "nested",
+            "resolver: exact nested spelling resolves");
+      check(resolver.resolve("switch/parts/blade.pxl", "").status
+                == texel::ResolveStatus::kCaseMismatch,
+            "resolver: exact empty directory does not hide a folded sibling file");
+      check(resolver.resolve("switch/DEEP/inner/blade.pxl", "").status
+                == texel::ResolveStatus::kCaseMismatch,
+            "resolver: exact empty directory at an inner segment falls back to folded siblings");
+    }
+  }
+
   // Windows 上 NTFS 允许同时存在 x.png 与 x.png.，而普通 Win32 路径会把分量末尾的点
   // 规范化掉（x.png. 打开成 x.png）。resolver 的根由普通路径给出（与 CLI 相同），
   // 但每一次文件系统操作必须保留扩展长度拼写，才能读到各自的文件。
