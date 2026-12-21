@@ -87,7 +87,9 @@ def main():
     for suite, case_dir, mode in corpus.cases(["base", "v1"]):
         if mode == "importer":
             continue
-        if args.only and args.only not in case_dir.name:
+        # 与 conformance.py 同一条判据（含祖先目录名）：批成员的目录名不含父批名，
+        # 只按目录名过滤会把 --only <父批> 变成 0 个比对。
+        if args.only and not corpus._matches_only(suite, case_dir, args.only):
             continue
         document = corpus.document_of(case_dir)
         if document is None:

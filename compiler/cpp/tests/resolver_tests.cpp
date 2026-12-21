@@ -91,7 +91,7 @@ int main() {
   const bool symlinks = file_link && dir_link;
 
   texel::FileResolver::ReadSources sources;
-  const auto resolver = texel::FileResolver::rooted_at((sandbox / "root").string(), &sources);
+  const auto resolver = texel::FileResolver::rooted_at(sandbox / "root", &sources);
 
   const std::string signature = "\x89PNG\r\n\x1a\n";
   const std::string png = signature + std::string(150000, 'a');
@@ -373,7 +373,7 @@ int main() {
 
   bool threw = false;
   try {
-    texel::FileResolver::rooted_at((sandbox / "not-a-root").string());
+    texel::FileResolver::rooted_at(sandbox / "not-a-root");
   } catch (const texel::IoException&) {
     threw = true;
   }

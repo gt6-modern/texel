@@ -419,5 +419,111 @@ class DeterminismGateGuardTest(unittest.TestCase):
         self.assertTrue(failures, "successful exit with no output must not pass the gate")
 
 
+
+class DeterminismOnlyFilterTest(unittest.TestCase):
+    def setUp(self):
+        self.determinism = load("determinism")
+        self.corpus = self.determinism.corpus
+        shutil.rmtree(str(WORK), ignore_errors=True)
+        self.tmp = WORK / "determinism_only" / str(os.getpid())
+        self.tmp.mkdir(parents=True)
+        self._conf = self.corpus.CONF
+        self._check_case = self.determinism.check_case
+
+    def tearDown(self):
+        self.corpus.CONF = self._conf
+        self.determinism.check_case = self._check_case
+        shutil.rmtree(str(self.tmp), ignore_errors=True)
+        shutil.rmtree(str(WORK), ignore_errors=True)
+
+    def make_batch(self):
+        (self.tmp / "v1" / "cases").mkdir(parents=True)
+        batch = self.tmp / "cases" / "batch-parent"
+        member = batch / "members" / "alpha"
+        member.mkdir(parents=True)
+        (member / "entry.pxl").write_text("{}", encoding="utf-8")
+        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (batch / "manifest.tsv").write_text("member\tinput\tencoding\tcolors\nalpha\tsample\tchar\t1\n",
+                                             encoding="utf-8")
+        self.corpus.CONF = self.tmp
+        return batch, member
+
+    def run_main(self, *extra):
+        seen = []
+        self.determinism.check_case = lambda binary, suite, case_dir, mode, tmpdir: (
+            seen.append((suite, case_dir.name, mode)), (1, False, []))[1]
+        argv = sys.argv
+        try:
+            sys.argv = ["determinism.py", "--binary", str(self.tmp / "no-such-binary"),
+                        "--work-dir", str(self.tmp / "work")] + list(extra)
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = self.determinism.main()
+        finally:
+            sys.argv = argv
+        return code, seen
+
+    def test_only_parent_batch_selects_member_targets(self):
+        batch, member = self.make_batch()
+        code, seen = self.run_main("--only", "batch-parent")
+        self.assertEqual(0, code)
+        names = [name for _suite, name, _mode in seen]
+        self.assertIn("alpha", names,
+                      "--only <batch parent> must include its runnable members")
+        self.assertIn("batch-parent", names)
+        self.assertIn(("base", "alpha", "compile"), seen)
+
+    def test_only_single_case_name_still_selects_case(self):
+        self.make_batch()
+        single = self.tmp / "cases" / "single-fill-4x4"
+        single.mkdir(parents=True)
+        (single / "entry.pxl").write_text("{}", encoding="utf-8")
+        code, seen = self.run_main("--only", "single-fill-4x4")
+        self.assertEqual(0, code)
+        self.assertEqual(["single-fill-4x4"], [name for _s, name, _m in seen])
+
+
+class DifferentialOnlyFilterTest(unittest.TestCase):
+    def setUp(self):
+        self.differential = load("differential")
+        self.corpus = self.differential.corpus
+        shutil.rmtree(str(WORK), ignore_errors=True)
+        self.tmp = WORK / "differential_only" / str(os.getpid())
+        self.tmp.mkdir(parents=True)
+        self._conf = self.corpus.CONF
+        self._run = self.differential.run
+
+    def tearDown(self):
+        self.corpus.CONF = self._conf
+        self.differential.run = self._run
+        shutil.rmtree(str(self.tmp), ignore_errors=True)
+        shutil.rmtree(str(WORK), ignore_errors=True)
+
+    def test_only_parent_batch_compares_member_targets(self):
+        (self.tmp / "v1" / "cases").mkdir(parents=True)
+        batch = self.tmp / "cases" / "batch-parent"
+        member = batch / "members" / "alpha"
+        member.mkdir(parents=True)
+        (member / "entry.pxl").write_text("{}", encoding="utf-8")
+        (batch / "manifest.tsv").write_text("member\tinput\tencoding\tcolors\nalpha\tsample\tchar\t1\n",
+                                             encoding="utf-8")
+        self.corpus.CONF = self.tmp
+        calls = []
+        self.differential.run = lambda command, args, cwd: (
+            calls.append(args), (0, b"", b""))[1]
+        argv = sys.argv
+        out = io.StringIO()
+        try:
+            sys.argv = ["differential.py", "--cpp", "fake-cpp", "--java", "fake-java",
+                        "--only", "batch-parent"]
+            with contextlib.redirect_stdout(out):
+                code = self.differential.main()
+        finally:
+            sys.argv = argv
+        self.assertEqual(0, code)
+        # differential runs both CLIs per target (cpp + java): one target is two calls.
+        self.assertEqual(2, len(calls), "one member target must be compared with --only parent")
+        self.assertIn("compared 1, mismatches 0", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

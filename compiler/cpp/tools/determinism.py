@@ -124,8 +124,11 @@ def main():
     # 用例以 cwd=case_dir 启动，相对二进制路径会解析到用例目录里（同 conformance.py）。
     args.binary = str(Path(args.binary).resolve())
 
+    # --only 与 conformance.py 同一条判据：命中用例目录名，或命中套件 cases 目录之下的任一祖先。
+    # 批用例的成员目录名不含父批名（real-chain-overlay-dedupe/members/copper-chain-overlay），
+    # 只看目录名会选中批父目录（没有文档）而漏掉全部可运行成员，最后以 0 个目标退出。
     selected = [(suite, case_dir, mode) for suite, case_dir, mode in corpus.cases(args.suite or ["base", "v1"])
-                if args.only is None or args.only in case_dir.name]
+                if args.only is None or corpus._matches_only(suite, case_dir, args.only)]
     tmpdir = Path(args.work_dir or (Path(args.binary).resolve().parent / "texel-determinism-work")).resolve()
     tmpdir.mkdir(parents=True, exist_ok=True)
 

@@ -7,6 +7,7 @@
 #include <process.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -74,8 +75,11 @@ bool symlink_created(DWORD error, const char* kind) {
 
 // junction：不需要任何权限，是最容易被忽略的逃逸面（std::filesystem 的 is_symlink 对它返回 false）。
 bool make_junction(const fs::path& target, const fs::path& link) {
-  std::string command = "cmd /c mklink /J \"" + link.string() + "\" \"" + target.string() + "\" >nul 2>&1";
-  return std::system(command.c_str()) == 0;
+  // 命令串必须是宽的：.string() 按活动代码页转换，非 ASCII 临时目录（例如中文 %TEMP%）
+  // 会变成不可用的路径，mklink 于是失败、整条 junction 断言跟着假红。
+  const std::wstring command = L"cmd /c mklink /J \"" + link.wstring() + L"\" \""
+      + target.wstring() + L"\" >nul 2>&1";
+  return _wsystem(command.c_str()) == 0;
 }
 
 bool make_hardlink(const fs::path& target, const fs::path& link) {
@@ -101,7 +105,7 @@ int main() {
   const bool hardlink = make_hardlink(sandbox / "outside" / "secret.pxl", sandbox / "root" / "hard.pxl");
   std::printf("links: file=%d dir=%d junction=%d hardlink=%d\n", file_link, dir_link, junction, hardlink);
 
-  const texel::FileResolver resolver = texel::FileResolver::rooted_at((sandbox / "root").string());
+  const texel::FileResolver resolver = texel::FileResolver::rooted_at(sandbox / "root");
 
   check(resolver.resolve("Parts/blade.pxl", "").status == texel::ResolveStatus::kOk,
         "windows: exact spelling resolves");
@@ -160,7 +164,7 @@ int main() {
     const bool sibling = make_junction(sensitive / "ROOT", sensitive / "root" / "sibling");
     check(sibling, "windows: create junction to distinct case-sensitive sibling");
     if (sibling) {
-      const auto sensitive_resolver = texel::FileResolver::rooted_at((sensitive / "root").string());
+      const auto sensitive_resolver = texel::FileResolver::rooted_at(sensitive / "root");
       check(sensitive_resolver.resolve("asset.pxl", "").bytes == "inside",
             "windows: exact root works under a case-sensitive parent");
       check(sensitive_resolver.resolve("sibling/asset.pxl", "").status
