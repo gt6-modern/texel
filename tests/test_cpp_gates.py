@@ -188,6 +188,25 @@ class ConformanceGateGuardTest(unittest.TestCase):
         self.assertEqual(1, code)
         self.assertIn("FAIL base/single-fill-4x4", out)
 
+    def test_only_structural_directory_names_match_no_case(self):
+        # 'members' and 'negative' are structural directories, not case names: --only must
+        # only match a case's own directory or an owning batch (a directory with manifest.tsv).
+        corpus = self.make_corpus()
+        batch = self.make_batch('batch-struct', ['alpha'])
+        member = batch / 'members' / 'alpha'
+        (member / 'expected.pxl').write_text('{}', encoding='utf-8')
+        (member / 'expected.pixels.sha256').write_text('0' * 64, encoding='utf-8')
+        self.conformance.CONF = corpus
+        self.assertFalse(self.conformance._matches_only('base', member, 'members'))
+        self.assertTrue(self.conformance._matches_only('base', member, 'alpha'))
+        self.assertFalse(self.conformance._matches_only('base', batch, 'members'))
+        self.assertTrue(self.conformance._matches_only('base', member, 'batch-struct'))
+        code, out, err = self.run_main('--binary', str(corpus / 'no-such-binary'),
+                                       '--only', 'members')
+        self.assertEqual(1, code)
+        self.assertIn('passed 0, skipped 0, failed 0', out)
+        self.assertIn('no case was executed', err)
+
     def test_importer_side_batch_member_is_accepted(self):
         # real-fluid-source-255 has ten importer-side members: input.png + expected.error
         # (PXL006) and no PXL document. They are runnable fixtures, not empty members.
@@ -471,6 +490,12 @@ class DeterminismOnlyFilterTest(unittest.TestCase):
                       "--only <batch parent> must include its runnable members")
         self.assertIn("batch-parent", names)
         self.assertIn(("base", "alpha", "compile"), seen)
+
+    def test_only_structural_members_does_not_select_member_targets(self):
+        self.make_batch()
+        code, seen = self.run_main('--only', 'members')
+        self.assertEqual([], seen, "structural directory 'members' must not select member cases")
+        self.assertEqual(1, code)
 
     def test_only_single_case_name_still_selects_case(self):
         self.make_batch()

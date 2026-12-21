@@ -411,18 +411,23 @@ def _importer_member_problem(member_dir, probe):
 
 
 def _matches_only(suite, case_dir, only):
-    """True when --only names this case or any ancestor below the suite cases dir.
+    """True when --only names this case itself or one of its owning batch cases.
 
-    A batch parent (e.g. real-chain-overlay-dedupe) owns members/<name> cases whose own
-    directory names need not contain the parent name. Matching ancestors lets
-    --only <batch-parent> run the batch member targets instead of metadata only.
+    A batch parent (real-chain-overlay-dedupe) owns members/<name> cases whose own directory
+    names need not contain the parent name, so --only <batch-parent> must select them. Only
+    ancestors that actually ARE batch cases (carry manifest.tsv) count: structural container
+    directories such as members/ or negative/ are not case names, and matching them turned
+    --only members into 658 unrelated cases.
     """
     base = (CONF / "cases" if suite == "base" else CONF / "v1" / "cases").resolve()
     current = case_dir.resolve()
-    while current != base and current != current.parent:
-        if only in current.name:
+    if only in current.name:
+        return True
+    for ancestor in current.parents:
+        if ancestor == base or base not in ancestor.parents:
+            break
+        if only in ancestor.name and (ancestor / "manifest.tsv").is_file():
             return True
-        current = current.parent
     return False
 
 
