@@ -1134,6 +1134,11 @@ struct Options {
   std::filesystem::path asset_root;
   std::filesystem::path out;
   std::filesystem::path deps;
+  // 「给了但值为空」与「没给」必须分开：空串不能冒充缺席，否则
+  // `check -o ""` 或重复的 `-o "" -o real.png` 会绕过存在性判定并退出 0。
+  bool has_entry = false;
+  bool has_asset_root = false;
+  bool has_out = false;
 };
 
 }  // namespace
@@ -1186,7 +1191,11 @@ int run_main(const std::vector<NativeString>& args) {
       }
       const NativeString& value = args[++i];
       if (native_equals(argument, "--asset-root")) {
+        if (value.empty()) {
+          return usage("--asset-root 需要非空路径");
+        }
         options.asset_root = std::filesystem::path(value);
+        options.has_asset_root = true;
       } else if (native_equals(argument, "--deps")) {
         // 显式给出空值是用法错误：`--deps ""` 会让 options.deps 变成空串，而空串与「没给
         // --deps」在这里不可区分，结果是不写清单却退出 0——调用方以为拿到了依赖表。
@@ -1196,10 +1205,11 @@ int run_main(const std::vector<NativeString>& args) {
         }
         options.deps = std::filesystem::path(value);
       } else if (native_equals(argument, "-o") || native_equals(argument, "--out")) {
-        if (!options.out.empty()) {
+        if (options.has_out) {
           return usage("只能给出一个输出参数（-o / --out）");
         }
         options.out = std::filesystem::path(value);
+        options.has_out = true;
       }
       if (native_equals(argument, "--bind")) {
         std::string text;
@@ -1220,24 +1230,30 @@ int run_main(const std::vector<NativeString>& args) {
     if (!argument.empty() && argument[0] == static_cast<NativeChar>('-')) {
       return usage("未知选项 " + native_to_utf8_display(argument));
     }
-    if (!options.entry.empty()) {
+    // 入口的存在与否按「是否见过操作数」判定，不按值是否为空：空串入口会漏过重复判定，
+    // 也会被误报成「缺少入口」。空入口本身交给编译期的逻辑路径校验报 PXL008。
+    if (options.has_entry) {
       return usage("一次调用只接受一个入口（PRD §17.1）");
     }
     if (!native_to_utf8_strict(argument, &options.entry)) {
       return usage("入口逻辑路径包含未配对的 UTF-16 代理项，不是合法 UTF-8 文本");
     }
+    options.has_entry = true;
   }
-  if (options.entry.empty()) {
+  if (!options.has_entry) {
     return usage(options.mode + " 需要入口的逻辑路径");
   }
-  if (options.asset_root.empty()) {
+  if (!options.has_asset_root) {
     return usage(options.mode + " 需要 --asset-root");
   }
-  if (options.mode == "check" && !options.out.empty()) {
+  if (options.mode == "check" && options.has_out) {
     return usage("check 不接受输出路径");
   }
-  if (options.mode == "compile" && options.out.empty()) {
+  if (options.mode == "compile" && !options.has_out) {
     return usage("compile 需要一个显式 -o 输出路径");
+  }
+  if (options.mode == "compile" && options.out.empty()) {
+    return usage("输出路径不能为空");
   }
 
   // 宿主路径已经是原生形式（Windows 上是 wmain 的宽参数逐字拷入，POSIX 上是原始字节），

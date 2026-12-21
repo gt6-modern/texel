@@ -158,18 +158,31 @@ OpenOutcome open_for_read(const fs::path& path, FileHandle* out, std::string* wh
 }
 
 bool handle_real_path(const FileHandle& file, fs::path* out, std::string* why) {
-  wchar_t buffer[4096];
-  const DWORD length = GetFinalPathNameByHandleW(file.handle, buffer, 4096,
-                                                 FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-  if (length == 0 || length >= 4096) {
-    *why = "无法从句柄取真实路径";
-    return false;
+  // 4095 字节的逻辑路径（15 层 255 字符目录 + 255 字符文件名）再带资产根前缀会超过
+  // 4096 个 wchar_t：定长缓冲会把合法的根内文件误报成 CLI001。按返回值动态扩容重试。
+  constexpr DWORD kMaxRealPath = 32768;
+  DWORD capacity = 4096;
+  for (;;) {
+    std::vector<wchar_t> buffer(capacity);
+    const DWORD length = GetFinalPathNameByHandleW(file.handle, buffer.data(), capacity,
+                                                   FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (length == 0) {
+      *why = "无法从句柄取真实路径";
+      return false;
+    }
+    if (length < capacity) {
+      // 保留 GetFinalPathNameByHandleW 返回的扩展长度前缀（\\?\ 与 \\?\UNC\）：
+      // 去掉前缀后这个路径再交给 CreateFileW / std::filesystem 就会被普通 Win32 规则
+      // 规范化（x.png. → x.png），指向另一个文件。诊断输出走 plain_path 去前缀。
+      *out = fs::path(std::wstring(buffer.data(), length));
+      return true;
+    }
+    if (length >= kMaxRealPath) {
+      *why = "无法从句柄取真实路径";
+      return false;
+    }
+    capacity = length + 1;
   }
-  // 保留 GetFinalPathNameByHandleW 返回的扩展长度前缀（\\?\ 与 \\?\UNC\）：
-  // 去掉前缀后这个路径再交给 CreateFileW / std::filesystem 就会被普通 Win32 规则
-  // 规范化（x.png. → x.png），指向另一个文件。诊断输出走 plain_path 去前缀。
-  *out = fs::path(std::wstring(buffer, length));
-  return true;
 }
 
 bool handle_size(const FileHandle& file, std::uintmax_t* out, std::string* why) {
@@ -251,15 +264,30 @@ std::string descriptor_path(const FileHandle& file) {
 }
 
 bool handle_real_path(const FileHandle& file, fs::path* out, std::string* why) {
-  char link[4096];
+  // 与 Windows 分支同一条判据：定长缓冲会把超长合法路径误报成 CLI001。
+  // readlink 返回的 length == capacity 只说明可能被截断，扩容后重试；length < capacity
+  // 是完整结果（POSIX 不把结尾 NUL 计入返回值）。
+  constexpr std::size_t kMaxRealPath = 32768;
+  std::size_t capacity = 4096;
   const std::string via = descriptor_path(file);
-  const ssize_t length = ::readlink(via.c_str(), link, sizeof(link));
-  if (length <= 0 || static_cast<std::size_t>(length) == sizeof(link)) {
-    *why = "无法从句柄取真实路径";
-    return false;
+  for (;;) {
+    std::vector<char> link(capacity);
+    const ssize_t length = ::readlink(via.c_str(), link.data(), link.size());
+    if (length <= 0) {
+      *why = "无法从句柄取真实路径";
+      return false;
+    }
+    if (static_cast<std::size_t>(length) < capacity) {
+      *out = fs::path(std::string(link.data(), static_cast<std::size_t>(length)));
+      return true;
+    }
+    if (capacity >= kMaxRealPath) {
+      *why = "无法从句柄取真实路径";
+      return false;
+    }
+    capacity *= 2;
+    if (capacity > kMaxRealPath) capacity = kMaxRealPath;
   }
-  *out = fs::path(std::string(link, static_cast<std::size_t>(length)));
-  return true;
 }
 
 bool handle_size(const FileHandle& file, std::uintmax_t* out, std::string* why) {

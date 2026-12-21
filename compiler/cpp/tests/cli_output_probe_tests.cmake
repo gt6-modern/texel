@@ -76,6 +76,42 @@ endif()
 run_cli(2 "CLI004: 输出路径是一个目录" compile -o "${TEST_DIR}/directory")
 run_cli(2 "CLI004: --deps 路径是一个目录" check --deps "${TEST_DIR}/directory")
 
+# Empty string arguments must not be treated as absence. CMake drops empty elements when
+# a variable such as ${ARGN} is expanded into execute_process COMMAND, so run_cli cannot
+# forward "" and these invocations are spelled out directly.
+execute_process(
+  COMMAND "${TEXEL_CLI}" check -o "" entry.pxl --asset-root "${ASSET_ROOT}"
+  RESULT_VARIABLE result OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr
+  ENCODING UTF8)
+if(NOT "${result}" STREQUAL "2" OR NOT stderr MATCHES "CLI004: check 不接受输出路径")
+  message(FATAL_ERROR "Unexpected check -o empty result: ${result}; stderr=${stderr}")
+endif()
+execute_process(
+  COMMAND "${TEXEL_CLI}" compile -o "" -o "${TEST_DIR}/duplicate.png"
+          entry.pxl --asset-root "${ASSET_ROOT}"
+  RESULT_VARIABLE result OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr
+  ENCODING UTF8)
+if(NOT "${result}" STREQUAL "2" OR NOT stderr MATCHES "只能给出一个输出参数")
+  message(FATAL_ERROR "Unexpected duplicate -o result: ${result}; stderr=${stderr}")
+endif()
+if(EXISTS "${TEST_DIR}/duplicate.png")
+  message(FATAL_ERROR "Duplicate -o must not write an output file")
+endif()
+execute_process(
+  COMMAND "${TEXEL_CLI}" check "" entry.pxl --asset-root "${ASSET_ROOT}"
+  RESULT_VARIABLE result OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr
+  ENCODING UTF8)
+if(NOT "${result}" STREQUAL "2" OR NOT stderr MATCHES "只接受一个入口")
+  message(FATAL_ERROR "Unexpected two-entry result: ${result}; stderr=${stderr}")
+endif()
+execute_process(
+  COMMAND "${TEXEL_CLI}" check "" --asset-root "${ASSET_ROOT}"
+  RESULT_VARIABLE result OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr
+  ENCODING UTF8)
+if(NOT "${result}" STREQUAL "3" OR NOT stderr MATCHES "PXL008")
+  message(FATAL_ERROR "Unexpected empty-entry result: ${result}; stderr=${stderr}")
+endif()
+
 # A non-directory parent is a host query error on POSIX.
 if(NOT WIN32)
   run_cli(4 "CLI003: I/O 失败: .*无法查询目标" compile -o "${TEST_DIR}/new.png/child")

@@ -298,6 +298,69 @@ int main() {
     fs::remove(root / "x.png");
   }
 
+  // 长路径：十五层 255 字节目录 + 255 字节文件名，逻辑路径 4095 字节（logical_path 的上限
+  // 4096 之内）。根前缀加在前面后 GetFinalPathNameByHandleW 需要超过 4096 个 wchar_t，
+  // 定长缓冲会把合法的根内文件误报成宿主 I/O（CLI001）。Windows 上只有扩展长度拼写能
+  // 建出并清理这种深度；建不出夹具时跳过，不把夹具问题算成实现失败。
+  {
+#ifdef _WIN32
+    const auto long_extended = [](const fs::path& value) {
+      const fs::path::string_type& native = value.native();
+      if (native.compare(0, 4, LR"(\\?\)") == 0) return value;
+      if (native.size() >= 2 && native[0] == L'\\' && native[1] == L'\\') {
+        return fs::path(LR"(\\?\UNC\)" + native.substr(2));
+      }
+      return fs::path(LR"(\\?\)" + native);
+    };
+    const fs::path long_root = sandbox / "root";
+    const std::string leaf = "f" + std::string(250, 'q') + ".pxl";
+    std::string long_logical;
+    fs::path long_dir = long_root;
+    bool long_created = false;
+    fs::path deepest;
+    try {
+      for (int level = 0; level < 15; ++level) {
+        const std::string digits = std::to_string(level);
+        const std::string name = "d" + digits + std::string(254 - digits.size(), 'p');
+        long_dir /= name;
+        fs::create_directory(long_extended(long_dir));
+        long_logical += name + "/";
+      }
+      long_logical += leaf;
+      deepest = long_dir;
+      std::ofstream out(long_extended(long_dir / leaf), std::ios::binary);
+      out << "long";
+      out.close();
+      long_created = static_cast<bool>(out);
+    } catch (const fs::filesystem_error& failure) {
+      std::printf("SKIP long path fixture: %s\n", failure.what());
+    }
+    if (long_created && long_logical.size() == 4095) {
+      const auto long_result = resolver.resolve(long_logical, "");
+      check(long_result.status == texel::ResolveStatus::kOk && long_result.bytes == "long",
+            "resolver: long in-root path resolves through the dynamic real-path buffer");
+      std::error_code ignored;
+      fs::remove(long_extended(deepest / leaf), ignored);
+      for (int level = 15; level > 0; --level) {
+        // 逐层向上删：从最深一层开始，每次都用扩展拼写拼出该层路径。
+        fs::path path;
+        for (int step = 0; step < level; ++step) {
+          const std::string step_digits = std::to_string(step);
+          path /= "d" + step_digits + std::string(254 - step_digits.size(), 'p');
+        }
+        fs::remove(long_extended(long_root / path), ignored);
+      }
+    } else if (long_created) {
+      std::printf("FAIL long path fixture: logical length=%zu\n", long_logical.size());
+      ++g_failures;
+    } else {
+      std::printf("SKIP long path fixture: could not create deep path\n");
+    }
+#else
+    std::printf("SKIP long path fixture: POSIX PATH_MAX\n");
+#endif
+  }
+
   // 段级包含：Windows 上大小写不敏感、POSIX 上敏感。真机 Windows 门禁之外，
   // 这条双断言是唯一能证明「平台差异被表达出来」的地方。
   check(texel::path_within("/root/a/b", "/root", false), "path_within: posix segment prefix");
