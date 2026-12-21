@@ -109,6 +109,8 @@ TEXEL_API int texel_check(const char* entry_path,
                 const char* bindings_json,
                 texel_result** out_result);
 
+/* 错误消息是单行 UTF-8：控制字符（含 NUL）、U+2028/U+2029 与非法字节写成 \\uXXXX，
+ * 因此可以安全地当作 NUL 结尾的 C 字符串读取而不被截断。 */
 TEXEL_API const char* texel_result_error_code(const texel_result* result);
 TEXEL_API const char* texel_result_error_message(const texel_result* result);
 

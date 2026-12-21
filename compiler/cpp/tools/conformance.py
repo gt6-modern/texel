@@ -476,7 +476,9 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
         digest = (case_dir / ("expected." + target + ".pixels.sha256") if target is not None
                   else case_dir / "expected.pixels.sha256")
         if not digest.exists():
-            report.skip(label, "no " + digest.name)
+            # 已识别为编译器正例（entry.pxl / expected.pxl）却缺少像素基准：这是语料副本
+            # 不完整，不是「平台不支持的用例」。静默跳过会让不完整的副本悄悄丢失覆盖。
+            report.fail(label, "no " + digest.name)
             return
         out_png = Path(tmpdir) / (suite + "-" + case_dir.name + "-" + str(target) + ".png")
         argv = ["compile", entry, "--asset-root", root, "-o", str(out_png)] + bind_args(values)
@@ -541,7 +543,7 @@ def main():
     suites = args.suite or ["base", "v1"]
     if args.conformance_dir:
         global CONF
-        CONF = Path(args.conformance_dir)
+        CONF = Path(args.conformance_dir).resolve()
     # 二进制必须绝对化：每个用例都以 cwd=case_dir 启动，相对路径会解析到用例目录里。
     # Linux 的 execve 按子进程 cwd 解析，Windows 的 CreateProcess 按父进程 cwd 解析——
     # 同一段代码在 Windows 上能过、在 Ubuntu 上 FileNotFoundError，就是这一处差别。
@@ -610,7 +612,14 @@ def main():
                 report.failures.extend(local.failures)
 
     print("passed " + str(report.ok) + ", skipped " + str(report.skipped) + ", failed " + str(len(report.failures)))
-    return 1 if report.failures else 0
+    # 一条都没有真正跑过（空语料、--only 拼错）时退 0 是假绿：门禁必须响。
+    # 已经有用例失败时不再补这一句：那时失败原因已经写清楚了。
+    if report.ok == 0 and not report.failures:
+        print("FAIL <none>: no case was executed (empty corpus or --only matched nothing)",
+              file=sys.stderr)
+    if report.ok == 0 or report.failures:
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

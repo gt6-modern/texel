@@ -82,4 +82,19 @@ if(NOT WIN32)
   run_cli(4 "CLI003: I/O 失败: .*无法查询目标" check --deps "${TEST_DIR}/new.tsv/child")
 endif()
 
+
+
+# NTFS compares names with the NLS simple-uppercase table, so Σ.png and σ.png (and
+# Р.png / р.png) name the same file even before either exists. The two outputs must be
+# rejected as CLI002 instead of one silently overwriting the other.
+if(WIN32)
+    run_cli(2 "CLI002: " compile -o "${TEST_DIR}/Σ.png" --deps "${TEST_DIR}/σ.png")
+    run_cli(2 "CLI002: " compile -o "${TEST_DIR}/Р.png" --deps "${TEST_DIR}/р.png")
+    foreach(name Σ σ Р р)
+        if(EXISTS "${TEST_DIR}/${name}.png")
+            message(FATAL_ERROR "Conflicting unicode targets wrote a file: ${name}.png")
+        endif()
+    endforeach()
+endif()
+
 file(REMOVE_RECURSE "${TEST_DIR}")

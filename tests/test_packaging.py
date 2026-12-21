@@ -186,7 +186,19 @@ class CodeDomainTest(unittest.TestCase):
                          "两侧完整码空间不一致（Java ALL∪V1_EXTRA vs Python CODES）")
         self.assertEqual(["PXL%03d" % number for number in range(1, 13)], sorted(py_all),
                          "完整码空间应恰好是 PXL001..PXL012")
-        cpp_all = set(re.findall(r"PXL\d{3}", read(self.CPP)))
+        # 只收**实际声明**：codes.h 的注释里写着 PXL001..PXL012 的范围，整文件正则会把
+        # 注释也当成声明——把 k001 的值改成 "PXL002" 后这一条仍然通过。
+        cpp_text = re.sub(r"/\*.*?\*/", "", read(self.CPP), flags=re.S)
+        cpp_text = re.sub(r"//[^\n]*", "", cpp_text)
+        declared = dict(re.findall(
+            r'inline\s+constexpr\s+const\s+char\s*\*\s*(k\d{3})\s*=\s*"(PXL\d{3})"\s*;',
+            cpp_text))
+        self.assertEqual(["k%03d" % number for number in range(1, 13)], sorted(declared),
+                         "codes.h 应恰好声明 k001..k012")
+        for name, value in sorted(declared.items()):
+            self.assertEqual("PXL" + name[1:], value,
+                             "常量名与值不对应: " + name + " = " + value)
+        cpp_all = set(declared.values())
         self.assertEqual(sorted(java_v0 | java_v1), sorted(cpp_all),
                          "C++ 码空间与 Java 不一致（compiler/cpp/src/core/codes.h）")
 

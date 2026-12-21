@@ -1,5 +1,6 @@
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <cstdio>
 #include <fstream>
@@ -34,6 +35,7 @@
 #include "core/session.h"
 #include "core/sha256.h"
 #include "core/text.h"
+#include "core/utf8.h"
 #include "png/writer.h"
 #include "raster/raster.h"
 
@@ -476,32 +478,62 @@ std::filesystem::path realish(const std::filesystem::path& path) {
 }
 
 #ifdef _WIN32
-// 简单 Unicode 大小写折叠：只处理有对偶的常见区段（Latin-1 补充、希腊、西里尔、全角）。
-// 其余码点原样返回——比它更精细的等价关系交给文件系统，这里只需要"不比实际更宽松"。
-std::string fold_case(const std::string& unit) {
-  if (unit.size() == 2) {
-    const unsigned char first = static_cast<unsigned char>(unit[0]);
-    const unsigned char second = static_cast<unsigned char>(unit[1]);
-    // U+00C0..U+00DE（除 U+00D7）→ +0x20
-    if (first == 0xC3 && second >= 0x80 && second <= 0x9E && second != 0x97) {
-      std::string out = unit;
-      out[1] = static_cast<char>(second + 0x20);
-      return out;
-    }
-    // U+0391..U+03AB → +0x20
-    if (first == 0xCE && second >= 0x91 && second <= 0xAB) {
-      std::string out = unit;
-      out[1] = static_cast<char>(second + 0x20);
-      return out;
-    }
-    // U+0410..U+042F → +0x20
-    if (first == 0xD0 && second >= 0x90 && second <= 0xAF) {
-      std::string out = unit;
-      out[1] = static_cast<char>(second + 0x20);
-      return out;
-    }
+// 非 ASCII 名称段 -> 比较键：按 Windows NLS 的简单大写映射（LCMapStringEx），与 NTFS 的
+// $UpCase 名称比较表一致（实测 σ/Σ 共键，而 ς、µ、ſ、K 开尔文符号不与同形字母共键）。
+// 旧实现对 UTF-8 第二个字节机械 +0x20，跨字节边界的希腊/西里尔字母会算出错误的键
+// （Σ -> 0xCE 0xC3，σ 保持不变），同一目标的两种拼写于是绕过 CLI002，清单覆盖 PNG
+// 且命令仍返回 0。
+std::string fold_case(const char* data, std::size_t length) {
+  std::uint32_t code_point = 0;
+  if (length == 2) {
+    code_point = (static_cast<std::uint32_t>(static_cast<unsigned char>(data[0]) & 0x1Fu) << 6)
+        | (static_cast<std::uint32_t>(static_cast<unsigned char>(data[1])) & 0x3Fu);
+  } else if (length == 3) {
+    code_point = (static_cast<std::uint32_t>(static_cast<unsigned char>(data[0]) & 0x0Fu) << 12)
+        | (static_cast<std::uint32_t>(static_cast<unsigned char>(data[1]) & 0x3Fu) << 6)
+        | (static_cast<std::uint32_t>(static_cast<unsigned char>(data[2])) & 0x3Fu);
+  } else if (length == 4) {
+    code_point = (static_cast<std::uint32_t>(static_cast<unsigned char>(data[0]) & 0x07u) << 18)
+        | (static_cast<std::uint32_t>(static_cast<unsigned char>(data[1]) & 0x3Fu) << 12)
+        | (static_cast<std::uint32_t>(static_cast<unsigned char>(data[2]) & 0x3Fu) << 6)
+        | (static_cast<std::uint32_t>(static_cast<unsigned char>(data[3])) & 0x3Fu);
+  } else {
+    return std::string(data, length);
   }
-  return unit;
+  wchar_t source[2];
+  int units = 0;
+  if (code_point >= 0x10000) {
+    const std::uint32_t offset = code_point - 0x10000;
+    source[0] = static_cast<wchar_t>(0xD800 + (offset >> 10));
+    source[1] = static_cast<wchar_t>(0xDC00 + (offset & 0x3FF));
+    units = 2;
+  } else {
+    source[0] = static_cast<wchar_t>(code_point);
+    units = 1;
+  }
+  wchar_t mapped[4];
+  const int written = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, source, units,
+                                    mapped, 4, nullptr, nullptr, 0);
+  if (written <= 0 || written > 4) return std::string(data, length);
+  // 结果若落回 ASCII 大写（理论上不会，但保持与 ASCII 分支的小写键一致）。
+  if (written == 1 && mapped[0] >= L'A' && mapped[0] <= L'Z') {
+    mapped[0] = static_cast<wchar_t>(mapped[0] + (L'a' - L'A'));
+  }
+  std::uint32_t first = mapped[0];
+  if (written == 1 && first == code_point) return std::string(data, length);
+  std::string out;
+  for (int step = 0; step < written; ++step) {
+    std::uint32_t value = static_cast<std::uint32_t>(mapped[step]);
+    if (value >= 0xD800 && value <= 0xDBFF && step + 1 < written) {
+      const std::uint32_t low = static_cast<std::uint32_t>(mapped[step + 1]);
+      if (low >= 0xDC00 && low <= 0xDFFF) {
+        value = 0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00);
+        ++step;
+      }
+    }
+    texel::append_code_point(out, value);
+  }
+  return out;
 }
 #endif
 
@@ -534,7 +566,7 @@ std::string comparable_spelling(const std::filesystem::path& path) {
       folded.push_back(static_cast<char>(std::tolower(lead)));
     } else {
       // 非 ASCII：按简单 Unicode 折叠（只处理有大小写对偶的常见区段）。
-      folded += fold_case(text.substr(index, length));
+      folded += fold_case(text.data() + index, length);
     }
     index += length;
   }

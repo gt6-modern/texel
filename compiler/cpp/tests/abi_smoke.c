@@ -42,6 +42,35 @@ static texel_asset_status no_assets(void* user, const char* logical_path,
   return TEXEL_ASSET_MISSING;
 }
 
+/* A referenced child document whose encoding carries a NUL: the compiler reports PXL003,
+   and the C accessor must expose the whole diagnostic (NUL escaped as \u0000) plus the
+   reference chain. Storing the raw detail made c_str() stop at the NUL. */
+static const char* kNestedEntry =
+    "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,\"encoding\":\"char\",\"palette\":[\"FF0000FF\"],\"assets\":{\"c\":{\"kind\":\"pxl\",\"path\":\"child.pxl\"}},\"layers\":[{\"name\":\"base\",\"blend\":\"normal\",\"ops\":[{\"op\":\"stamp\",\"asset\":\"c\",\"x\":0,\"y\":0}]}]}";
+static const char* kNestedChild =
+    "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,\"encoding\":\"bad\\u0000tail\",\"palette\":[\"FF0000FF\"],\"layers\":[{\"name\":\"base\",\"blend\":\"normal\",\"ops\":[{\"op\":\"fill\",\"slot\":1}]}]}";
+
+static texel_asset_status nested_assets(void* user, const char* logical_path,
+                                        size_t logical_path_len,
+                                        const unsigned char** out_bytes, size_t* out_size) {
+  (void)user;
+  static const char kEntry[] = "entry.pxl";
+  static const char kChild[] = "child.pxl";
+  if (logical_path_len == sizeof(kEntry) - 1
+      && memcmp(logical_path, kEntry, logical_path_len) == 0) {
+    *out_bytes = (const unsigned char*)kNestedEntry;
+    *out_size = strlen(kNestedEntry);
+    return TEXEL_ASSET_OK;
+  }
+  if (logical_path_len == sizeof(kChild) - 1
+      && memcmp(logical_path, kChild, logical_path_len) == 0) {
+    *out_bytes = (const unsigned char*)kNestedChild;
+    *out_size = strlen(kNestedChild);
+    return TEXEL_ASSET_OK;
+  }
+  return TEXEL_ASSET_MISSING;
+}
+
 int main(void) {
   if (texel_abi_version() != TEXEL_ABI_VERSION) {
     return 1;
@@ -128,6 +157,23 @@ int main(void) {
     }
   }
   texel_result_free(result);
+
+  /* Nested PXL failure: the message must stay one C string past the NUL and keep the chain. */
+  {
+    texel_resolver nested;
+    nested.user = NULL;
+    nested.read = nested_assets;
+    texel_result* failed = NULL;
+    const int nested_status = texel_check("entry.pxl", &nested, NULL, &failed);
+    const char* nested_code = failed != NULL ? texel_result_error_code(failed) : NULL;
+    const char* nested_message = failed != NULL ? texel_result_error_message(failed) : NULL;
+    const int ok = nested_status == TEXEL_FORMAT_ERROR && nested_code != NULL
+        && strcmp(nested_code, "PXL003") == 0 && nested_message != NULL
+        && strstr(nested_message, "bad\\u0000tail") != NULL
+        && strstr(nested_message, "child.pxl") != NULL;
+    texel_result_free(failed);
+    if (!ok) return 1;
+  }
 
   printf("abi_smoke: OK\n");
   return 0;

@@ -17,6 +17,7 @@
 #include "core/manifest.h"
 #include "core/resolver.h"
 #include "core/session.h"
+#include "core/text.h"
 #include "texel.h"
 
 namespace {
@@ -156,7 +157,7 @@ int guarded(texel_result** out_result, Body body) {
     // 填诊断本身要分配：再抛就没人接得住，只能退化成不分配的字面量。
     try {
       result->status = TEXEL_USAGE_ERROR;
-      result->message = failure.detail;
+      result->message = texel::escape_line(failure.detail);
     } catch (...) {
       result->status = TEXEL_USAGE_ERROR;
       result->static_message = "用法错误（诊断文本分配失败）";
@@ -166,7 +167,7 @@ int guarded(texel_result** out_result, Body body) {
     try {
       result->status = TEXEL_FORMAT_ERROR;
       result->code = failure.error.code;
-      result->message = failure.error.detail;
+      result->message = texel::escape_line(failure.error.detail);
     } catch (...) {
       result->status = TEXEL_FORMAT_ERROR;
       result->static_message = "PXL 语义错误（诊断文本分配失败）";
@@ -175,7 +176,7 @@ int guarded(texel_result** out_result, Body body) {
     status = TEXEL_IO_ERROR;
     try {
       result->status = TEXEL_IO_ERROR;
-      result->message = failure.detail;
+      result->message = texel::escape_line(failure.detail);
     } catch (...) {
       result->status = TEXEL_IO_ERROR;
       result->static_message = "宿主 I/O 错误（诊断文本分配失败）";

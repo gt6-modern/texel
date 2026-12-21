@@ -72,6 +72,10 @@ def observe(binary, case_dir, argv, out_path, extra_env):
 
 
 def check_case(binary, suite, case_dir, mode, tmpdir):
+    # 工作目录必须绝对化：子进程以 cwd=case_dir 启动，相对路径会被解释成用例目录下的同名路径，
+    # 而父进程却在运行器目录里找产物——两次都「没有产物」会被当成确定性通过。
+    tmpdir = Path(tmpdir).resolve()
+    case_dir = Path(case_dir).resolve()
     document = corpus.document_of(case_dir)
     if document is None:
         return 0, True, []
@@ -89,8 +93,19 @@ def check_case(binary, suite, case_dir, mode, tmpdir):
             argv += ["--deps", str(Path(tmpdir) / (stamp + ".deps.tsv"))]
         first = observe(binary, case_dir, argv, Path(tmpdir) / (stamp + ".png"), None)
         second = observe(binary, case_dir, argv, Path(tmpdir) / (stamp + ".png"), HOSTILE_ENV)
+        # 成功编译却没有预期产物是门禁自己在撒谎：两次都「没有产物」会得到相同观察值，
+        # 只比 first != second 会把它当成确定性通过。
+        missing_output = ((first[0] == 0 and first[3] == "")
+                          or (second[0] == 0 and second[3] == ""))
+        missing_manifest = deps.exists() and (
+            (first[0] == 0 and first[4] == "<missing>")
+            or (second[0] == 0 and second[4] == "<missing>"))
         if first != second:
             failures.append((label, first, second))
+        elif missing_output:
+            failures.append((label + " (exit 0 without output)", first, second))
+        elif missing_manifest:
+            failures.append((label + " (exit 0 without manifest)", first, second))
     return len(targets), False, failures
 
 
@@ -105,13 +120,13 @@ def main():
     parser.add_argument("--work-dir", default=None)
     args = parser.parse_args()
     if args.conformance_dir:
-        corpus.CONF = Path(args.conformance_dir)
+        corpus.CONF = Path(args.conformance_dir).resolve()
     # 用例以 cwd=case_dir 启动，相对二进制路径会解析到用例目录里（同 conformance.py）。
     args.binary = str(Path(args.binary).resolve())
 
     selected = [(suite, case_dir, mode) for suite, case_dir, mode in corpus.cases(args.suite or ["base", "v1"])
                 if args.only is None or args.only in case_dir.name]
-    tmpdir = Path(args.work_dir or (Path(args.binary).resolve().parent / "texel-determinism-work"))
+    tmpdir = Path(args.work_dir or (Path(args.binary).resolve().parent / "texel-determinism-work")).resolve()
     tmpdir.mkdir(parents=True, exist_ok=True)
 
     def one(item):
