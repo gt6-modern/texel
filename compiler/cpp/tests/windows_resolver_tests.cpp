@@ -188,10 +188,16 @@ int main() {
       check(resolver.resolve("nested/missing.pxl", "").status == texel::ResolveStatus::kEscape,
             "windows: nested dangling junction to an external directory is escape");
     }
-    const bool internal =
-        make_junction(sandbox / "root" / "absent", sandbox / "root" / "internal");
+    // mklink /J 要求目标目录已经存在：先建目标目录，再建 junction，成功后删掉目标目录，
+    // 留下一个指向不存在目标的内部悬垂 junction。
+    const fs::path absent = sandbox / "root" / "absent";
+    fs::create_directories(absent);
+    const bool internal = make_junction(absent, sandbox / "root" / "internal");
     check(internal, "windows: create dangling internal junction fixture");
     if (internal) {
+      std::error_code removed_error;
+      const bool removed = fs::remove(absent, removed_error);
+      check(removed, "windows: remove dangling internal junction target");
       check(resolver.resolve("internal/missing.pxl", "").status == texel::ResolveStatus::kMissing,
             "windows: dangling internal junction is missing");
     }

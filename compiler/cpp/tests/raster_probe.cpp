@@ -554,6 +554,222 @@ void run_sprite_tests() {
   }
 }
 
+// ---------------------------------------------------------------- P2 回归：裁剪与 sprite 缓存
+
+// 构造一条 sprite stamp：名称通过共享 TextRef 复用（与 validator/session 的共享块形态一致），
+// sprite_data 可选填（模拟 validator.cpp:1112 在解析期填好的形态）或留空（走 map 查找）。
+Op op_stamp_rows(const texel::TextRef& name, const std::shared_ptr<const texel::Rows>& rows,
+                 int x, int y, bool flip_x, bool flip_y) {
+  Op op;
+  op.kind = "stamp";
+  op.sprite.share(name);
+  op.sprite_data = rows;
+  op.x = x;
+  op.y = y;
+  op.flip_x = flip_x;
+  op.flip_y = flip_y;
+  return op;
+}
+
+// 把每条 stamp 的 sprite_data 清空，只留下 doc.sprites 的 map 查找路径。
+Doc without_sprite_cache(const Doc& source) {
+  Doc copy = source;
+  for (Layer& layer : copy.layers) {
+    for (Op& op : layer.ops) {
+      op.sprite_data.reset();
+    }
+  }
+  return copy;
+}
+
+// 渲染并返回错误行；没抛异常时返回固定占位文本（测试据此判红）。
+std::string render_failure(const Doc& doc) {
+  try {
+    (void)texel::render(doc);
+  } catch (const texel::PxlException& failure) {
+    return texel::format_error(failure.error);
+  }
+  return "(没有抛出异常)";
+}
+
+// P2 问题 1：grid 的可见行/列区间必须先与画布求交。旧实现对每一行从 0 扫到
+// columns-1，靠循环体里的 continue 丢弃画布外的列；65536 列、1x1 画布的合法 grid 会
+// 空转数亿次。以下断言既钉输出又钉耗时量级。
+void run_grid_clip_regression_tests() {
+  {
+    const int columns = 65536;
+    std::string row(static_cast<std::size_t>(columns), '.');
+    row[0] = '0';
+    row[static_cast<std::size_t>(columns - 1)] = '1';
+    // op.x = -(columns - 1)：只有最后一列（column_index = 65535）落在画布 x = 0 上。
+    Doc doc = make_doc(1, 1, "char", {color("FF0000FF"), color("00FF00FF")});
+    doc.layers.push_back(
+        make_layer("normal", {op_grid(-(columns - 1), 0, {row})}));
+    const auto started = std::chrono::steady_clock::now();
+    const Raster raster = texel::render(doc);
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started)
+            .count();
+    check_equal(hex_of(raster), "00FF00FF",
+                "grid: 65536 列仅最后一列可见（列索引语义与像素一致）");
+    report("grid-cols-65536-1x1", raster);
+    std::printf("  [耗时] grid 65536 列 x 1 行 -> 1x1 画布（op.x=-65535）单次 render: %.2f ms\n",
+                elapsed_ms);
+    check(elapsed_ms <= 2000.0,
+          "grid: 65536 列裁剪到可见区间后耗时 <= 2 s（宽松上界，避免机器抖动假红）");
+    // 可见区间左端：op.x = 0 时只应读出第一列，不能因偏移算错而取到别的列。
+    Doc first = make_doc(1, 1, "char", {color("FF0000FF"), color("00FF00FF")});
+    first.layers.push_back(make_layer("normal", {op_grid(0, 0, {row})}));
+    check_equal(hex_of(texel::render(first)), "FF0000FF",
+                "grid: op.x=0 时 65536 列的第一列可见（可见区间左端正确）");
+  }
+  {
+    // 行方向同样只遍历可见行区间：65536 行 x 1 列、1x1 画布、op.y = -65535 时只有最后一行可见。
+    const int row_count = 65536;
+    std::vector<std::string> text(static_cast<std::size_t>(row_count), ".");
+    text[0] = "0";
+    text[static_cast<std::size_t>(row_count - 1)] = "1";
+    Doc doc = make_doc(1, 1, "char", {color("FF0000FF"), color("00FF00FF")});
+    doc.layers.push_back(
+        make_layer("normal", {op_grid(0, -(row_count - 1), std::move(text))}));
+    const auto started = std::chrono::steady_clock::now();
+    const Raster raster = texel::render(doc);
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started)
+            .count();
+    check_equal(hex_of(raster), "00FF00FF",
+                "grid: 65536 行仅最后一行可见（行索引语义与像素一致）");
+    std::printf("  [耗时] grid 1 列 x 65536 行 -> 1x1 画布（op.y=-65535）单次 render: %.2f ms\n",
+                elapsed_ms);
+    check(elapsed_ms <= 2000.0, "grid: 65536 行裁剪到可见区间后耗时 <= 2 s（宽松上界）");
+  }
+  {
+    // 四个方向完全落在画布外：可见区间为空，不写像素也不报错。
+    Doc doc = make_doc(2, 2, "char", {color("FF0000FF")});
+    doc.layers.push_back(make_layer(
+        "normal", {op_grid(-5, 0, {"11", "11"}), op_grid(5, 0, {"11", "11"}),
+                    op_grid(0, -5, {"11", "11"}), op_grid(0, 5, {"11", "11"})}));
+    check_equal(hex_of(texel::render(doc)),
+                "00000000" "00000000" "00000000" "00000000",
+                "grid: 四向完全越界时不写像素也不报错");
+  }
+  {
+    // index / index4 的 token 偏移必须仍是 column_index * width_per_token。
+    Doc index_doc = make_doc(2, 1, "index", ramp_palette(4));
+    index_doc.layers.push_back(make_layer("normal", {op_grid(-1, 0, {"01020304"})}));
+    check_equal(hex_of(texel::render(index_doc)), "010101FF" "020202FF",
+                "index 档 grid: 裁剪后仍按 2 字节 token 解码可见列");
+    Doc index4_doc = make_doc(2, 1, "index4", ramp_palette(4));
+    index4_doc.layers.push_back(
+        make_layer("normal", {op_grid(-2, 0, {"0001000200030004"})}));
+    check_equal(hex_of(texel::render(index4_doc)), "020202FF" "030303FF",
+                "index4 档 grid: 裁剪后仍按 4 字节 token 解码可见列");
+  }
+}
+
+// P2 问题 2：draw_sprite_stamp 优先用 op.sprite_data，完全不做 doc.sprites 的 map 查找；
+// sprite_data 为空时保留原 map 路径与 PXL005 兜底诊断。
+void run_sprite_cache_regression_tests() {
+  {
+    const std::string long_name(8192, 'n');
+    const texel::TextRef shared_name(long_name);
+    Doc doc = make_doc(8, 8, "char",
+                       {color("FF0000FF"), color("00FF00FF"), color("0000FFFF"),
+                        color("FF00FFFF")});
+    doc.sprites = texel::sprites_of({{long_name, {"0123", "123.", "2301", ".321"}}});
+    const std::shared_ptr<const texel::Rows> rows = doc.sprites->at(long_name);
+    std::vector<Op> ops;
+    for (int i = 0; i < 128; ++i) {
+      ops.push_back(op_stamp_rows(shared_name, rows, i % 8, (i / 8) % 8, (i & 1) != 0,
+                                  (i & 2) != 0));
+    }
+    // 负坐标与越界：钉住裁剪交集与 flip_x/flip_y 映射在 sprite_data 路径下不变。
+    for (int i = 0; i < 64; ++i) {
+      ops.push_back(op_stamp_rows(shared_name, rows, -3 + (i % 10), -2 + (i / 10),
+                                  (i & 1) != 0, (i & 2) != 0));
+    }
+    doc.layers.push_back(make_layer("normal", std::move(ops)));
+    const Raster cached = texel::render(doc);
+    const Raster mapped = texel::render(without_sprite_cache(doc));
+    check_equal(hex_of(cached), hex_of(mapped),
+                "stamp: sprite_data 路径与 doc.sprites map 路径逐字节一致（含翻转与裁剪）");
+    check(digest_of(cached) == digest_of(mapped) && !lit(cached).empty(),
+          "stamp: 对比样本确实写了像素（非全零），一致性断言不是空对空");
+    // sprite_data 非空时连 doc.sprites 都不读：整张表缺失仍渲染同一结果。
+    Doc no_map = doc;
+    no_map.sprites = nullptr;
+    check_equal(hex_of(texel::render(no_map)), hex_of(cached),
+                "stamp: sprite_data 非空时完全不查 doc.sprites（sprites=nullptr 仍渲染）");
+  }
+  {
+    // 空 sprite（零行）与零列 sprite 在 sprite_data 路径下同样是不写像素的空操作。
+    const texel::TextRef empty_name("empty");
+    const texel::TextRef zero_name("zero");
+    Doc doc = make_doc(2, 2, "char", {color("FF0000FF")});
+    doc.sprites = texel::sprites_of({{"empty", {}}, {"zero", {""}}});
+    doc.layers.push_back(
+        make_layer("normal", {op_stamp_rows(empty_name, doc.sprites->at("empty"), 0, 0, false,
+                                            false),
+                               op_stamp_rows(zero_name, doc.sprites->at("zero"), 0, 0, true, true)}));
+    check_equal(hex_of(texel::render(doc)),
+                "00000000" "00000000" "00000000" "00000000",
+                "stamp: 空 sprite 与零列 sprite 在 sprite_data 路径下不写像素");
+  }
+  {
+    // sprite_data 为 nullptr 且名称未声明：走原来的 map 路径，仍是 PXL005。
+    Doc doc = make_doc(2, 2, "char", {color("FF0000FF")});
+    doc.sprites = texel::sprites_of({{"s", {"0."}}});
+    doc.layers.push_back(make_layer("normal", {op_stamp("missing", 0, 0, false, false)}));
+    const std::string message = render_failure(doc);
+    check(message.rfind("PXL005", 0) == 0 && message.find("未声明的 sprite") != std::string::npos,
+          "stamp: sprite_data 为 nullptr 且名称未声明仍报 PXL005");
+  }
+  {
+    // sprite_data 为 nullptr 且整张 sprite 表缺失：同一条兜底诊断，不能因优化漏掉。
+    Doc doc = make_doc(2, 2, "char", {color("FF0000FF")});
+    doc.layers.push_back(make_layer("normal", {op_stamp("s", 0, 0, false, false)}));
+    const std::string message = render_failure(doc);
+    check(message.rfind("PXL005", 0) == 0 && message.find("未声明的 sprite") != std::string::npos,
+          "stamp: sprite_data 为 nullptr 且 sprites 缺失仍报 PXL005");
+  }
+  {
+    // 长名称 x 32768 次 stamp：sprite_data 已填时不做任何 map 查找；同一输入清空 sprite_data
+    // 走 map 路径，输出必须逐字节一致，耗时直接量出两条路径的差距。
+    const std::string long_name(64 * 1024, 'n');
+    const texel::TextRef shared_name(long_name);
+    Doc doc = make_doc(8, 8, "char",
+                       {color("FF0000FF"), color("00FF00FF"), color("0000FFFF"),
+                        color("FF00FFFF")});
+    doc.sprites = texel::sprites_of({{long_name, {"0123", "123.", "2301", ".321"}}});
+    const std::shared_ptr<const texel::Rows> rows = doc.sprites->at(long_name);
+    std::vector<Op> ops;
+    ops.reserve(32768);
+    for (int i = 0; i < 32768; ++i) {
+      ops.push_back(op_stamp_rows(shared_name, rows, i % 5, (i / 5) % 5, (i & 1) != 0,
+                                  (i & 2) != 0));
+    }
+    doc.layers.push_back(make_layer("normal", std::move(ops)));
+    const auto cached_started = std::chrono::steady_clock::now();
+    const Raster cached = texel::render(doc);
+    const double cached_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cached_started)
+            .count();
+    const Doc uncached = without_sprite_cache(doc);
+    const auto mapped_started = std::chrono::steady_clock::now();
+    const Raster mapped = texel::render(uncached);
+    const double mapped_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mapped_started)
+            .count();
+    std::printf(
+        "  [耗时] 32768 次 stamp x %zu 字节 sprite 名: sprite_data %.2f ms / map 查找 %.2f ms\n",
+        long_name.size(), cached_ms, mapped_ms);
+    check(cached_ms <= 2000.0,
+          "stamp: sprite_data 已填时 32768 次 stamp 耗时 <= 2 s（宽松上界）");
+    check_equal(hex_of(cached), hex_of(mapped),
+                "stamp: 32768 次 stamp 的两条路径输出逐字节一致");
+  }
+}
+
 // ---------------------------------------------------------------- 确定性与句柄
 
 void run_renderer_tests() {
@@ -721,6 +937,8 @@ int main(int argc, char** argv) {
   run_tier_tests();
   run_blend_tests();
   run_sprite_tests();
+  run_grid_clip_regression_tests();
+  run_sprite_cache_regression_tests();
   run_renderer_tests();
   std::printf("\n%d/%d 条检查通过\n", checks - failures, checks);
   return failures == 0 ? 0 : 1;

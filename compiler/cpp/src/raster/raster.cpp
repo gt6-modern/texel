@@ -111,20 +111,31 @@ void draw_line(std::uint8_t* buffer, int width, int height, const Doc& doc, cons
 // 所以按字节数切分与按码点数切分同值——这里用不着 UTF-8 码点遍历。
 void draw_grid(std::uint8_t* buffer, int width, int height, const Doc& doc, const Op& op) {
   const int width_per_token = token_width(doc.encoding);
-  for (std::size_t row_index = 0; row_index < op.rows->size(); ++row_index) {
-    const long y = static_cast<long>(op.y) + static_cast<long>(row_index);
-    if (y < 0 || y >= static_cast<long>(height)) {
+  // 先由 op.x/op.y、行列数和画布求可见区间再遍历：旧实现对每一行从 0 扫到 columns-1，
+  // 只在循环体里丢掉画布外的列。65536 列、1 像素宽的合法 grid 会空转约 85.9 亿次。
+  // 边界一律用 long 计算，避免 op.x + column_index 在 int 上回绕。
+  const long row_count = static_cast<long>(op.rows->size());
+  const long y_begin = std::max(0L, -static_cast<long>(op.y));
+  const long y_end = std::min(row_count, static_cast<long>(height) - static_cast<long>(op.y));
+  if (y_begin >= y_end) {
+    return;
+  }
+  for (long row_index = y_begin; row_index < y_end; ++row_index) {
+    const long y = static_cast<long>(op.y) + row_index;
+    const std::string& row = (*op.rows)[static_cast<std::size_t>(row_index)];
+    const std::size_t columns = row.size() / static_cast<std::size_t>(width_per_token);
+    const long column_begin = std::max(0L, -static_cast<long>(op.x));
+    const long column_end = std::min(static_cast<long>(columns),
+                                    static_cast<long>(width) - static_cast<long>(op.x));
+    if (column_begin >= column_end) {
       continue;
     }
-    const std::string& row = (*op.rows)[row_index];
-    const std::size_t columns = row.size() / static_cast<std::size_t>(width_per_token);
-    for (std::size_t column_index = 0; column_index < columns; ++column_index) {
-      const long x = static_cast<long>(op.x) + static_cast<long>(column_index);
-      if (x < 0 || x >= static_cast<long>(width)) {
-        continue;
-      }
+    for (long column_index = column_begin; column_index < column_end; ++column_index) {
+      const long x = static_cast<long>(op.x) + column_index;
       const std::uint8_t* pixel =
-          pixel_of(doc, decode_slot(row, column_index * static_cast<std::size_t>(width_per_token),
+          pixel_of(doc, decode_slot(row,
+                                    static_cast<std::size_t>(column_index)
+                                        * static_cast<std::size_t>(width_per_token),
                                     width_per_token));
       std::memcpy(buffer + offset_of(width, x, y), pixel, kChannels);
     }
@@ -137,13 +148,19 @@ void draw_grid(std::uint8_t* buffer, int width, int height, const Doc& doc, cons
 // 旧实现每次 stamp 都把整张 sprite 解成 slot 表并缓存，被同一文档大量引用时按素材尺寸
 // 乘以引用次数计成本；现在按可见像素逐个 decode，成本与可见面积成正比。
 void draw_sprite_stamp(std::uint8_t* buffer, int width, int height, const Doc& doc, const Op& op) {
-  if (doc.sprites == nullptr || doc.sprites->find(op.sprite) == doc.sprites->end()) {
-    // 校验器不变量：被 stamp 引用的 sprite 必然存在（Core §5.8）。
-    // 相邻字面量拼接："a""b" 是 "ab"，运算符根本不参与。要把名字拼进去，左操作数必须
-    // 是 std::string，否则诊断永远是同一句固定文本，看不出是哪个 sprite 出的问题。
-    fail(codes::k005, std::string("渲染时 stamp 引用了未声明的 sprite \"") + op.sprite + "\"");
+  // validator 在解析期已经把被引用的 sprite 行挂到 op.sprite_data（doc.h:66）；有它就完全
+  // 跳过 map 查找——否则每一条 stamp 都要按可能很长的名称在 doc.sprites 里做 O(log n) 比较。
+  const std::vector<std::string>* sprite_rows_ptr = op.sprite_data.get();
+  if (sprite_rows_ptr == nullptr) {
+    if (doc.sprites == nullptr || doc.sprites->find(op.sprite) == doc.sprites->end()) {
+      // 校验器不变量：被 stamp 引用的 sprite 必然存在（Core §5.8）。
+      // 相邻字面量拼接："a""b" 是 "ab"，运算符根本不参与。要把名字拼进去，左操作数必须
+      // 是 std::string，否则诊断永远是同一句固定文本，看不出是哪个 sprite 出的问题。
+      fail(codes::k005, std::string("渲染时 stamp 引用了未声明的 sprite \"") + op.sprite + "\"");
+    }
+    sprite_rows_ptr = doc.sprites->at(op.sprite).get();
   }
-  const std::vector<std::string>& sprite_rows = *doc.sprites->at(op.sprite);
+  const std::vector<std::string>& sprite_rows = *sprite_rows_ptr;
   if (sprite_rows.empty()) {
     return;
   }
