@@ -769,24 +769,39 @@ class Session {
 
   // 未被任何 stamp 引用的 sprite 对输出没影响（规范如此，raster_probe 亦有同名断言），
   // 但正文可能很大。映射共享只读：只有本站点确实要裁时才另建一份，绝不改别人还在读的。
+  // 「被引用」按共享行数据的指针身份判定，而不是按名字内容：validator 把
+  // doc.sprite_rows 里的同一份 shared_ptr 挂到 op.sprite_data（validator.cpp:1112），
+  // Doc::sprites 又共享同一份映射（validator.cpp:1265）。sprite 名没有长度上限，
+  // 32768 条 stamp 各自复制/比较 1 MiB 的名字曾在清理这一步耗掉约 1.66 s。
   static void drop_unused_sprites(Doc& doc) {
     if (doc.sprites == nullptr) return;
-    std::set<std::string> used;
+    std::set<const Rows*> used_rows;
+    std::set<std::string> fallback_names;
     for (const Layer& layer : doc.layers) {
       for (const Op& op : layer.ops) {
-        if (op.kind == "stamp" && !op.sprite.empty()) used.insert(op.sprite);
+        if (op.kind != "stamp" || op.sprite.empty()) continue;
+        if (op.sprite_data != nullptr) {
+          used_rows.insert(op.sprite_data.get());
+        } else {
+          // 校验通过后不应出现；保守起见仍按名字算作已引用。
+          fallback_names.insert(op.sprite);
+        }
       }
     }
+    const auto is_used = [&](const auto& entry) {
+      return used_rows.count(entry.second.get()) != 0
+          || (!fallback_names.empty() && fallback_names.count(entry.first) != 0);
+    };
     bool needs = false;
     for (const auto& entry : *doc.sprites) {
-      if (used.count(entry.first) == 0) { needs = true; break; }
+      if (!is_used(entry)) { needs = true; break; }
     }
     if (!needs) return;
       // 只**挑选**要留下的条目：值是指向行数组的共享指针，正文不会被复制一份。
     auto pruned = std::make_shared<
         std::map<std::string, std::shared_ptr<const std::vector<std::string>>>>();
     for (const auto& entry : *doc.sprites) {
-      if (used.count(entry.first) != 0) pruned->emplace(entry.first, entry.second);
+      if (is_used(entry)) pruned->emplace(entry.first, entry.second);
     }
     doc.sprites = pruned;
   }

@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -464,6 +465,68 @@ void test_reference_syntax_precedes_invalid_symbol_default() {
         "reference in width is reported before the invalid symbol default");
 }
 
+// 一份用 $p 绑定到名字的 stamp 文档：name 同时出现在 params 默认值与 sprites 键里。
+std::string sprite_stamp_document(const std::string& name, int op_count) {
+  std::string ops = "[";
+  for (int index = 0; index < op_count; ++index) {
+    if (index != 0) ops += ",";
+    ops += "{\"op\":\"stamp\",\"sprite\":\"$p\",\"x\":0,\"y\":0}";
+  }
+  ops += "]";
+  DocSpec spec;
+  spec.params = "{\"p\":{\"type\":\"sprite\",\"default\":\"" + name + "\"}}";
+  spec.sprites = "{\"" + name + "\":[\"0\"]}";
+  spec.ops = ops;
+  return document(spec);
+}
+
+void test_long_sprite_name_cleanup() {
+  const std::string long_name = "s" + std::string(1024 * 1024 - 1, 'a');
+  const std::string short_name = "s" + std::string(1024 - 1, 'a');
+  // 功能：1 MiB 的 sprite 名被 32768 条 stamp 共享（全部 32768 条 op 在单层上限内），
+  // 清理未被引用的 sprite 时不得丢掉被引用的那一条。
+  const std::string long_doc = sprite_stamp_document(long_name, texel::kMaxOpsPerLayer);
+  check(long_doc.size() < static_cast<std::size_t>(texel::kMaxDocBytes),
+        "long sprite name fixture fits under 64 MiB");
+  const Outcome out = run({{"entry.pxl", long_doc}}, "entry.pxl",
+                          std::map<std::string, std::string>{{"p", long_name}});
+  if (!out.ok) {
+    std::printf("long sprite name fixture rejected: %s %s\n", out.code.c_str(),
+                out.detail.c_str());
+  }
+  check(out.ok, "long sprite name: 1 MiB name with 32768 stamps compiles");
+  if (out.ok) {
+    check(out.compiled.raster.width == 1 && out.compiled.raster.height == 1,
+          "long sprite name: canvas stays 1x1");
+    check(channel(out.compiled.raster, 0, 0, 0) == 0xFF
+              && channel(out.compiled.raster, 0, 0, 1) == 0x00
+              && channel(out.compiled.raster, 0, 0, 2) == 0x00
+              && channel(out.compiled.raster, 0, 0, 3) == 0xFF,
+          "long sprite name: stamp writes 0xFF0000FF");
+  }
+  // 时序：清理按共享行数据指针判引用，不再逐条复制/比较 1 MiB 名。
+  const auto measure = [](const std::string& name) {
+    const std::string doc = sprite_stamp_document(name, texel::kMaxOpsPerLayer);
+    texel::MemoryResolver resolver;
+    resolver.add("entry.pxl", doc);
+    const std::map<std::string, std::string> bindings = {{"p", name}};
+    const auto begin = std::chrono::steady_clock::now();
+    const Outcome compiled = compile_with(resolver, "entry.pxl", bindings);
+    const auto end = std::chrono::steady_clock::now();
+    if (!compiled.ok) {
+      std::printf("timed compile rejected: %s %s\n", compiled.code.c_str(),
+                  compiled.detail.c_str());
+    }
+    check(compiled.ok, "timing: fixture compiles");
+    return std::chrono::duration<double, std::milli>(end - begin).count();
+  };
+  const double long_ms = measure(long_name);
+  const double short_ms = measure(short_name);
+  std::printf("long sprite name compile: 1 MiB name %.1f ms, 1 KiB name %.1f ms\n",
+              long_ms, short_ms);
+  check(long_ms < 2000.0, "timing: 1 MiB sprite name compiles under 2 seconds");
+}
+
 void test_node_budget_counts_distinct_bindings() {
   DocSpec child = solid(1, 1);
   child.params = "{\"k\":{\"type\":\"integer\"}}";
@@ -580,6 +643,7 @@ int main() {
   test_node_budget_counts_distinct_bindings();
   test_png_target_repeats_current_document_in_chain();
   test_reference_syntax_precedes_invalid_symbol_default();
+  test_long_sprite_name_cleanup();
   if (g_failures != 0) {
     std::printf("%d graph checks failed\n", g_failures);
     return 1;

@@ -1,5 +1,6 @@
 /* 以 C11 编译：证明 texel.h 没有 C++ 依赖，且 ABI 形状对宿主可用。 */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "texel.h"
@@ -69,6 +70,87 @@ static texel_asset_status nested_assets(void* user, const char* logical_path,
     return TEXEL_ASSET_OK;
   }
   return TEXEL_ASSET_MISSING;
+}
+
+typedef struct long_sprite_ctx {
+  const char* doc;
+  size_t size;
+} long_sprite_ctx;
+
+static texel_asset_status long_sprite_read(void* user, const char* logical_path,
+                                           size_t logical_path_len,
+                                           const unsigned char** out_bytes, size_t* out_size) {
+  const long_sprite_ctx* ctx = (const long_sprite_ctx*)user;
+  static const char kEntry[] = "entry.pxl";
+  if (logical_path_len == sizeof(kEntry) - 1
+      && memcmp(logical_path, kEntry, logical_path_len) == 0) {
+    *out_bytes = (const unsigned char*)ctx->doc;
+    *out_size = ctx->size;
+    return TEXEL_ASSET_OK;
+  }
+  return TEXEL_ASSET_MISSING;
+}
+
+static char* append_text(char* cursor, const char* text, size_t length) {
+  memcpy(cursor, text, length);
+  return cursor + length;
+}
+
+/* One 64 KiB sprite name shared by a handful of stamps: validates through
+   texel.h and stamps the red palette pixel at (0,0). */
+static int long_sprite_name_ok(void) {
+  enum { kNameLen = 65536, kStamps = 4 };
+  static const char kPrefix[] =
+      "{\"format\":\"PXL\",\"version\":1,\"encoding\":\"char\",\"width\":1,\"height\":1,"
+      "\"palette\":[\"FF0000FF\"],\"sprites\":{\"";
+  static const char kMid[] = "\":[\"0\"]},\"layers\":[{\"name\":\"base\",\"blend\":\"normal\",\"ops\":[";
+  static const char kOpHead[] = "{\"op\":\"stamp\",\"sprite\":\"";
+  static const char kOpTail[] = "\",\"x\":0,\"y\":0}";
+  static const char kSuffix[] = "]}]}";
+  char* name = (char*)malloc(kNameLen + 1);
+  if (name == NULL) return 0;
+  name[0] = 's';
+  memset(name + 1, 'a', kNameLen - 1);
+  name[kNameLen] = '\0';
+  const size_t size = (sizeof(kPrefix) - 1) + kNameLen + (sizeof(kMid) - 1)
+      + (size_t)kStamps * ((sizeof(kOpHead) - 1) + kNameLen + (sizeof(kOpTail) - 1) + 1)
+      + (sizeof(kSuffix) - 1);
+  char* doc = (char*)malloc(size + 1);
+  if (doc == NULL) {
+    free(name);
+    return 0;
+  }
+  char* cursor = append_text(doc, kPrefix, sizeof(kPrefix) - 1);
+  cursor = append_text(cursor, name, kNameLen);
+  cursor = append_text(cursor, kMid, sizeof(kMid) - 1);
+  for (int index = 0; index < kStamps; ++index) {
+    if (index != 0) cursor = append_text(cursor, ",", 1);
+    cursor = append_text(cursor, kOpHead, sizeof(kOpHead) - 1);
+    cursor = append_text(cursor, name, kNameLen);
+    cursor = append_text(cursor, kOpTail, sizeof(kOpTail) - 1);
+  }
+  cursor = append_text(cursor, kSuffix, sizeof(kSuffix) - 1);
+  free(name);
+  long_sprite_ctx ctx;
+  ctx.doc = doc;
+  ctx.size = (size_t)(cursor - doc);
+  texel_resolver resolver;
+  resolver.user = &ctx;
+  resolver.read = long_sprite_read;
+  texel_result* result = NULL;
+  const int status = texel_compile("entry.pxl", &resolver, NULL, &result);
+  int ok = status == TEXEL_OK && result != NULL;
+  if (ok) {
+    int width = 0;
+    int height = 0;
+    size_t rgba_size = 0;
+    const unsigned char* pixels = texel_result_pixels(result, &width, &height, &rgba_size);
+    ok = pixels != NULL && width == 1 && height == 1 && rgba_size == 4
+        && pixels[0] == 0xFF && pixels[1] == 0x00 && pixels[2] == 0x00 && pixels[3] == 0xFF;
+  }
+  texel_result_free(result);
+  free(doc);
+  return ok;
 }
 
 int main(void) {
@@ -174,6 +256,10 @@ int main(void) {
     texel_result_free(failed);
     if (!ok) return 1;
   }
+
+  /* A valid document with one 64 KiB sprite name, shared by a handful of stamps,
+     must compile through the C ABI and stamp its pixel. */
+  if (!long_sprite_name_ok()) return 1;
 
   printf("abi_smoke: OK\n");
   return 0;
