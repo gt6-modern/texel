@@ -615,8 +615,12 @@ void run_grid_clip_regression_tests() {
     report("grid-cols-65536-1x1", raster);
     std::printf("  [耗时] grid 65536 列 x 1 行 -> 1x1 画布（op.x=-65535）单次 render: %.2f ms\n",
                 elapsed_ms);
+    // 耗时阈值只在优化构建里断言：Debug 的逐语句未优化执行不具代表性，
+    // 无条件断言会让 Debug 的 CTest 误红（值仍打印在上一行）。
+#ifdef NDEBUG
     check(elapsed_ms <= 2000.0,
           "grid: 65536 列裁剪到可见区间后耗时 <= 2 s（宽松上界，避免机器抖动假红）");
+#endif
     // 可见区间左端：op.x = 0 时只应读出第一列，不能因偏移算错而取到别的列。
     Doc first = make_doc(1, 1, "char", {color("FF0000FF"), color("00FF00FF")});
     first.layers.push_back(make_layer("normal", {op_grid(0, 0, {row})}));
@@ -641,7 +645,9 @@ void run_grid_clip_regression_tests() {
                 "grid: 65536 行仅最后一行可见（行索引语义与像素一致）");
     std::printf("  [耗时] grid 1 列 x 65536 行 -> 1x1 画布（op.y=-65535）单次 render: %.2f ms\n",
                 elapsed_ms);
+#ifdef NDEBUG
     check(elapsed_ms <= 2000.0, "grid: 65536 行裁剪到可见区间后耗时 <= 2 s（宽松上界）");
+#endif
   }
   {
     // 四个方向完全落在画布外：可见区间为空，不写像素也不报错。
@@ -763,8 +769,11 @@ void run_sprite_cache_regression_tests() {
     std::printf(
         "  [耗时] 32768 次 stamp x %zu 字节 sprite 名: sprite_data %.2f ms / map 查找 %.2f ms\n",
         long_name.size(), cached_ms, mapped_ms);
+    // 耗时阈值只在优化构建里断言（Debug 下未优化执行会超过该上界，功能与逐字节一致断言不受影响）。
+#ifdef NDEBUG
     check(cached_ms <= 2000.0,
           "stamp: sprite_data 已填时 32768 次 stamp 耗时 <= 2 s（宽松上界）");
+#endif
     check_equal(hex_of(cached), hex_of(mapped),
                 "stamp: 32768 次 stamp 的两条路径输出逐字节一致");
   }
