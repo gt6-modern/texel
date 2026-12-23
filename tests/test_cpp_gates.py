@@ -1759,10 +1759,12 @@ class RoundTwelveConformanceTest(unittest.TestCase):
         self.write_index(["single-leaf\tsingle"])
         rgba = bytes(4 * 4 * 4)
         case = self.write_valid_compile_case("single-leaf", rgba)
-        member = case / "members" / "alpha"
-        member.mkdir(parents=True)
-        (member / "entry.pxl").write_text("{}", encoding="utf-8")
-        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        # §13.3 forbids members/ on a form=single row, so a nested subdirectory that is NOT
+        # named members/ is what proves the indexed single is a leaf (never recursed into).
+        nested = case / "parts" / "alpha"
+        nested.mkdir(parents=True)
+        (nested / "entry.pxl").write_text("{}", encoding="utf-8")
+        (nested / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
         self.assertEqual([("single-leaf", "compile")], self.enumerate_v1())
         calls = []
         self.stub_png_run(minimal_png(4, 4, rgba), calls)
@@ -1795,14 +1797,37 @@ class RoundTwelveConformanceTest(unittest.TestCase):
                       " manifest.tsv", out)
         self.assertIn("passed 0, skipped 0, failed 1", out)
         self.assertEqual([], calls, "stray batch metadata must fail before any compile")
-        # Without the stray manifest the same directory is gated by its OWN pixel oracle.
+        # Without the stray manifest or members/ the same directory is gated by its OWN
+        # pixel oracle (§13.3: a form=single row must carry neither).
         (case / "manifest.tsv").unlink()
+        shutil.rmtree(str(case / "members"))
         (case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
         calls[:] = []
         code, out, _ = self.run_conformance("--binary", "stub")
         self.assertEqual(1, code, out)
         self.assertIn("FAIL v1/single-masked: pixels", out)
         self.assertEqual(1, len(calls), "the parent digest must be what is checked")
+
+    def test_indexed_single_with_members_dir_is_rejected(self):
+        # §13.3: a form=single row must have neither manifest.tsv nor members/. A stray
+        # members/ directory without a manifest must fail the case, not be ignored.
+        self.make_corpus()
+        self.write_index(["single-stray\tsingle"])
+        rgba = bytes(4 * 4 * 4)
+        case = self.write_valid_compile_case("single-stray", rgba)
+        member = case / "members" / "alpha"
+        member.mkdir(parents=True)
+        (member / "entry.pxl").write_text("{}", encoding="utf-8")
+        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        self.assertEqual([("single-stray", "compile")], self.enumerate_v1())
+        calls = []
+        self.stub_png_run(minimal_png(4, 4, rgba), calls)
+        code, out, _ = self.run_conformance("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/single-stray: form=single case must not carry batch members/",
+                      out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+        self.assertEqual([], calls, "stray members/ must fail before any compile")
 
     def test_renamed_bindings_entry_pxl_is_rejected(self):
         # Extension 13.3.1: a form=bindings case's entry logical path is always entry.pxl;

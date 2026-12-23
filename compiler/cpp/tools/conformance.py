@@ -741,13 +741,16 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
         document = "entry.pxl"
     else:
         document = document_of(case_dir) or ("expected.pxl" if mode == "single" else "entry.pxl")
-    if (form is not None and form != "batch" and mode != "batch"
-            and (case_dir / "manifest.tsv").exists()):
-        # Contradictory batch metadata: an indexed non-batch row is never a batch parent;
-        # accepting manifest.tsv here let a bad single dir masquerade as metadata-only
-        # while its real oracle was never checked.
-        report.fail(name, "form=" + form + " case must not carry batch manifest.tsv")
-        return
+    if form is not None and form != "batch" and mode != "batch":
+        # §13.3: a form=single row must have neither manifest.tsv nor members/. An indexed
+        # non-batch row is never a batch parent; accepting either let a bad single dir
+        # masquerade as metadata-only while its real oracle was never checked.
+        if (case_dir / "manifest.tsv").exists():
+            report.fail(name, "form=" + form + " case must not carry batch manifest.tsv")
+            return
+        if (case_dir / "members").is_dir():
+            report.fail(name, "form=" + form + " case must not carry batch members/")
+            return
     if mode == "negative":
         want = expected_code(case_dir / "expected.error")
         if want is None:
