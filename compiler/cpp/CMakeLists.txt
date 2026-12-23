@@ -24,6 +24,13 @@ else()
   set(TEXEL_WARNINGS -Wall -Wextra)
 endif()
 
+# 非 MSVC 构建默认隐藏符号：C ABI 的导出必须由 TEXEL_API（visibility("default")）显式给出，
+# 否则动态库的导出表为空，只有 dllexport 的 Windows 侧才能被发现。
+if(NOT MSVC)
+  set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+  set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+endif()
+
 # 源码清单只写一份：静态库（UE 直接链）与动态库（Unity P/Invoke）是同一批对象。
 set(TEXEL_CORE_SOURCES
   src/core/error.cpp
@@ -46,21 +53,33 @@ set(TEXEL_CORE_SOURCES
   src/png/reader.cpp
   src/png/deflate.cpp
   src/png/writer.cpp
-  src/cli/capabilities.cpp
-  src/capi.cpp)
+  src/cli/capabilities.cpp)
 
 add_library(texel_core_objects OBJECT ${TEXEL_CORE_SOURCES})
 set_target_properties(texel_core_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(texel_core_objects PUBLIC src include)
 target_compile_options(texel_core_objects PRIVATE ${TEXEL_WARNINGS})
-target_compile_definitions(texel_core_objects PRIVATE TEXEL_BUILDING)
+
+# C ABI 的实现（capi.cpp）单独成两个对象库：静态库与动态库各收一份，导出标记必须不同。
+# 静态库那一份不能带 dllexport，否则链它的可执行文件也会导出一套 texel_* 并生成 .exp/.lib；
+# 动态库那一份才定义 TEXEL_BUILDING，让 TEXEL_API 展开成平台对应的导出标记。
+add_library(texel_capi_static_objects OBJECT src/capi.cpp)
+set_target_properties(texel_capi_static_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(texel_capi_static_objects PUBLIC src include)
+target_compile_options(texel_capi_static_objects PRIVATE ${TEXEL_WARNINGS})
+
+add_library(texel_capi_shared_objects OBJECT src/capi.cpp)
+set_target_properties(texel_capi_shared_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(texel_capi_shared_objects PUBLIC src include)
+target_compile_options(texel_capi_shared_objects PRIVATE ${TEXEL_WARNINGS})
+target_compile_definitions(texel_capi_shared_objects PRIVATE TEXEL_BUILDING)
 
 # 静态库：UE 的 Build.cs 可以直接链它。
-add_library(texel_core_cpp STATIC $<TARGET_OBJECTS:texel_core_objects>)
+add_library(texel_core_cpp STATIC $<TARGET_OBJECTS:texel_core_objects> $<TARGET_OBJECTS:texel_capi_static_objects>)
 target_include_directories(texel_core_cpp PUBLIC src include)
 
 # 动态库：Unity 的 P/Invoke 只能加载动态库，静态库对它没有意义。
-add_library(texel_c SHARED $<TARGET_OBJECTS:texel_core_objects>)
+add_library(texel_c SHARED $<TARGET_OBJECTS:texel_core_objects> $<TARGET_OBJECTS:texel_capi_shared_objects>)
 target_include_directories(texel_c PUBLIC include)
 set_target_properties(texel_c PROPERTIES OUTPUT_NAME texel_c)
 
@@ -137,6 +156,14 @@ target_link_libraries(abi_smoke PRIVATE texel_core_cpp)
 set_target_properties(abi_smoke PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_compile_options(abi_smoke PRIVATE ${TEXEL_WARNINGS})
 add_test(NAME abi_smoke COMMAND abi_smoke)
+
+# 动态库侧的同一份 C11 宿主证据：走 texel_c.dll 导入库，证明导出的 C ABI 真能被宿主解析。
+add_executable(abi_shared_smoke tests/abi_smoke.c)
+target_include_directories(abi_shared_smoke PRIVATE include)
+target_link_libraries(abi_shared_smoke PRIVATE texel_c)
+set_target_properties(abi_shared_smoke PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_compile_options(abi_shared_smoke PRIVATE ${TEXEL_WARNINGS})
+add_test(NAME abi_shared_smoke COMMAND abi_shared_smoke)
 
 add_executable(graph_tests tests/graph_tests.cpp)
 target_link_libraries(graph_tests PRIVATE texel_core_cpp)

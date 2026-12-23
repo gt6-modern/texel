@@ -31,10 +31,14 @@ extern "C" {
 #endif
 
 /* 共享库导出/导入。静态库消费方与 P/Invoke 消费方都不需要定义任何宏；
- * 构建动态库那一侧由 CMake 传入 TEXEL_BUILDING。 */
+ * 构建动态库那一侧由 CMake 传入 TEXEL_BUILDING。Windows 用 dllexport 标记导出；
+ * 非 MSVC 构建默认隐藏符号（CMAKE_CXX_VISIBILITY_PRESET hidden），所以动态库那一份
+ * 必须显式 visibility("default")，否则 C ABI 的导出表为空。 */
 #ifndef TEXEL_API
 #  if defined(_WIN32) && defined(TEXEL_BUILDING)
 #    define TEXEL_API __declspec(dllexport)
+#  elif (defined(__GNUC__) || defined(__clang__)) && defined(TEXEL_BUILDING)
+#    define TEXEL_API __attribute__((visibility("default")))
 #  else
 #    define TEXEL_API
 #  endif

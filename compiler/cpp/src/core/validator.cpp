@@ -636,14 +636,15 @@ syntax::RawOp check_op(const JsonValue& op_value, RowCache* cache, const JsonVal
     } else {
       expect_members(op_value, kind, {"sprite", "x", "y"}, {"flipX", "flipY"});
     }
-    const JsonValue& source = *member_of(op_value, source_name);
-    if (!source.is_string()) {
+    // 局部名不得与函数参数 `source` 同名：/W4 的 C4457 会把它报成隐藏参数的警告。
+    const JsonValue& source_value = *member_of(op_value, source_name);
+    if (!source_value.is_string()) {
       fail(codes::k001, std::string("stamp 的 \"") + source_name + "\" 必须是字符串");
     }
     if (has_asset) {
-      op.asset.share(source.text);
+      op.asset.share(source_value.text);
     } else {
-      op.sprite.share(source.text);
+      op.sprite.share(source_value.text);
     }
     require_number_member(op_value, "x", kind);
     require_number_member(op_value, "y", kind);
