@@ -85,6 +85,7 @@ def check_case(binary, suite, case_dir, mode, tmpdir):
         return 0, True, []
     deps = case_dir / "expected.dependencies.tsv"
     failures = []
+    compared = 0
     try:
         targets = corpus.targets_of(case_dir)
     except (OSError, ValueError) as error:
@@ -99,7 +100,10 @@ def check_case(binary, suite, case_dir, mode, tmpdir):
         try:
             bound = corpus.bind_args(values)
         except (OSError, ValueError) as error:
-            return 0, False, [(label, "invalid bindings: " + str(error), "")]
+            # 一个 target 的坏绑定值（含 NUL）只作废这个 target：此前比过的 result 必须保留，
+            # 后面的 target 仍要跑，不能整例立刻 return 把两者一起丢掉。
+            failures.append((label, "invalid bindings: " + str(error), ""))
+            continue
         stamp = corpus.worker_stem(suite, case_dir, target)
         argv = ["compile", document, "--asset-root", str(case_dir),
                 "-o", str(Path(tmpdir) / (stamp + ".png"))] + bound
@@ -107,6 +111,7 @@ def check_case(binary, suite, case_dir, mode, tmpdir):
             argv += ["--deps", str(Path(tmpdir) / (stamp + ".deps.tsv"))]
         first = observe(binary, case_dir, argv, Path(tmpdir) / (stamp + ".png"), None)
         second = observe(binary, case_dir, argv, Path(tmpdir) / (stamp + ".png"), HOSTILE_ENV)
+        compared += 1
         # 成功编译却没有预期产物是门禁自己在撒谎：两次都「没有产物」会得到相同观察值，
         # 只比 first != second 会把它当成确定性通过。
         missing_output = ((first[0] == 0 and first[3] == "")
@@ -126,7 +131,7 @@ def check_case(binary, suite, case_dir, mode, tmpdir):
             failures.append((label + " (exit 0 without output)", first, second))
         elif missing_manifest:
             failures.append((label + " (exit 0 without manifest)", first, second))
-    return len(targets), False, failures
+    return compared, False, failures
 
 
 def main():

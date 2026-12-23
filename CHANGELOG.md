@@ -12,11 +12,14 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
   hand-written. It exists so an Unreal or Unity build machine needs neither a JVM nor a Python
   interpreter: the CLI serves each engine's pre-build step and the library serves in-process
   callers through the C ABI. Two gates back it: `compiler/cpp/tools/conformance.py` classifies
-  every corpus directory by its artifacts (902 compile targets; the 50 importer-only
-  directories are skipped explicitly; only directories holding an `expected.*` oracle count as
-  targets, which is what keeps a silently un-run case from reading as a pass) and
-  `compiler/cpp/tools/determinism.py` proves two runs
-  produce byte-identical output. `AGENTS.md` contract 7 now covers C++ as well.
+  every corpus directory by its artifacts and index `form` — compile targets, negative cases,
+  PNG-importer negatives (executed against a synthetic asset document, not skipped), batch
+  parents whose manifests are validated, and the few importer-only directories skipped
+  explicitly; only directories holding an `expected.*` oracle or an `expected.error` count as
+  targets, which is what keeps a silently un-run case from reading as a pass — and
+  `compiler/cpp/tools/determinism.py` proves two runs of every compile target (each bindings
+  target with its own bindings) produce byte-identical output. `AGENTS.md` contract 7 now
+  covers C++ as well.
 - `expected.error_detail`: an optional negative-case file (Core §13.1, §13.2c; Extension §13.3.4)
   holding one substring per line. When present, a failing implementation must match at least one
   line, so "rejected with the right code for the wrong reason" no longer passes. Applied to the

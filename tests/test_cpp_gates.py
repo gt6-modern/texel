@@ -1677,5 +1677,421 @@ class DefaultBinaryPathTest(unittest.TestCase):
         self.assertIn(path.parent, (under, under / "Release"), str(path))
 
 
+class RoundTwelveConformanceTest(unittest.TestCase):
+    """Round-12 findings in conformance.py: index `form` decides batch shape, form=bindings
+    requires entry.pxl, an empty PNG expected.error is a per-case failure not a discovery
+    crash, NUL bindings are rejected, and invalid compiler PNG bytes are reported."""
+
+    def setUp(self):
+        self.conformance = load("conformance")
+        shutil.rmtree(str(WORK), ignore_errors=True)
+        self.tmp = WORK / "round12" / str(os.getpid())
+        self.tmp.mkdir(parents=True)
+
+    def tearDown(self):
+        shutil.rmtree(str(self.tmp), ignore_errors=True)
+        shutil.rmtree(str(WORK), ignore_errors=True)
+
+    def make_corpus(self):
+        (self.tmp / "cases").mkdir(parents=True, exist_ok=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True, exist_ok=True)
+        return self.tmp
+
+    def write_index(self, rows):
+        (self.tmp / "v1" / "CASES.tsv").write_text(
+            "case\tform\n" + "".join(row + "\n" for row in rows), encoding="utf-8")
+
+    def run_conformance(self, *extra):
+        argv = sys.argv
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            sys.argv = ["conformance.py", "--conformance-dir", str(self.tmp),
+                        "--work-dir", str(self.tmp / "work")] + list(extra)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = self.conformance.main()
+        finally:
+            sys.argv = argv
+        return code, out.getvalue(), err.getvalue()
+
+    def stub_png_run(self, png, calls):
+        def fake(binary, argv, workdir):
+            calls.append(list(argv))
+            Path(argv[argv.index("-o") + 1]).write_bytes(png)
+            return 0, "", ""
+        self.conformance.run = fake
+
+    def write_valid_compile_case(self, name, rgba):
+        case = self.tmp / "v1" / "cases" / name
+        case.mkdir(parents=True, exist_ok=True)
+        (case / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        (case / "expected.pixels.sha256").write_text(
+            hashlib.sha256(rgba).hexdigest(), encoding="utf-8")
+        return case
+
+    def enumerate_v1(self):
+        old = self.conformance.CONF
+        try:
+            self.conformance.CONF = self.tmp
+            return [(path.name, mode)
+                    for _suite, path, mode in self.conformance.cases(["v1"])]
+        finally:
+            self.conformance.CONF = old
+
+    def test_indexed_batch_without_manifest_is_batch_and_fails_main(self):
+        # form=batch is the criterion: deleting manifest.tsv must not demote the directory
+        # to an unclassified container whose members silently run without metadata checks.
+        self.make_corpus()
+        self.write_index(["batch-gone\tbatch"])
+        batch = self.tmp / "v1" / "cases" / "batch-gone"
+        member = batch / "members" / "alpha"
+        member.mkdir(parents=True)
+        (member / "entry.pxl").write_text("{}", encoding="utf-8")
+        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        self.assertEqual([("batch-gone", "batch"), ("alpha", "compile")],
+                         self.enumerate_v1())
+        code, out, _ = self.run_conformance("--binary", str(self.tmp / "no-such-binary"))
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/batch-gone: form=batch case has no manifest.tsv", out)
+        self.assertNotIn("metadata checks passed", out)
+
+    def test_indexed_single_without_manifest_stays_compile(self):
+        self.make_corpus()
+        self.write_index(["single-leaf\tsingle"])
+        rgba = bytes(4 * 4 * 4)
+        case = self.write_valid_compile_case("single-leaf", rgba)
+        member = case / "members" / "alpha"
+        member.mkdir(parents=True)
+        (member / "entry.pxl").write_text("{}", encoding="utf-8")
+        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        self.assertEqual([("single-leaf", "compile")], self.enumerate_v1())
+        calls = []
+        self.stub_png_run(minimal_png(4, 4, rgba), calls)
+        code, out, _ = self.run_conformance("--binary", "stub")
+        self.assertEqual(0, code, out)
+        self.assertIn("passed 1, skipped 0, failed 0", out)
+        self.assertEqual(1, len(calls))
+
+    def test_indexed_single_with_manifest_is_rejected_and_parent_digest_checked(self):
+        # A copied single case with an added manifest.tsv + members/ must stay a single
+        # leaf: reject the stray batch metadata instead of registering as batch only and
+        # never checking the parent's pixel oracle.
+        self.make_corpus()
+        self.write_index(["single-masked\tsingle"])
+        rgba = bytes(4 * 4 * 4)
+        case = self.write_valid_compile_case("single-masked", rgba)
+        member = case / "members" / "alpha"
+        member.mkdir(parents=True)
+        (member / "entry.pxl").write_text("{}", encoding="utf-8")
+        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (case / "manifest.tsv").write_text(
+            "member\tinput\tencoding\tcolors\nalpha\tsample\tchar\t1\n",
+            encoding="utf-8")
+        self.assertEqual([("single-masked", "compile")], self.enumerate_v1())
+        calls = []
+        self.stub_png_run(minimal_png(4, 4, rgba), calls)
+        code, out, _ = self.run_conformance("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/single-masked: form=single case must not carry batch"
+                      " manifest.tsv", out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+        self.assertEqual([], calls, "stray batch metadata must fail before any compile")
+        # Without the stray manifest the same directory is gated by its OWN pixel oracle.
+        (case / "manifest.tsv").unlink()
+        (case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        calls[:] = []
+        code, out, _ = self.run_conformance("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/single-masked: pixels", out)
+        self.assertEqual(1, len(calls), "the parent digest must be what is checked")
+
+    def test_renamed_bindings_entry_pxl_is_rejected(self):
+        # Extension 13.3.1: a form=bindings case's entry logical path is always entry.pxl;
+        # expected.pxl must not stand in for a renamed or deleted entry.
+        self.make_corpus()
+        self.write_index(["bindings-renamed\tbindings"])
+        case = self.tmp / "v1" / "cases" / "bindings-renamed"
+        case.mkdir(parents=True)
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        (case / "bindings.json").write_text(json.dumps({"targets": [
+            {"name": "copper", "bindings": {}},
+            {"name": "iron", "bindings": {}}]}), encoding="utf-8")
+        for target in ("copper", "iron"):
+            (case / ("expected." + target + ".pixels.sha256")).write_text(
+                digest, encoding="utf-8")
+        (case / "expected.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        calls = []
+        self.stub_png_run(minimal_png(4, 4, rgba), calls)
+        code, out, _ = self.run_conformance("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/bindings-renamed: no source document entry.pxl", out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+        self.assertEqual([], calls)
+        # With entry.pxl present both targets compile and pass.
+        (case / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        code, out, _ = self.run_conformance("--binary", "stub")
+        self.assertEqual(0, code, out)
+        self.assertIn("passed 1, skipped 0, failed 0", out)
+        self.assertEqual(2, len(calls))
+
+    def test_empty_png_expected_error_is_classified_png_and_fails_main(self):
+        # An empty expected.error must not raise ValueError during corpus discovery: it is
+        # a png case whose empty oracle fails inside the per-case handler.
+        self.make_corpus()
+        empty = self.tmp / "v1" / "cases" / "aa-empty"
+        empty.mkdir(parents=True)
+        (empty / "input.png").write_bytes(b"not a png")
+        (empty / "expected.error").write_text("", encoding="utf-8")
+        rgba = bytes(4 * 4 * 4)
+        self.write_valid_compile_case("zz-valid", rgba)
+        old = self.conformance.CONF
+        try:
+            self.conformance.CONF = self.tmp
+            self.assertEqual("png", self.conformance.classify(empty))
+        finally:
+            self.conformance.CONF = old
+        calls = []
+        self.stub_png_run(minimal_png(4, 4, rgba), calls)
+        code, out, _ = self.run_conformance("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/aa-empty: empty expected.error", out)
+        self.assertIn("passed 1, skipped 0, failed 1", out)
+        self.assertEqual(1, len(calls), "the valid case after the broken one must still run")
+        code, out, _ = self.run_conformance("--binary", "stub", "--only", "zz-valid")
+        self.assertEqual(0, code, out)
+        self.assertIn("passed 1, skipped 0, failed 0", out)
+
+    def test_nul_binding_is_rejected_by_bind_args(self):
+        with self.assertRaises(ValueError) as caught:
+            self.conformance.bind_args({"x": "a" + chr(0) + "b"})
+        self.assertIn("binding contains NUL: 'x'", str(caught.exception))
+        with self.assertRaises(ValueError) as caught:
+            self.conformance.bind_args({"a" + chr(0) + "b": "1"})
+        self.assertIn("binding contains NUL", str(caught.exception))
+
+    def test_nul_bindings_fail_main_and_later_case_still_passes(self):
+        self.make_corpus()
+        rgba = bytes(4 * 4 * 4)
+        bad = self.tmp / "v1" / "cases" / "aa-nul"
+        bad.mkdir(parents=True)
+        (bad / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        (bad / "bindings.json").write_text(
+            json.dumps({"x": "a" + chr(0) + "b"}), encoding="utf-8")
+        (bad / "expected.pixels.sha256").write_text(
+            hashlib.sha256(rgba).hexdigest(), encoding="utf-8")
+        self.write_valid_compile_case("zz-valid", rgba)
+        calls = []
+        self.stub_png_run(minimal_png(4, 4, rgba), calls)
+        code, out, _ = self.run_conformance("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/aa-nul: binding contains NUL: 'x'", out)
+        self.assertIn("passed 1, skipped 0, failed 1", out)
+        self.assertEqual(1, len(calls))
+
+    def test_invalid_compiler_png_output_is_reported_failure(self):
+        self.make_corpus()
+        rgba = bytes(4 * 4 * 4)
+        self.write_valid_compile_case("bad-png", rgba)
+        calls = []
+        self.stub_png_run(b"not a png", calls)
+        code, out, _ = self.run_conformance("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/bad-png: compiler output is not a valid PNG", out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+        self.assertEqual(1, len(calls))
+
+
+class RoundTwelveDeterminismTest(unittest.TestCase):
+    """Round-12 findings in determinism.py: target results accumulate across a malformed
+    target, an empty PNG expected.error no longer aborts discovery, and NUL bindings are
+    reported as a failure instead of crashing."""
+
+    def setUp(self):
+        self.determinism = load("determinism")
+        self.corpus = self.determinism.corpus
+        shutil.rmtree(str(WORK), ignore_errors=True)
+        self.tmp = WORK / "r12det" / str(os.getpid())
+        self.tmp.mkdir(parents=True)
+        self._conf = self.corpus.CONF
+        self._run = self.determinism.run
+
+    def tearDown(self):
+        self.corpus.CONF = self._conf
+        self.determinism.run = self._run
+        shutil.rmtree(str(self.tmp), ignore_errors=True)
+        shutil.rmtree(str(WORK), ignore_errors=True)
+
+    def make_corpus(self):
+        (self.tmp / "cases").mkdir(parents=True, exist_ok=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True, exist_ok=True)
+        self.corpus.CONF = self.tmp
+        return self.tmp
+
+    def run_main(self, *extra):
+        argv = sys.argv
+        out = io.StringIO()
+        try:
+            sys.argv = ["determinism.py", "--binary", "stub",
+                        "--conformance-dir", str(self.tmp),
+                        "--work-dir", str(self.tmp / "work")] + list(extra)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = self.determinism.main()
+        finally:
+            sys.argv = argv
+        return code, out.getvalue()
+
+    def stub_png_run(self, png, calls):
+        def fake(binary, args, cwd, extra_env=None):
+            calls.append(list(args))
+            Path(args[args.index("-o") + 1]).write_bytes(png)
+            return 0, b"", b""
+        self.determinism.run = fake
+
+    def test_empty_png_expected_error_does_not_abort_determinism(self):
+        self.make_corpus()
+        empty = self.tmp / "v1" / "cases" / "aa-empty"
+        empty.mkdir(parents=True)
+        (empty / "input.png").write_bytes(b"not a png")
+        (empty / "expected.error").write_text("", encoding="utf-8")
+        valid = self.tmp / "v1" / "cases" / "zz-valid"
+        valid.mkdir(parents=True)
+        (valid / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        work = self.tmp / "work"
+        work.mkdir()
+        calls = []
+        self.stub_png_run(minimal_png(4, 4, bytes(4 * 4 * 4)), calls)
+        code, out = self.run_main()
+        self.assertEqual(0, code, out)
+        self.assertIn("targets 1, skipped 1, nondeterministic 0", out)
+        self.assertEqual(2, len(calls), calls)
+
+    def test_invalid_target_keeps_earlier_and_later_targets(self):
+        self.make_corpus()
+        case = self.tmp / "v1" / "cases" / "three-targets"
+        case.mkdir(parents=True)
+        (case / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        (case / "bindings.json").write_text(json.dumps({"targets": [
+            {"name": "a-ok", "bindings": {"t": "one"}},
+            {"name": "b-bad", "bindings": {"x": []}},
+            {"name": "c-ok", "bindings": {"t": "three"}}]}), encoding="utf-8")
+        work = self.tmp / "work"
+        work.mkdir()
+        calls = []
+        self.stub_png_run(minimal_png(4, 4, bytes(4 * 4 * 4)), calls)
+        compared, was_skipped, failures = self.determinism.check_case(
+            "stub", "v1", case, "compile", work)
+        self.assertEqual(2, compared)
+        self.assertFalse(was_skipped)
+        self.assertEqual(1, len(failures), failures)
+        self.assertEqual("v1/three-targets#b-bad", failures[0][0])
+        self.assertIn("invalid bindings", failures[0][1])
+        self.assertIn("unsupported binding value", failures[0][1])
+        bound = [args[args.index("--bind") + 1] for args in calls]
+        self.assertEqual(["t=one", "t=one", "t=three", "t=three"], bound,
+                         "targets 1 and 3 alone must be run")
+        code, out = self.run_main()
+        self.assertEqual(1, code, out)
+        self.assertIn("targets 2, skipped 0, nondeterministic 1", out)
+        self.assertIn("v1/three-targets#b-bad", out)
+
+    def test_nul_binding_is_reported_and_later_case_compared(self):
+        self.make_corpus()
+        bad = self.tmp / "v1" / "cases" / "aa-nul"
+        bad.mkdir(parents=True)
+        (bad / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        (bad / "bindings.json").write_text(
+            json.dumps({"x": "a" + chr(0) + "b"}), encoding="utf-8")
+        valid = self.tmp / "v1" / "cases" / "zz-valid"
+        valid.mkdir(parents=True)
+        (valid / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        work = self.tmp / "work"
+        work.mkdir()
+        calls = []
+        self.stub_png_run(minimal_png(4, 4, bytes(4 * 4 * 4)), calls)
+        code, out = self.run_main()
+        self.assertEqual(1, code, out)
+        self.assertIn("targets 1, skipped 0, nondeterministic 1", out)
+        self.assertIn("v1/aa-nul", out)
+        self.assertEqual(2, len(calls), calls)
+
+
+class RoundTwelveDifferentialTest(unittest.TestCase):
+    """Round-12 findings in differential.py: an empty PNG expected.error no longer aborts
+    corpus discovery, and NUL bindings report a MISMATCH while later cases are compared."""
+
+    def setUp(self):
+        self.differential = load("differential")
+        self.corpus = self.differential.corpus
+        shutil.rmtree(str(WORK), ignore_errors=True)
+        self.tmp = WORK / "r12diff" / str(os.getpid())
+        self.tmp.mkdir(parents=True)
+        self._conf = self.corpus.CONF
+        self._run = self.differential.run
+
+    def tearDown(self):
+        self.corpus.CONF = self._conf
+        self.differential.run = self._run
+        shutil.rmtree(str(self.tmp), ignore_errors=True)
+        shutil.rmtree(str(WORK), ignore_errors=True)
+
+    def make_corpus(self):
+        (self.tmp / "cases").mkdir(parents=True, exist_ok=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True, exist_ok=True)
+        self.corpus.CONF = self.tmp
+        return self.tmp
+
+    def run_main(self, *extra):
+        argv = sys.argv
+        out = io.StringIO()
+        try:
+            sys.argv = ["differential.py", "--cpp", "fake-cpp", "--java", "fake-java",
+                        "--conformance-dir", str(self.tmp)] + list(extra)
+            with contextlib.redirect_stdout(out):
+                code = self.differential.main()
+        finally:
+            sys.argv = argv
+        return code, out.getvalue()
+
+    def test_empty_png_expected_error_does_not_abort_differential(self):
+        self.make_corpus()
+        empty = self.tmp / "v1" / "cases" / "aa-empty"
+        empty.mkdir(parents=True)
+        (empty / "input.png").write_bytes(b"not a png")
+        (empty / "expected.error").write_text("", encoding="utf-8")
+        valid = self.tmp / "v1" / "cases" / "zz-valid"
+        valid.mkdir(parents=True)
+        (valid / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        calls = []
+        def fake(command, args, cwd):
+            calls.append(list(args))
+            return 0, b"same", b""
+        self.differential.run = fake
+        code, out = self.run_main()
+        self.assertEqual(0, code, out)
+        self.assertIn("compared 1, mismatches 0", out)
+        self.assertEqual(2, len(calls), calls)
+
+    def test_nul_bindings_report_mismatch_and_valid_case_compared(self):
+        self.make_corpus()
+        bad = self.tmp / "v1" / "cases" / "aa-nul"
+        bad.mkdir(parents=True)
+        (bad / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        (bad / "bindings.json").write_text(
+            json.dumps({"x": "a" + chr(0) + "b"}), encoding="utf-8")
+        valid = self.tmp / "v1" / "cases" / "zz-valid"
+        valid.mkdir(parents=True)
+        (valid / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        calls = []
+        def fake(command, args, cwd):
+            calls.append(list(args))
+            return 0, b"same", b""
+        self.differential.run = fake
+        code, out = self.run_main()
+        self.assertEqual(1, code, out)
+        self.assertIn("MISMATCH v1/aa-nul", out)
+        self.assertIn("binding contains NUL", out)
+        self.assertIn("compared 1, mismatches 1", out)
+        self.assertEqual(2, len(calls), calls)
+
 if __name__ == "__main__":
     unittest.main()

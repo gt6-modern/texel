@@ -84,7 +84,16 @@ def binding_text(value):
 def bind_args(bindings):
     out = []
     for name in sorted(bindings):
-        out.extend(["--bind", name + "=" + binding_text(bindings[name])])
+        # 绑定名或值里嵌 NUL 时，subprocess.run 会在真正启动前抛 ValueError('embedded null
+        # character')；那是在用例自己的异常处理之外发生的，会把整个门禁打断。在这里按绑定名
+        # 明确拒绝，使 conformance/determinism/differential 的 (OSError, ValueError) 处理器
+        # 能把它记成该用例/该 target 的失败。
+        if "\x00" in name:
+            raise ValueError("binding contains NUL: " + repr(name))
+        text = binding_text(bindings[name])
+        if "\x00" in text:
+            raise ValueError("binding contains NUL: " + repr(name))
+        out.extend(["--bind", name + "=" + text])
     return out
 
 
@@ -371,7 +380,14 @@ def classify(case_dir):
         # 只把**解码类**负例（期望 PXL006）当成可映射的资产用例。palette-overflow 这类
         # 期望 PXL005 的用例说的是 importer 的调色板派生规则，与"作为资产解码"无关，
         # 强行映射会得到 exit 0 的假失败。
-        if expected_code(case_dir / "expected.error") == "PXL006":
+        # 空的 expected.error 不能在语料发现阶段抛 ValueError：那会在 per-case 处理器和
+        # --only 过滤之前终止 conformance/determinism/differential 的全部运行。归为 png，
+        # 让 check_png_case 在 main 的 per-case try 里报出空 oracle 的失败。
+        try:
+            code = expected_code(case_dir / "expected.error")
+        except ValueError:
+            return "png"
+        if code == "PXL006":
             return "png"
         return "importer"
     if (case_dir / "input.png").is_file() and not has_error:
@@ -447,23 +463,41 @@ def cases(suites):
         artifact_names = (set(DOCUMENT_NAMES) | {"input.png", "expected.error",
                                                 "bindings.json", "expected.dependencies.tsv"})
 
+        def visit_batch(case_dir):
+            out.append((suite, case_dir, "batch"))
+            members_root = case_dir / "members"
+            if members_root.is_dir() and not members_root.is_symlink():
+                for member in sorted(members_root.iterdir(), key=lambda p: p.name):
+                    if member.is_dir() and not member.is_symlink():
+                        visit(member)
+
         def visit(case_dir):
             names = {path.name for path in case_dir.iterdir() if path.is_file()}
-            # §13.3.3 / §13.3.5: an index row declaring form=bindings makes the directory a
-            # positive multi-target compile case even when a manifest.tsv or a stray
-            # expected.error / detail-only file is present; never let the batch branch or
-            # the artifact filter classify it as metadata-only or drop it.
-            if _case_index_form(case_dir) == "bindings":
+            row = _case_index_row(case_dir)
+            form = row.get("form") if row is not None else None
+            # §13.3.3: the index `form` column is the sole criterion for batch shape. A
+            # form=batch row with manifest.tsv deleted is still a batch parent (the metadata
+            # check reports the missing manifest), and a form=single row with a stray
+            # manifest.tsv/members is still a single leaf (check_case rejects the manifest
+            # instead of gating only its members).
+            if form == "bindings":
+                # §13.3.3 / §13.3.5: an index row declaring form=bindings makes the directory
+                # a positive multi-target compile case even when a manifest.tsv or a stray
+                # expected.error / detail-only file is present; never let the batch branch or
+                # the artifact filter classify it as metadata-only or drop it.
+                out.append((suite, case_dir, classify(case_dir)))
+                return
+            if form == "batch":
+                visit_batch(case_dir)
+                return
+            if form is not None:
+                # Any other indexed row (single/negative/graph/...): a leaf. Never recurse
+                # and never treat a manifest.tsv as batch metadata.
                 out.append((suite, case_dir, classify(case_dir)))
                 return
             if "manifest.tsv" in names:
                 # 批父目录只登记为 batch，不额外按自身产物分类，也不把父目录当普通容器。
-                out.append((suite, case_dir, "batch"))
-                members_root = case_dir / "members"
-                if members_root.is_dir() and not members_root.is_symlink():
-                    for member in sorted(members_root.iterdir(), key=lambda p: p.name):
-                        if member.is_dir() and not member.is_symlink():
-                            visit(member)
+                visit_batch(case_dir)
                 return
             if names & (artifact_names | set(pixel_oracle_names(names))):
                 out.append((suite, case_dir, classify(case_dir)))
@@ -699,7 +733,21 @@ def check_png_decode(probe, case_dir, name, report):
 def check_case(binary, suite, case_dir, mode, report, tmpdir):
     name = suite + "/" + case_dir.name
     root = str(case_dir)
-    document = document_of(case_dir) or ("expected.pxl" if mode == "single" else "entry.pxl")
+    form = _case_index_form(case_dir)
+    if form == "bindings":
+        # Extension §13.3.1: a form=bindings case's entry logical path is ALWAYS entry.pxl.
+        # document_of's fallback to expected.pxl/input.pxl would compile a renamed source and
+        # still pass while the real entry was gone.
+        document = "entry.pxl"
+    else:
+        document = document_of(case_dir) or ("expected.pxl" if mode == "single" else "entry.pxl")
+    if (form is not None and form != "batch" and mode != "batch"
+            and (case_dir / "manifest.tsv").exists()):
+        # Contradictory batch metadata: an indexed non-batch row is never a batch parent;
+        # accepting manifest.tsv here let a bad single dir masquerade as metadata-only
+        # while its real oracle was never checked.
+        report.fail(name, "form=" + form + " case must not carry batch manifest.tsv")
+        return
     if mode == "negative":
         want = expected_code(case_dir / "expected.error")
         if want is None:
@@ -754,18 +802,11 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
         # source document means the corpus copy is incomplete, never an importer-only skip.
         report.fail(name, "no source document " + entry)
         return
-    form = _case_index_form(case_dir)
     if form == "bindings" and (case_dir / "expected.error").exists():
         # §13.3.3: form=bindings is a positive multi-target case; expected.error is not an
         # oracle it may carry, and letting it pick the negative branch bypassed every digest.
         report.fail(name, "form=bindings case must not carry expected.error; every target"
                     " needs expected.<name>.pixels.sha256")
-        return
-    if form == "bindings" and (case_dir / "manifest.tsv").exists():
-        # Contradictory batch metadata: a form=bindings row is a single compile case, not a
-        # batch parent; accepting manifest.tsv here let a bad bindings dir masquerade as
-        # metadata-only while its members were never gated.
-        report.fail(name, "form=bindings case must not carry batch manifest.tsv")
         return
     deps = case_dir / "expected.dependencies.tsv"
     for target, values in targets_of(case_dir):
@@ -794,7 +835,13 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
             return
         want = read_text(digest)
         raw_png = out_png.read_bytes()
-        width, height, rgba = png_ref.decode_rgba8(raw_png)
+        try:
+            width, height, rgba = png_ref.decode_rgba8(raw_png)
+        except png_ref.PngRefError as error:
+            # 非法 PNG 输出是「编译器写坏了产物」的失败，不是门禁自身的崩溃：
+            # PngRefError 不是 OSError/ValueError，不接就会丢掉整份失败汇总。
+            report.fail(label, "compiler output is not a valid PNG: " + str(error))
+            return
         problem = _writer_layout_problem(raw_png, width, height)
         if problem is not None:
             report.fail(label, problem)
@@ -891,6 +938,11 @@ def main():
             name = suite + "/" + case_dir.name
             try:
                 if mode == "batch":
+                    if not (case_dir / "manifest.tsv").is_file():
+                        # Indexed form=batch whose manifest.tsv was deleted: report it as a
+                        # batch metadata failure instead of a raw FileNotFoundError.
+                        local.fail(name, "form=batch case has no manifest.tsv")
+                        return local
                     with (case_dir / "manifest.tsv").open(encoding="utf-8", newline="") as source:
                         rows = csv.DictReader(source, delimiter="\t")
                         if not rows.fieldnames or "member" not in rows.fieldnames:
