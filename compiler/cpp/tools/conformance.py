@@ -39,10 +39,15 @@ def read_text(path):
 
 def expected_code(path):
     # Extension §13.3.4: expected.error is exactly one PXLnnn code line, with no
-    # explanatory text. Trailing newline(s) are tolerated; anything else (an extra line,
-    # a longer message, a non-code word) is a broken oracle, not a code to search for.
+    # explanatory text. At most ONE terminal newline is tolerated; anything else (an
+    # extra line, a longer message, a non-code word, a second newline) is a broken
+    # oracle, not a code to search for.
     path = Path(path)
-    text = path.read_text(encoding="utf-8-sig").rstrip("\r\n")
+    text = path.read_bytes().decode("utf-8-sig")
+    if text.endswith("\r\n"):
+        text = text[:-2]
+    elif text.endswith("\n"):
+        text = text[:-1]
     if not text:
         raise ValueError("empty expected.error: " + str(path))
     if "\n" in text or "\r" in text:
@@ -375,50 +380,115 @@ DOCUMENT_NAMES = ("entry.pxl", "expected.pxl", "input.pxl")
 
 
 def _v1_indexed_form(case_dir):
-    """The declared `form` for an indexed v1 case directory, else None.
+    """The v1 index `form` cell for a v1 row, or None when no row exists.
 
-    Only directories under the current (v1) suite's cases root with an index row
-    whose `form` column is present count. Base rows and unindexed fixtures keep the
-    artifact-based fallback.
+    An existing row with a missing/empty form cell returns "" so callers can tell
+    'a v1 row exists' from 'no row'; unindexed fixtures keep the artifact fallback.
     """
     case_dir = Path(case_dir)
     try:
         case_dir.resolve().relative_to((CONF / "v1" / "cases").resolve())
     except ValueError:
         return None
-    return _case_index_form(case_dir)
+    row = _case_index_row(case_dir)
+    if row is None:
+        return None
+    return row.get("form") or ""
 
 
 def _declares_members_asset(case_dir):
-    """True when a v1 case legitimately references an asset under members/.
+    """True when a v1 case declares an asset whose normalized path is under members/,
 
-    A graph/bindings positive records that asset in expected.dependencies.tsv. A negative
-    carries no dependency manifest (its expected column is entry.pxl,error), so its entry
-    document is the evidence: an entry referencing "members/... is a declared asset path,
-    not stray batch metadata. form=bindings still rejects members/ unconditionally.
+    Candidates come from expected.dependencies.tsv dependency rows (logical-path cell)
+    and from every JSON string stored under key "path" anywhere in entry.pxl. JSON
+    escapes are decoded and the path is normalized (drop '.', resolve '..') before
+    checking whether it is 'members' or starts with 'members/'.
     """
     case_dir = Path(case_dir)
     path = case_dir / "expected.dependencies.tsv"
+    candidates = []
     try:
         lines = path.read_text(encoding="utf-8-sig").splitlines()
     except OSError:
         lines = []
     for line in lines:
         cells = [cell.strip() for cell in line.split("\t")]
-        if not cells or cells[0] == "entry":
-            continue
-        if any(cell.startswith("members/") for cell in cells):
-            return True
+        if len(cells) == 4 and cells[0] == "dependency":
+            candidates.append(cells[2])
+    path_pattern = _re.compile(r'"path"\s*:\s*"((?:[^"\\]|\\.)*)"')
     try:
-        entry = (case_dir / "entry.pxl").read_text(encoding="utf-8-sig", errors="ignore")
+        entry_text = (case_dir / "entry.pxl").read_text(encoding="utf-8-sig")
     except OSError:
-        return False
-    return '"members/' in entry
+        entry_text = None
+    if entry_text is not None:
+        try:
+            parsed = json.loads(entry_text)
+        except ValueError:
+            for match in path_pattern.finditer(entry_text):
+                candidates.append(match.group(1))
+        else:
+            def collect(node):
+                if isinstance(node, dict):
+                    for key, value in node.items():
+                        if key == "path" and isinstance(value, str):
+                            candidates.append(value)
+                        collect(value)
+                elif isinstance(node, list):
+                    for item in node:
+                        collect(item)
+            collect(parsed)
+    for candidate in candidates:
+        decoded = candidate
+        try:
+            unescaped = json.loads('"' + decoded + '"')
+        except (TypeError, ValueError):
+            unescaped = decoded
+        if isinstance(unescaped, str):
+            decoded = unescaped
+        parts = []
+        escaped_root = False
+        for segment in decoded.split("/"):
+            if segment == ".":
+                continue
+            if segment == "..":
+                if not parts:
+                    escaped_root = True
+                    break
+                parts.pop()
+            else:
+                parts.append(segment)
+        if escaped_root:
+            continue
+        normalized = "/".join(parts)
+        if normalized == "members" or normalized.startswith("members/"):
+            return True
+    return False
 
 
 DEPENDENCY_ROLES = ("entry", "dependency")
 DEPENDENCY_KINDS = ("pxl", "png")
 LOWER_SHA256_PATTERN = _re.compile(r"[0-9a-f]{64}")
+LOGICAL_PATH_PATTERN = _re.compile(r"^[a-z0-9._/-]+$")
+
+
+def _logical_path_problem(text):
+    """Why `text` is not an already-normalized legal logical path, or None."""
+    if not text:
+        return "logical path is empty"
+    if LOGICAL_PATH_PATTERN.fullmatch(text) is None:
+        return "logical path must contain only [a-z0-9._/-]: " + repr(text)
+    if text.startswith("/") or text.endswith("/"):
+        return "logical path must not start or end with '/': " + repr(text)
+    if "//" in text:
+        return "logical path must not contain '//': " + repr(text)
+    segments = text.split("/")
+    if any(segment in (".", "..") for segment in segments):
+        return "logical path must be normalized (no '.' or '..' segments): " + repr(text)
+    if any(len(segment.encode("utf-8")) > 255 for segment in segments):
+        return "logical path segment exceeds 255 bytes: " + repr(text)
+    if len(text.encode("utf-8")) > 4096:
+        return "logical path exceeds 4096 bytes: " + repr(text)
+    return None
 
 
 def _dependency_manifest_problem(path, entry_name):
@@ -446,6 +516,9 @@ def _dependency_manifest_problem(path, entry_name):
         if kind not in DEPENDENCY_KINDS:
             return where + " kind must be pxl or png, got " + repr(kind) + ": " + str(path)
         if number == 1:
+            if kind != "pxl":
+                return (where + " entry kind must be pxl, got " + repr(kind)
+                        + ": " + str(path))
             if logical != entry_name:
                 return (where + " logical path must be the entry " + repr(entry_name)
                         + ", got " + repr(logical) + ": " + str(path))
@@ -457,6 +530,9 @@ def _dependency_manifest_problem(path, entry_name):
                         + repr(logical) + " follows " + repr(previous) + ": " + str(path))
             seen.add(logical)
             previous = logical
+        logical_problem = _logical_path_problem(logical)
+        if logical_problem is not None:
+            return where + " " + logical_problem + ": " + str(path)
         if LOWER_SHA256_PATTERN.fullmatch(digest) is None:
             return where + " sha256 must be 64 lowercase hex characters: " + str(path)
     return None
@@ -469,10 +545,11 @@ EXPECTED_COLUMN_TOKENS = ("entry.pxl", "pixels", "dependencies", "error")
 def indexed_shape_problems(suite, case_dir):
     """Shape problems for one indexed corpus row, or [] when the shape is valid.
 
-    Contract/Extension §13.3: `form` is the sole criterion for batch shape; the base
-    suite stops after rejecting stray batch metadata. Current-suite rows must carry
-    `entry.pxl` and, when the index has an `expected` column, the declared expected
-    files must match what the directory actually holds (§13.3.5).
+    Contract/Extension §13.3: `form` is the sole criterion for batch shape; indexed base
+    rows must carry notes.md and either a valid batch shape or the artifacts of a negative
+    (covers + expected.error + exactly one input) or a positive compilation. Current-suite
+    rows must carry `entry.pxl` and, when the index has an `expected` column, the declared
+    expected files must match what the directory actually holds (§13.3.5).
     """
     case_dir = Path(case_dir)
     row = _case_index_row(case_dir)
@@ -480,14 +557,73 @@ def indexed_shape_problems(suite, case_dir):
         return []
     form = row.get("form") or ""
     problems = []
-    if (case_dir / "manifest.tsv").exists():
-        problems.append("form=" + form + " case must not carry batch manifest.tsv")
-    if (case_dir / "members").is_dir():
-        if suite == "base":
-            problems.append("form=" + form + " case must not carry batch members/")
-        elif form == "bindings" or not _declares_members_asset(case_dir):
-            problems.append("form=" + form + " case must not carry batch members/")
+    base_batch = suite == "base" and form == "batch"
+    if not base_batch:
+        if (case_dir / "manifest.tsv").exists():
+            problems.append("form=" + form + " case must not carry batch manifest.tsv")
+        if (case_dir / "members").is_dir():
+            if suite == "base":
+                problems.append("form=" + form + " case must not carry batch members/")
+            elif not _declares_members_asset(case_dir):
+                problems.append("form=" + form + " case must not carry batch members/")
     if suite == "base":
+        if not (case_dir / "notes.md").is_file():
+            problems.append("base case is missing notes.md")
+        if form not in ("single", "batch"):
+            problems.append("unsupported base form: " + form)
+            return problems
+        if form == "batch":
+            if not (case_dir / "manifest.tsv").is_file():
+                problems.append("form=batch case has no manifest.tsv")
+            if not (case_dir / "members").is_dir():
+                problems.append("form=batch case has no members/ directory")
+            return problems
+        try:
+            relative = case_dir.resolve().relative_to((CONF / "cases").resolve()).as_posix()
+        except ValueError:
+            relative = ""
+        if relative.startswith("negative/"):
+            has_pxl = (case_dir / "input.pxl").is_file()
+            has_png = (case_dir / "input.png").is_file()
+            error_path = case_dir / "expected.error"
+            if not error_path.is_file():
+                problems.append("base negative case has no expected.error")
+            else:
+                try:
+                    code = expected_code(error_path)
+                except (OSError, ValueError) as error:
+                    problems.append(str(error))
+                    code = None
+            if has_pxl == has_png:
+                problems.append("base negative case must have exactly one of input.pxl"
+                                " or input.png")
+            covers = row.get("covers") or ""
+            match = _re.match(r"^(PXL\d{3})\((渲染侧|抽取侧)\):", covers)
+            if match is None:
+                problems.append("base negative covers must match"
+                                " PXLnnn(渲染侧|抽取侧): " + repr(covers[:60]))
+            else:
+                if code is not None and match.group(1) != code:
+                    problems.append("base negative covers code " + match.group(1)
+                                    + " != expected.error " + code)
+                if match.group(2) == "抽取侧" and not has_png:
+                    problems.append("base negative covers 抽取侧 requires input.png")
+                if match.group(2) == "渲染侧" and not has_pxl:
+                    problems.append("base negative covers 渲染侧 requires input.pxl")
+        else:
+            if not (case_dir / "expected.pixels.sha256").is_file():
+                problems.append("base positive case has no expected.pixels.sha256")
+            if (case_dir / "expected.error").exists():
+                problems.append("base positive case must not carry expected.error")
+            has_expected = (case_dir / "expected.pxl").is_file()
+            has_input = (case_dir / "input.pxl").is_file()
+            if has_expected == has_input:
+                problems.append("base positive case must have exactly one of expected.pxl"
+                                " or input.pxl")
+            if has_expected and not (case_dir / "input.png").is_file():
+                problems.append("base positive expected.pxl case requires input.png")
+            if has_input and (case_dir / "input.png").exists():
+                problems.append("base positive input.pxl case must not carry input.png")
         return problems
     for column in ("form", "expected", "notes", "defect"):
         if column in row and row[column] is None:
@@ -527,6 +663,23 @@ def indexed_shape_problems(suite, case_dir):
             if stale:
                 problems.append("pending case must not carry expected.* files: "
                                 + ", ".join(stale))
+            notes_path = case_dir / "notes.md"
+            if not notes_path.is_file():
+                problems.append("pending case notes.md must explain the blocker")
+            else:
+                try:
+                    notes_text = notes_path.read_text(encoding="utf-8-sig", errors="replace")
+                except OSError as error:
+                    problems.append("pending case notes.md unreadable: " + str(error))
+                else:
+                    first = _re.split(r"\r?\n[ \t]*\r?\n", notes_text, maxsplit=1)[0].strip()
+                    if not first:
+                        problems.append("pending case notes.md must explain the blocker")
+            if form == "bindings":
+                try:
+                    targets_of(case_dir)
+                except (OSError, ValueError) as error:
+                    problems.append("pending bindings case is invalid: " + str(error))
             return problems
         tokens = [token.strip() for token in cell.split(",")]
         declared = set(tokens)
@@ -738,27 +891,16 @@ def cases(suites):
         def visit(case_dir):
             names = {path.name for path in case_dir.iterdir() if path.is_file()}
             row = _case_index_row(case_dir)
-            form = row.get("form") if row is not None else None
-            # §13.3.3: the index `form` column is the sole criterion for batch shape. A
-            # form=batch row with manifest.tsv deleted is still a batch parent (the metadata
-            # check reports the missing manifest), and a form=single row with a stray
-            # manifest.tsv/members is still a single leaf (check_case rejects the manifest
-            # instead of gating only its members).
-            if form == "bindings":
-                # §13.3.3 / §13.3.5: an index row declaring form=bindings makes the directory
-                # a positive multi-target compile case even when a manifest.tsv or a stray
-                # expected.error / detail-only file is present; never let the batch branch or
-                # the artifact filter classify it as metadata-only or drop it.
-                out.append((suite, case_dir, classify(case_dir)))
-                return
-            if form == "batch" and suite == "base":
-                visit_batch(case_dir)
-                return
-            if form is not None:
-                # Any other indexed row (single/negative/graph/..., and a v1 form=batch
-                # which is not a current-suite form): a leaf. Never recurse and never treat
-                # a manifest.tsv as batch metadata.
-                out.append((suite, case_dir, classify(case_dir)))
+            # §13.3.3: index row EXISTENCE, not the form cell's value, decides that the
+            # directory is indexed. A truncated row with a missing form cell must not fall
+            # through to manifest.tsv batch dispatch; only a base row literally declaring
+            # form=batch is a batch parent. Every other indexed row is a leaf that
+            # never recurses and never treats manifest.tsv as batch metadata.
+            if row is not None:
+                if suite == "base" and row.get("form") == "batch":
+                    visit_batch(case_dir)
+                else:
+                    out.append((suite, case_dir, classify(case_dir)))
                 return
             if "manifest.tsv" in names:
                 # 批父目录只登记为 batch，不额外按自身产物分类，也不把父目录当普通容器。
@@ -814,6 +956,43 @@ class Report(object):
 
 
 BATCH_MANIFEST_COLUMNS = ("member", "input", "encoding", "colors")
+BATCH_MEMBER_NAME_PATTERN = _re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+
+
+def _aggregate_section(text):
+    """Return the `## aggregate` section of notes.md, up to the next `## ` heading."""
+    index = text.find("## aggregate")
+    if index < 0:
+        return ""
+    section = text[index:]
+    following = section.find("\n## ", 1)
+    return section if following < 0 else section[:following]
+
+
+def _section_lines(section):
+    """Lines of `## aggregate` with a leading ordered-list marker removed."""
+    for line in section.split("\n"):
+        yield _re.sub(r"^\s*\d+[.)]\s*", "", line)
+
+
+def _states_member_count(section, count):
+    """Whether the member count is hard-coded after `=` on a count line."""
+    for line in _section_lines(section):
+        if "行数" not in line and "成员目录数" not in line:
+            continue
+        if _re.search(r"=\s*\*{0,2}%d\*{0,2}(?![0-9])" % count, line):
+            return True
+    return False
+
+
+def _states_split_count(section, label, count):
+    """Whether `label N` (正例 N / 缺陷 N) is hard-coded on one line."""
+    for line in _section_lines(section):
+        if label not in line:
+            continue
+        if _re.search(r"%s[^0-9\n]{0,12}\*{0,2}%d\*{0,2}\s*个" % (label, count), line):
+            return True
+    return False
 
 
 def _sample_registry_paths():
@@ -867,6 +1046,8 @@ def _batch_manifest_problems(case_dir, rows):
         value = row.get("input") or ""
         if not member:
             problems.append(where + " has an empty member name")
+        elif BATCH_MEMBER_NAME_PATTERN.fullmatch(member) is None:
+            problems.append(where + " has an invalid member name " + repr(member))
         problem = _batch_input_problem(value)
         if problem is not None:
             problems.append(where + " (" + member + "): " + problem)
@@ -888,6 +1069,121 @@ def _batch_manifest_problems(case_dir, rows):
                         problems.append(where + " (" + member + "): input " + repr(value)
                                         + " does not agree with members/" + member
                                         + "/notes.md")
+    return problems
+
+
+def _batch_metadata_problems(case_dir, rows, listed):
+    """Aggregate/member metadata checks for a batch whose manifest is otherwise valid."""
+    case_dir = Path(case_dir)
+    problems = []
+    notes = case_dir / "notes.md"
+    section = ""
+    if not notes.is_file():
+        problems.append("batch parent has no notes.md")
+    else:
+        try:
+            notes_text = notes.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError as error:
+            problems.append("batch parent notes.md unreadable: " + str(error))
+        else:
+            if "## aggregate" not in notes_text:
+                problems.append("batch notes.md has no ## aggregate section")
+            section = _aggregate_section(notes_text)
+            if not _states_member_count(section, len(listed)):
+                problems.append("## aggregate does not state member count " + str(len(listed)))
+    defect = 0
+    positive = 0
+    payloads = []
+    members_root = case_dir / "members"
+    for row in rows:
+        member = row.get("member") or ""
+        value = row.get("input") or ""
+        encoding = row.get("encoding")
+        colors = row.get("colors")
+        member_dir = members_root / member
+        if not member or not member_dir.is_dir():
+            continue
+        member_notes = member_dir / "notes.md"
+        if not member_notes.is_file():
+            problems.append("member " + member + " is missing notes.md")
+        else:
+            try:
+                member_notes_text = member_notes.read_text(encoding="utf-8-sig",
+                                                            errors="replace")
+            except OSError as error:
+                problems.append("member " + member + " notes.md unreadable: " + str(error))
+            else:
+                rel = value[len("sample:"):] if value.startswith("sample:") else ""
+                if not rel or ("`" + rel + "`") not in member_notes_text:
+                    problems.append("member " + member + " notes.md must declare source `"
+                                    + rel + "`")
+        if (member_dir / "expected.error").exists():
+            defect += 1
+            if not (member_dir / "input.png").is_file():
+                problems.append("defect member " + member + " is missing input.png")
+            if (member_dir / "expected.pxl").exists():
+                problems.append("defect member " + member + " must not carry expected.pxl")
+            if (member_dir / "expected.pixels.sha256").exists():
+                problems.append("defect member " + member
+                                + " must not carry expected.pixels.sha256")
+            if encoding != "-" or colors != "-":
+                problems.append("defect member " + member
+                                + " manifest encoding/colors must be `-`")
+        else:
+            positive += 1
+            for name in ("input.png", "expected.pxl", "expected.pixels.sha256"):
+                if not (member_dir / name).is_file():
+                    problems.append("positive member " + member + " is missing " + name)
+            pxl = member_dir / "expected.pxl"
+            if pxl.is_file():
+                try:
+                    payload = pxl.read_bytes()
+                except OSError as error:
+                    problems.append("positive member " + member
+                                    + " expected.pxl unreadable: " + str(error))
+                else:
+                    payloads.append(payload)
+                    try:
+                        parsed = json.loads(payload.decode("utf-8-sig"))
+                    except (UnicodeDecodeError, ValueError) as error:
+                        problems.append("positive member " + member
+                                        + " expected.pxl is not valid JSON: " + str(error))
+                    else:
+                        if not isinstance(parsed, dict):
+                            problems.append("positive member " + member
+                                            + " expected.pxl is not a JSON object")
+                        else:
+                            if parsed.get("encoding") != encoding:
+                                problems.append("positive member " + member
+                                                + " expected.pxl encoding "
+                                                + repr(parsed.get("encoding"))
+                                                + " != manifest " + repr(encoding))
+                            try:
+                                want_colors = int(colors)
+                            except (TypeError, ValueError):
+                                problems.append("positive member " + member
+                                                + " manifest colors is not an integer: "
+                                                + repr(colors))
+                            else:
+                                palette = parsed.get("palette")
+                                if not isinstance(palette, list):
+                                    problems.append("positive member " + member
+                                                    + " expected.pxl palette is not a list")
+                                elif len(palette) != want_colors:
+                                    problems.append("positive member " + member
+                                                    + " expected.pxl palette length "
+                                                    + str(len(palette))
+                                                    + " != manifest colors "
+                                                    + str(want_colors))
+    if defect > 0:
+        if not _states_split_count(section, "正例", positive):
+            problems.append("## aggregate does not state 正例 count " + str(positive))
+        if not _states_split_count(section, "缺陷", defect):
+            problems.append("## aggregate does not state 缺陷 count " + str(defect))
+    if section and "逐字节相同" in section and "expected.pxl" in section:
+        if len(payloads) < 2 or len(set(payloads)) == len(payloads):
+            problems.append("## aggregate claims expected.pxl files are byte-identical"
+                            " but no two positive members share identical bytes")
     return problems
 
 
@@ -1315,9 +1611,11 @@ def main():
                     local.fail(name, "indexed case directory not found: " + suite + "/" + rel)
                     return local
                 if mode == "batch":
-                    if suite == "v1" and _case_index_form(case_dir) is not None:
-                        local.fail(name, "unsupported current-suite form: "
-                                   + str(_case_index_form(case_dir)))
+                    row = _case_index_row(case_dir)
+                    if row is not None and not (suite == "base"
+                                                and row.get("form") == "batch"):
+                        local.fail(name, "indexed case dispatched as batch with form "
+                                   + repr(row.get("form")))
                         return local
                     if not (case_dir / "manifest.tsv").is_file():
                         # Indexed form=batch whose manifest.tsv was deleted: report it as a
@@ -1352,8 +1650,16 @@ def main():
                             problem = _batch_member_problem(members_root / member, probe)
                             if problem is not None:
                                 problems.append(member + ": " + problem)
-                        if problems:
-                            local.fail(name, "unrunnable batch member(s): " + "; ".join(problems))
+                        metadata_problems = _batch_metadata_problems(
+                            case_dir, manifest_rows, listed)
+                        if problems or metadata_problems:
+                            message = ("unrunnable batch member(s): " + "; ".join(problems)
+                                       if problems else "invalid batch: ")
+                            if problems and metadata_problems:
+                                message += "; invalid batch: " + "; ".join(metadata_problems)
+                            elif not problems:
+                                message += "; ".join(metadata_problems)
+                            local.fail(name, message)
                         else:
                             local.metadata_pass()
                     return local
@@ -1370,7 +1676,8 @@ def main():
                 if mode == "importer":
                     local.skip(name, "importer-side case")
                     return local
-                if not (case_dir / "expected.error").exists() and (case_dir / "input.png").is_file():
+                if (suite == "base" and not (case_dir / "expected.error").exists()
+                        and (case_dir / "input.png").is_file()):
                     if not check_png_decode(probe, case_dir, name, local):
                         return local
                 if mode == "decode":

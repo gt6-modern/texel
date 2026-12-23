@@ -85,16 +85,17 @@ def main():
     mismatches = []
     compared = 0
     for suite, case_dir, mode in corpus.cases(["base", "v1"]):
+        # 与 conformance.py 同一条判据（含祖先目录名）：批成员的目录名不含父批名，
+        # 只按目录名过滤会把 --only <父批> 变成 0 个比对。--only 必须在 missing/跳过
+        # 分支之前生效，否则语料外的缺失目录也会被报告成 --only 选中的失配。
+        if args.only and not corpus._matches_only(suite, case_dir, args.only):
+            continue
         if mode in ("importer", "batch"):
             continue
         if mode == "missing" or not case_dir.is_dir():
             mismatches.append((suite + "/" + case_dir.name,
                                (2, b"", b"indexed case directory not found"),
                                (2, b"", b"missing")))
-            continue
-        # 与 conformance.py 同一条判据（含祖先目录名）：批成员的目录名不含父批名，
-        # 只按目录名过滤会把 --only <父批> 变成 0 个比对。
-        if args.only and not corpus._matches_only(suite, case_dir, args.only):
             continue
         document = corpus.document_of(case_dir)
         if document is None:
