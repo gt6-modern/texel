@@ -327,7 +327,8 @@ def _check_typed(kind, value, where):
             raise PxlError("PXL012", where + ": " + kind + " 参数必须是 JSON 字符串")
 
 
-def canonical_bindings(params, raw, sprites, assets, typed=False, source_kinds=None):
+def canonical_bindings(params, raw, sprites, assets, typed=False, source_kinds=None,
+                       missing_location=None):
     """§6.3:只绑入口声明的参数;缺必需参数、强类型不符都是 PXL012。
 
     typed=True 表示值来自文档里的子文档 params（JSON 字面量）：按强类型校验，
@@ -355,6 +356,8 @@ def canonical_bindings(params, raw, sprites, assets, typed=False, source_kinds=N
         if decl.has_default:
             bound[name] = decl.default
             continue
+        if missing_location is not None:
+            raise PxlError("PXL012", "缺少必需参数: " + missing_location + name)
         raise PxlError("PXL012", "缺少必需参数: " + name)
     return bound
 

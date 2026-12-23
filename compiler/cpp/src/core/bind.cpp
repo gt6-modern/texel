@@ -427,10 +427,21 @@ const std::string& canonical_text(const JsonValue& value) {
 
 // ---------------------------------------------------------------- 六步流水线
 
+// §6.3：缺必需参数。子文档的 asset 声明位置由会话传进来（形如 "assets.<name>.params."）；
+// 没有位置上下文时（入口绑定 / 直接调用 bind_document*）沿用带引号的名字形式。
+[[noreturn]] void fail_missing_required(const std::string& name,
+                                        const std::string* missing_location) {
+  if (missing_location != nullptr) {
+    fail(codes::k012, "缺少必需参数: " + *missing_location + name);
+  }
+  fail(codes::k012, "缺少必需参数: \"" + name + "\"");
+}
+
 template <typename Given, typename Convert>
 Doc bind_and_substitute(std::size_t doc_bytes, const JsonValue& root, const Given& given,
                        const std::string& document_path, bool typed, Convert convert,
-                       const ParamPhase* cached_phase, RowCache* row_cache = nullptr) {
+                       const ParamPhase* cached_phase, RowCache* row_cache = nullptr,
+                       const std::string* missing_location = nullptr) {
   // 顶层对象性由 loader 先判；这里再判一次是因为替换只能作用在对象上（别的形状进来
   // 会被静默改写成对象，报出的码与参考实现无关）。
   if (!root.is_object()) fail(codes::k001, "顶层必须是 JSON 对象");
@@ -456,8 +467,7 @@ Doc bind_and_substitute(std::size_t doc_bytes, const JsonValue& root, const Give
       continue;
     }
     if (declaration.fallback == nullptr) {
-      if (typed) fail(codes::k012, "缺少必需参数");
-      fail(codes::k012, "缺少必需参数: \"" + name + "\"");
+      fail_missing_required(name, missing_location);
     }
     canonical.emplace(name, *declaration.fallback);
   }
@@ -500,7 +510,8 @@ JsonValue typed_binding(const std::string& name, const Decl& declaration,
 // 规范化绑定会丢掉 JSON 类型（{"k":"1"} 与 {"k":1} 同键），也会丢掉未声明的名字
 // （{"extra":0}），只按规范化键命中缓存就会把该报 PXL012 的绑定放过去。
 template <typename Given, typename Convert>
-void check_bindings_impl(const ParamPhase& phase, const Given& given, bool typed, Convert convert) {
+void check_bindings_impl(const ParamPhase& phase, const Given& given, bool typed, Convert convert,
+                         const std::string* missing_location) {
   for (const auto& entry : given) {
     if (phase.declarations.find(entry.first) == phase.declarations.end()) {
       if (typed) fail(codes::k012, "绑定了未声明的参数");
@@ -514,8 +525,7 @@ void check_bindings_impl(const ParamPhase& phase, const Given& given, bool typed
       continue;
     }
     if (entry.second.fallback == nullptr) {
-      if (typed) fail(codes::k012, "缺少必需参数");
-      fail(codes::k012, "缺少必需参数: \"" + entry.first + "\"");
+      fail_missing_required(entry.first, missing_location);
     }
   }
 }
@@ -525,7 +535,8 @@ void check_entry_bindings_text(const ParamPhase& phase,
   check_bindings_impl(phase, bindings, false,
                       [](const std::string& name, const Decl& declaration, const std::string& text) {
                         return text_binding(name, declaration, text);
-                      });
+                      },
+                      nullptr);
 }
 
 static void check_forwarded_origin(const std::string& name, const Decl& declaration,
@@ -540,13 +551,15 @@ static void check_forwarded_origin(const std::string& name, const Decl& declarat
 
 void check_entry_bindings_typed(const ParamPhase& phase,
                                 const std::map<std::string, JsonValue>& bindings,
-                                const BindingOrigins* origins) {
+                                const BindingOrigins* origins,
+                                const std::string* missing_location) {
   check_bindings_impl(phase, bindings, true,
                       [origins](const std::string& name, const Decl& declaration,
                                 const JsonValue& value) {
                         check_kind(name, declaration.analyzed.type, value);
                         check_forwarded_origin(name, declaration, origins);
-                      });
+                      },
+                      missing_location);
 }
 
 void check_forwarded_origins(const ParamPhase& phase,
@@ -568,9 +581,9 @@ Doc bind_document(std::size_t doc_bytes, const JsonValue& root,
 Doc bind_document_typed(std::size_t doc_bytes, const JsonValue& root,
                         const std::map<std::string, JsonValue>& bindings,
                         const std::string& document_path, const ParamPhase* phase,
-                        RowCache* row_cache) {
+                        RowCache* row_cache, const std::string* missing_location) {
   return bind_and_substitute(doc_bytes, root, bindings, document_path, true, typed_binding,
-                             phase, row_cache);
+                             phase, row_cache, missing_location);
 }
 
 std::string canonical_bindings_key(const std::map<std::string, JsonValue>& canonical) {

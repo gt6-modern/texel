@@ -137,6 +137,16 @@ final class Params {
     static Map<String, Json.Value> bindTyped(Map<String, Decl> declarations,
             Map<String, Json.Value> given, Map<String, String> sourceKinds)
             throws PxlFormatException {
+        return bindTyped(declarations, given, sourceKinds, null);
+    }
+
+    /**
+     * 同上，并带上子文档的 asset 名：缺必需参数时定位到 {@code assets.<asset>.params.<name>}。
+     * 入口绑定（无 asset 上下文）传 {@code null}，沿用带引号的名字形式。
+     */
+    static Map<String, Json.Value> bindTyped(Map<String, Decl> declarations,
+            Map<String, Json.Value> given, Map<String, String> sourceKinds, String assetName)
+            throws PxlFormatException {
         for (String name : given.keySet()) {
             if (!declarations.containsKey(name)) {
                 throw fail(Codes.PXL012, "绑定了未声明的参数");
@@ -150,7 +160,11 @@ final class Params {
             Json.Value value = given.get(name);
             if (value == null) {
                 if (declaration.fallback == null) {
-                    throw fail(Codes.PXL012, "缺少必需参数");
+                    if (assetName != null) {
+                        throw fail(Codes.PXL012,
+                                "缺少必需参数: assets." + assetName + ".params." + name);
+                    }
+                    throw fail(Codes.PXL012, "缺少必需参数: \"" + name + "\"");
                 }
                 canonical.put(name, declaration.fallback);
                 continue;

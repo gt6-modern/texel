@@ -257,7 +257,8 @@ class Session {
                    const std::map<std::string, std::string>& bindings,
                    const std::map<std::string, JsonValue>& typed_bindings,
                    const std::map<std::string, std::string>* source_kinds,
-                   Node* parent = nullptr) {
+                   Node* parent = nullptr,
+                   const std::string* missing_location = nullptr) {
     if (static_cast<int>(stack_.size()) >= kMaxDepth) {
       // 印**实际进到第几篇**（= 祖先数 + 1）：只写「超过 64」会让 66 层与 65 层报同一句话。
       const int entering = static_cast<int>(stack_.size()) + 1;
@@ -292,7 +293,8 @@ class Session {
     stack_.push_back(logical_path);
     Node* node = nullptr;
     try {
-      node = load_node(logical_path, entry, bindings, typed_bindings, source_kinds, parent);
+      node = load_node(logical_path, entry, bindings, typed_bindings, source_kinds, parent,
+                       missing_location);
     } catch (ChainedError& failure) {
       ChainedError wrapped = with_chain(std::move(failure), chain(logical_path));
       stack_.pop_back();
@@ -420,7 +422,8 @@ class Session {
   Node* load_node(const std::string& logical_path, bool entry,
                   const std::map<std::string, std::string>& bindings,
                   const std::map<std::string, JsonValue>& typed_bindings,
-                  const std::map<std::string, std::string>* source_kinds, Node* parent) {
+                  const std::map<std::string, std::string>* source_kinds, Node* parent,
+                  const std::string* missing_location = nullptr) {
     const bool typed = !entry || typed_entry_;
     RawBindingsKey raw_key;
     if (typed) {
@@ -490,7 +493,7 @@ class Session {
         }
         node_key = raw_match->second;
       } else {
-        check_entry_bindings_typed(params, typed_bindings, source_kinds);
+        check_entry_bindings_typed(params, typed_bindings, source_kinds, missing_location);
         node_key = logical_path + "|" + sha256_hex(
             canonical_bindings_key(canonical_of(root, typed_bindings)));
         if (parsed != &temporary) {
@@ -510,7 +513,8 @@ class Session {
     // 只有真正要新建节点时才构建并校验具体文档。
     Doc doc = typed
                   ? bind_document_typed(parsed->bytes, root, typed_bindings, logical_path, &params,
-                                        parsed != &temporary ? &parsed->row_cache : nullptr)
+                                        parsed != &temporary ? &parsed->row_cache : nullptr,
+                                        missing_location)
                   : bind_document(parsed->bytes, root, bindings, logical_path, &params);
 
     const auto forwarded = source_kind_table(root);
@@ -653,8 +657,10 @@ class Session {
         } else {
           const std::map<std::string, JsonValue> typed = typed_bindings_of(decl->second.params);
           const auto kinds = forwarded.find(op->asset);
+          const std::string location = "assets." + op->asset + ".params.";
           Node* child = load_graph(child_path, false, std::map<std::string, std::string>(), typed,
-                                   kinds == forwarded.end() ? nullptr : &kinds->second, node);
+                                   kinds == forwarded.end() ? nullptr : &kinds->second, node,
+                                   &location);
           if (child != nullptr) absorb(node, child);
           if (!node_budget_.exceeded()) {
             ref.node = child;

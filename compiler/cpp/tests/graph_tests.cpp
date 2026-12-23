@@ -310,6 +310,34 @@ void test_typed_binding_type_mismatch() {
         "params: JSON 字符串不能当 integer（PXL012）");
 }
 
+void test_subdoc_missing_param_names_asset() {
+  DocSpec tile = solid(1, 1);
+  tile.params = R"({"n":{"type":"integer"}})";
+  tile.ops = R"([{"op":"fill","slot":1}])";
+  DocSpec entry = solid(1, 1);
+  entry.ops = R"([{"op":"stamp","asset":"blue","x":0,"y":0},
+                 {"op":"stamp","asset":"red","x":0,"y":0}])";
+  entry.assets = R"({"blue":{"kind":"pxl","path":"tile.pxl"},
+                    "red":{"kind":"pxl","path":"tile.pxl","params":{"n":1}}})";
+  Files files = {{"entry.pxl", document(entry)}, {"tile.pxl", document(tile)}};
+  Outcome out = run(files);
+  check(!out.ok && out.code == "PXL012"
+            && out.detail.find("assets.blue.params.n") != std::string::npos,
+        "subdoc: missing required param locates the asset declaration");
+  check(has_chain(out.detail, "entry.pxl -> tile.pxl"),
+        "subdoc: missing required param keeps the reference chain");
+
+  entry.assets = R"({"blue":{"kind":"pxl","path":"tile.pxl","params":{"n":1}},
+                    "red":{"kind":"pxl","path":"tile.pxl"}})";
+  files["entry.pxl"] = document(entry);
+  out = run(files);
+  check(!out.ok && out.code == "PXL012"
+            && out.detail.find("assets.red.params.n") != std::string::npos,
+        "subdoc: swapped asset reports its own declaration");
+  check(has_chain(out.detail, "entry.pxl -> tile.pxl"),
+        "subdoc: swapped asset keeps the reference chain");
+}
+
 void test_forwarded_source_type_is_checked() {
   DocSpec leaf = solid(1, 1);
   DocSpec child = solid(1, 1);
@@ -639,6 +667,7 @@ int main() {
   test_png_asset_not_png();
   test_png_asset_structure_invalid();
   test_typed_binding_type_mismatch();
+  test_subdoc_missing_param_names_asset();
   test_forwarded_source_type_is_checked();
   test_forwarding_priority_and_warm_origin();
   test_entry_path_normalization();

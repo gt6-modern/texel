@@ -371,6 +371,13 @@ public final class PxlCompiler {
         Node loadGraph(String logicalPath, boolean entry, Map<String, String> bindings,
                 Map<String, Json.Value> typedBindings, Map<String, String> sourceKinds)
                 throws PxlFormatException {
+            return loadGraph(logicalPath, entry, bindings, typedBindings, sourceKinds, null);
+        }
+
+        /** 同上；{@code assetName} 非 null 时缺必需参数的诊断定位到该 asset 声明。 */
+        Node loadGraph(String logicalPath, boolean entry, Map<String, String> bindings,
+                Map<String, Json.Value> typedBindings, Map<String, String> sourceKinds,
+                String assetName) throws PxlFormatException {
             if (stack.size() >= MAX_DEPTH) {
                 // 印**实际进到第几篇**（= 祖先数 + 1），与 Python 侧的措辞口径一致；
                 // 只写"超过 64"会让 66 层的链与 65 层的链报出同一句话。
@@ -399,7 +406,7 @@ public final class PxlCompiler {
             }
             stack.add(logicalPath);
             try {
-                return loadNode(logicalPath, entry, bindings, typedBindings, sourceKinds);
+                return loadNode(logicalPath, entry, bindings, typedBindings, sourceKinds, assetName);
             } catch (PxlFormatException failure) {
                 // §9.3：被引用文档**原样传播上来的码**（PXL001..PXL012 都算）也要带
                 // 「入口 -> … -> 失败文件」。首见即定型：内层已经补过就原样抛。
@@ -427,6 +434,12 @@ public final class PxlCompiler {
         private Node loadNode(String logicalPath, boolean entry, Map<String, String> bindings,
                 Map<String, Json.Value> typedBindings, Map<String, String> sourceKinds)
                 throws PxlFormatException {
+            return loadNode(logicalPath, entry, bindings, typedBindings, sourceKinds, null);
+        }
+
+        private Node loadNode(String logicalPath, boolean entry, Map<String, String> bindings,
+                Map<String, Json.Value> typedBindings, Map<String, String> sourceKinds,
+                String assetName) throws PxlFormatException {
             // asset 名 -> 参数名 -> 来源参数的声明类型；由 substitute 填，供子节点绑定校验。
             Map<String, Map<String, String>> forwarded =
                     new LinkedHashMap<String, Map<String, String>>();
@@ -467,7 +480,7 @@ public final class PxlCompiler {
         Params.validateSymbolDefaults(declarations, root.members.get("assets"),
                 root.members.get("sprites"));
                 canonical = typedBindings != null
-                    ? Params.bindTyped(declarations, typedBindings, sourceKinds)
+                    ? Params.bindTyped(declarations, typedBindings, sourceKinds, assetName)
                     : Params.bind(declarations, bindings);
                 Params.validateSymbolValues(canonical, declarations,
                         root.members.get("assets"), root.members.get("sprites"));
@@ -672,7 +685,8 @@ public final class PxlCompiler {
                         Node child = loadGraph(childPath, false,
                         new java.util.LinkedHashMap<String, String>(),
                         childTypedBindings(decl.params),
-                        forwarded == null ? null : forwarded.get(op.asset));
+                        forwarded == null ? null : forwarded.get(op.asset),
+                        op.asset);
                 node.subtree.addAll(child.subtree);
                 // 键必须是**渲染节点身份**（路径 + 规范化 bindings）：同一文件的 deep/short 两次
                 // 绑定是两个节点，只用路径会让后者覆盖前者（发布态复核 F1）。

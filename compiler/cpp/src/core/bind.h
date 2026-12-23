@@ -49,7 +49,8 @@ void check_entry_bindings_text(const ParamPhase& phase,
 using BindingOrigins = std::map<std::string, std::string>;
 void check_entry_bindings_typed(const ParamPhase& phase,
                                 const std::map<std::string, JsonValue>& bindings,
-                                const BindingOrigins* origins = nullptr);
+                                const BindingOrigins* origins = nullptr,
+                                const std::string* missing_location = nullptr);
 // For an exact raw binding cache hit, only the forwarding origin can have changed.
 void check_forwarded_origins(const ParamPhase& phase,
                              const std::map<std::string, JsonValue>& bindings,
@@ -65,7 +66,8 @@ Doc bind_document(std::size_t doc_bytes, const JsonValue& root,
 Doc bind_document_typed(std::size_t doc_bytes, const JsonValue& root,
                         const std::map<std::string, JsonValue>& bindings,
                         const std::string& document_path, const ParamPhase* phase = nullptr,
-                        RowCache* row_cache = nullptr);
+                        RowCache* row_cache = nullptr,
+                        const std::string* missing_location = nullptr);
 
 // 规范 bindings 的身份文本（§9.2 渲染节点身份）：名字 ASCII 升序、整数取数学值（-0 即 0）。
 std::string canonical_bindings_key(const std::map<std::string, JsonValue>& canonical);

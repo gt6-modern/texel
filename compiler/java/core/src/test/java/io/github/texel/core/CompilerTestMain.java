@@ -835,6 +835,42 @@ public final class CompilerTestMain {
                 }
             }
         });
+        run("v1.params-subdocument-missing-asset-location", new Body() {
+            public void run() throws Exception {
+                String child = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                        + "\"encoding\":\"char\",\"params\":{\"n\":{\"type\":\"integer\"}},"
+                        + "\"palette\":[\"FFFFFFFF\"],\"layers\":[{\"name\":\"base\","
+                        + "\"blend\":\"normal\",\"ops\":[{\"op\":\"fill\",\"slot\":1}]}]}";
+                String[] assetMaps = new String[] {
+                    "\"blue\":{\"kind\":\"pxl\",\"path\":\"tile.pxl\"},"
+                            + "\"red\":{\"kind\":\"pxl\",\"path\":\"tile.pxl\","
+                            + "\"params\":{\"n\":1}}",
+                    "\"blue\":{\"kind\":\"pxl\",\"path\":\"tile.pxl\","
+                            + "\"params\":{\"n\":1}},"
+                            + "\"red\":{\"kind\":\"pxl\",\"path\":\"tile.pxl\"}",
+                };
+                String[] expected = new String[] {"assets.blue.params.n", "assets.red.params.n"};
+                for (int index = 0; index < assetMaps.length; index++) {
+                    String entry = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                            + "\"encoding\":\"char\",\"palette\":[\"FFFFFFFF\"],"
+                            + "\"assets\":{" + assetMaps[index] + "},"
+                            + "\"layers\":[{\"name\":\"base\",\"blend\":\"normal\",\"ops\":"
+                            + "[{\"op\":\"stamp\",\"asset\":\"blue\",\"x\":0,\"y\":0},"
+                            + "{\"op\":\"stamp\",\"asset\":\"red\",\"x\":0,\"y\":0}]}]}";
+                    Map<String, byte[]> files = new LinkedHashMap<String, byte[]>();
+                    files.put("entry.pxl", entry.getBytes(UTF8));
+                    files.put("tile.pxl", child.getBytes(UTF8));
+                    try {
+                        PxlCompiler.compile("entry.pxl", MemoryAssetResolver.of(files));
+                        throw new AssertionError("子文档缺必需参数必须失败");
+                    } catch (PxlFormatException failure) {
+                        equal(Codes.PXL012, failure.code(), "子文档缺必需参数是 PXL012");
+                        contains(failure.getMessage(), expected[index],
+                                "缺必需参数的诊断必须定位到 asset 声明");
+                    }
+                }
+            }
+        });
     }
 
     // ------------------------------------------------------------ 分派与阶段缺口
@@ -1368,7 +1404,7 @@ public final class CompilerTestMain {
      * exit 0；CI 里 grep "COMPILER_UNITS=68" 会把「66 跑 + 2 跳过」和「68 全跑」混为一谈。
      * 断言 executed + SKIPPED == 总数，并限定跳过名单，才让这个数字可信。
      */
-    private static final int EXPECTED_TOTAL = 78;
+    private static final int EXPECTED_TOTAL = 79;
 
     private static final java.util.Set<String> ALLOWED_SKIPS =
             new java.util.HashSet<String>(java.util.Arrays.asList(

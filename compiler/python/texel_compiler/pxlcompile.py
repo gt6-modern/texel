@@ -205,7 +205,8 @@ class Session(object):
 
     # ------------------------------------------------------------ 相位 A
 
-    def load_graph(self, logical_path, entry, raw_bindings, typed=False, source_kinds=None):
+    def load_graph(self, logical_path, entry, raw_bindings, typed=False, source_kinds=None,
+                   missing_location=None):
         """解析并校验一个节点(递归)。**不写任何像素**,只统计尺寸与几何量。"""
         # §10.4 第 3 条:深度在进入更深一层之前判。64 个祖先即第 65 篇 -> PXL011。
         if len(self.stack) >= MAX_REF_DEPTH:
@@ -221,13 +222,15 @@ class Session(object):
         self.stack.append(logical_path)
         try:
             return self._load_node(logical_path, entry, raw_bindings, typed=typed,
-                                  source_kinds=source_kinds)
+                                  source_kinds=source_kinds,
+                                  missing_location=missing_location)
         except PxlError as failure:
             raise self._with_chain(failure, self.stack)
         finally:
             self.stack.pop()
 
-    def _load_node(self, logical_path, entry, raw_bindings, typed=False, source_kinds=None):
+    def _load_node(self, logical_path, entry, raw_bindings, typed=False, source_kinds=None,
+                   missing_location=None):
         status, data = self.resolver.fetch(logical_path)
         if status == MISSING:
             raise PxlError("PXL009", "依赖缺失: " + logical_path)
@@ -279,7 +282,8 @@ class Session(object):
             # 只提前某一种错误会被 parse_assets 抢先覆盖（发布态复核 E05/E06/E07）。
             raw_assets = root.get("assets") if isinstance(root.get("assets"), dict) else {}
             bound = paramlib.canonical_bindings(params, raw_bindings, sprites, raw_assets,
-                                                source_kinds=source_kinds, typed=typed)
+                                                source_kinds=source_kinds, typed=typed,
+                                                missing_location=missing_location)
             paramlib.validate_symbol_defaults(params, raw_assets, sprites)
             # 参数替换也要在 assets 结构检查之前：替换阶段才发现的错误（未声明参引、
             # 参引类型不符）必须先报（发布态复核 E11/E12）。这里用**原始** assets 字典，
@@ -410,7 +414,8 @@ class Session(object):
                     else:
                         child_params[key] = value
                 child = self.load_graph(target, False, child_params, typed=True,
-                                        source_kinds=forwarded.get(name))
+                                        source_kinds=forwarded.get(name),
+                                        missing_location="assets." + name + ".params.")
                 asset = ResolvedAsset(name, "pxl", target)
                 asset.node = child
                 asset.width = child.doc.width
