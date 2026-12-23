@@ -85,7 +85,7 @@ def main():
     mismatches = []
     compared = 0
     for suite, case_dir, mode in corpus.cases(["base", "v1"]):
-        if mode == "importer":
+        if mode in ("importer", "batch"):
             continue
         # 与 conformance.py 同一条判据（含祖先目录名）：批成员的目录名不含父批名，
         # 只按目录名过滤会把 --only <父批> 变成 0 个比对。
@@ -95,7 +95,16 @@ def main():
         if document is None:
             continue
         work = case_dir
-        for target, values in corpus.targets_of(case_dir):
+        try:
+            targets = corpus.targets_of(case_dir)
+        except (OSError, ValueError) as error:
+            # Corrupt bindings are a corpus failure, not a runner crash: report them as a
+            # mismatch so the gate exits 1 with a printed label instead of raising.
+            mismatches.append((suite + "/" + case_dir.name,
+                               (2, b"", str(error).encode("utf-8")),
+                               (2, b"", b"invalid bindings")))
+            continue
+        for target, values in targets:
             label = suite + "/" + case_dir.name + ("" if target is None else "#" + target)
             common = ["--asset-root", str(work)] + corpus.bind_args(values)
             # --deps - 让两个 CLI 都把依赖清单写到 stdout：清单格式也是契约的一部分，
@@ -111,7 +120,7 @@ def main():
             if args.pixels:
                 observed = []
                 for tag, command in (("cpp", command_of(args.cpp)), ("java", java_command)):
-                    out_png = work_root / (case_dir.name + "-" + str(target) + "-" + tag + ".png")
+                    out_png = work_root / (corpus.case_identity(suite, case_dir) + "-" + str(target) + "-" + tag + ".png")
                     if out_png.exists():
                         out_png.unlink()
                     argv = ["compile", document, "--asset-root", str(work), "-o", str(out_png),
@@ -170,7 +179,7 @@ def main():
               f"{len(compile_mismatches)}, decode failures {len(decode_failures)}", flush=True)
     # 一个用例都没比对时不能报成功：那等于「两个实现一致」这个结论没有证据。
     # 保留「确实比对过且没有差异」返回 0 的行为。
-    if compared == 0 and (not args.pixels or pixel_compared == 0):
+    if compared == 0 and not mismatches and (not args.pixels or pixel_compared == 0):
         print("differential: 没有可比对的用例（compared " + str(compared)
               + ", pixels " + str(pixel_compared) + "）", file=sys.stderr, flush=True)
         return 2

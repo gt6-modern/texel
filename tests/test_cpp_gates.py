@@ -6,6 +6,7 @@ reporting green while observing nothing (relative work dirs, missing baselines, 
 
 import importlib.util
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -584,6 +585,161 @@ class ConformanceGateGuardTest(unittest.TestCase):
         self.assertNotIn(("batch-graph", "compile"), enumerated,
                          "a batch parent is registered as batch only")
 
+    def test_indexed_bindings_case_with_expected_error_fails_main(self):
+        # form=bindings is a positive multi-target case; expected.error must not route it
+        # down the negative branch and bypass every per-target pixel oracle.
+        corpus = self.make_corpus()
+        (corpus / "v1" / "CASES.tsv").write_text(
+            "case\tform\nbindings-err\tbindings\n", encoding="utf-8")
+        case = corpus / "v1" / "cases" / "bindings-err"
+        case.mkdir(parents=True)
+        (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "expected.error").write_text("PXL012\n", encoding="utf-8")
+        (case / "bindings.json").write_text(json.dumps({"targets": [
+            {"name": "copper", "bindings": {}},
+            {"name": "iron", "bindings": {}}]}), encoding="utf-8")
+        old = self.conformance.CONF
+        try:
+            self.conformance.CONF = corpus
+            self.assertEqual("compile", self.conformance.classify(case))
+        finally:
+            self.conformance.CONF = old
+        code, out, _err = self.run_main("--binary", str(corpus / "no-such-binary"))
+        self.assertEqual(1, code)
+        self.assertIn("FAIL v1/bindings-err", out)
+        self.assertIn("must not carry expected.error", out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+
+    def test_indexed_bindings_case_with_oracles_still_rejects_expected_error(self):
+        corpus = self.make_corpus()
+        (corpus / "v1" / "CASES.tsv").write_text(
+            "case\tform\nbindings-err-oracles\tbindings\n", encoding="utf-8")
+        case = corpus / "v1" / "cases" / "bindings-err-oracles"
+        case.mkdir(parents=True)
+        rgba = bytes(4 * 4 * 4)
+        (case / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        (case / "expected.error").write_text("PXL012\n", encoding="utf-8")
+        digest = hashlib.sha256(rgba).hexdigest()
+        for target in ("copper", "iron"):
+            (case / ("expected." + target + ".pixels.sha256")).write_text(digest,
+                                                                          encoding="utf-8")
+        (case / "bindings.json").write_text(json.dumps({"targets": [
+            {"name": "copper", "bindings": {}},
+            {"name": "iron", "bindings": {}}]}), encoding="utf-8")
+        calls = []
+        png = minimal_png(4, 4, rgba)
+        old = self.conformance.CONF
+        old_run = self.conformance.run
+        def fake(binary, argv, workdir):
+            calls.append(list(argv))
+            Path(argv[argv.index("-o") + 1]).write_bytes(png)
+            return 0, "", ""
+        try:
+            self.conformance.CONF = corpus
+            self.conformance.run = fake
+            report = self.conformance.Report()
+            self.conformance.check_case("stub", "v1", case, "compile", report,
+                                        self.tmp / "work")
+        finally:
+            self.conformance.run = old_run
+            self.conformance.CONF = old
+        self.assertEqual([], calls, "expected.error guard must fire before any compile")
+        self.assertEqual(0, report.ok)
+        self.assertEqual(1, len(report.failures), report.failures)
+        self.assertIn("must not carry expected.error", report.failures[0])
+        self.assertIn("expected.<name>.pixels.sha256", report.failures[0])
+
+    def test_unindexed_negative_case_still_passes(self):
+        case = self.tmp / "neg-plain"
+        case.mkdir()
+        (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "expected.error").write_text("PXL006\n", encoding="utf-8")
+        old = self.conformance.CONF
+        try:
+            self.conformance.CONF = self.tmp
+            self.assertEqual("negative", self.conformance.classify(case))
+        finally:
+            self.conformance.CONF = old
+        self.stub_run((3, "", "PXL006: nope\n"), (3, "", "PXL006: nope\n"))
+        report = self.conformance.Report()
+        self.conformance.check_case("stub", "base", case, "negative", report,
+                                    self.tmp / "work")
+        self.assertEqual([], report.failures)
+        self.assertEqual(1, report.ok)
+
+    def test_parallel_worker_output_paths_are_unique_across_batches(self):
+        corpus = self.make_corpus()
+        rgba = bytes(4 * 4 * 4)
+        png = minimal_png(4, 4, rgba)
+        digest = hashlib.sha256(rgba).hexdigest()
+        members = []
+        for batch in ("batch-a", "batch-b"):
+            case = corpus / "v1" / "cases" / batch / "members" / "overlay"
+            case.mkdir(parents=True)
+            (case / "expected.pxl").write_text('{"width": 4, "height": 4}',
+                                              encoding="utf-8")
+            (case / "expected.pixels.sha256").write_text(digest, encoding="utf-8")
+            members.append(case)
+        observed = []
+        old = self.conformance.CONF
+        old_run = self.conformance.run
+        def fake(binary, argv, workdir):
+            out = argv[argv.index("-o") + 1]
+            observed.append(out)
+            Path(out).write_bytes(png)
+            return 0, "", ""
+        try:
+            self.conformance.CONF = corpus
+            self.conformance.run = fake
+            work = self.tmp / "work"
+            work.mkdir()
+            report = self.conformance.Report()
+            for case in members:
+                self.conformance.check_case("stub", "v1", case, "compile", report, work)
+        finally:
+            self.conformance.run = old_run
+            self.conformance.CONF = old
+        self.assertEqual([], report.failures)
+        self.assertEqual(2, report.ok)
+        self.assertEqual(2, len(observed))
+        self.assertEqual(2, len(set(observed)), observed)
+
+    def test_expected_size_of_uses_own_suite_row_not_bare_name(self):
+        corpus = self.make_corpus()
+        (corpus / "CASES.tsv").write_text(
+            "case\tsize\nsame-name\t1x1\n", encoding="utf-8")
+        base = corpus / "cases" / "same-name"
+        base.mkdir(parents=True)
+        (base / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        v1 = corpus / "v1" / "cases" / "same-name"
+        v1.mkdir(parents=True)
+        rgba = bytes(4 * 4 * 4)
+        (v1 / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        (v1 / "expected.pixels.sha256").write_text(hashlib.sha256(rgba).hexdigest(),
+                                                   encoding="utf-8")
+        old = self.conformance.CONF
+        old_run = self.conformance.run
+        observed = []
+        png = minimal_png(4, 4, rgba)
+        def fake(binary, argv, workdir):
+            observed.append(argv[argv.index("-o") + 1])
+            Path(argv[argv.index("-o") + 1]).write_bytes(png)
+            return 0, "", ""
+        try:
+            self.conformance.CONF = corpus
+            self.assertEqual((1, 1), self.conformance.expected_size_of(base))
+            self.assertEqual((4, 4), self.conformance.expected_size_of(v1))
+            self.conformance.run = fake
+            report = self.conformance.Report()
+            work = self.tmp / "work"
+            work.mkdir()
+            self.conformance.check_case("stub", "v1", v1, "compile", report, work)
+        finally:
+            self.conformance.run = old_run
+            self.conformance.CONF = old
+        self.assertEqual(1, len(observed))
+        self.assertEqual([], report.failures, "v1 case must not borrow the base 1x1 size")
+        self.assertEqual(1, report.ok)
 
 class DeterminismGateGuardTest(unittest.TestCase):
     def setUp(self):
@@ -691,7 +847,84 @@ class DeterminismGateGuardTest(unittest.TestCase):
         finally:
             self.determinism.corpus.CONF = old
 
+    def test_parallel_stamps_are_unique_across_batches(self):
+        corpus = self.tmp / "corpus"
+        (corpus / "cases").mkdir(parents=True)
+        (corpus / "v1" / "cases").mkdir(parents=True)
+        seen = []
+        def fake(binary, args, cwd, extra_env=None):
+            out = args[args.index("-o") + 1]
+            seen.append(out)
+            Path(out).write_bytes(b"png")
+            return 0, b"", b""
+        old_conf = self.determinism.corpus.CONF
+        old_run = self.determinism.run
+        try:
+            self.determinism.corpus.CONF = corpus
+            self.determinism.run = fake
+            work = self.tmp / "work"
+            work.mkdir()
+            for batch in ("batch-a", "batch-b"):
+                case = corpus / "v1" / "cases" / batch / "members" / "overlay"
+                case.mkdir(parents=True)
+                (case / "expected.pxl").write_text("{}", encoding="utf-8")
+                compared, was_skipped, failures = self.determinism.check_case(
+                    "stub", "v1", case, "compile", work)
+                self.assertEqual(1, compared)
+                self.assertFalse(was_skipped)
+                self.assertEqual([], failures)
+        finally:
+            self.determinism.run = old_run
+            self.determinism.corpus.CONF = old_conf
+        self.assertEqual(4, len(seen), seen)
+        self.assertEqual(2, len(set(seen)), seen)
+        self.assertEqual(1, len(set(seen[:2])), "both runs of one target share its path")
+        self.assertNotEqual(seen[0], seen[2], "two batches must not share the same stamp")
 
+    def test_batch_parent_with_document_is_not_compared(self):
+        corpus = self.tmp / "corpus"
+        (corpus / "cases").mkdir(parents=True)
+        (corpus / "v1" / "cases").mkdir(parents=True)
+        parent = corpus / "v1" / "cases" / "batch-own-doc"
+        member = parent / "members" / "m1"
+        member.mkdir(parents=True)
+        (parent / "manifest.tsv").write_text(
+            "member\tinput\tencoding\tcolors\nm1\tsample\tchar\t1\n", encoding="utf-8")
+        (parent / "entry.pxl").write_text("{}", encoding="utf-8")
+        (parent / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (member / "expected.pxl").write_text("{}", encoding="utf-8")
+        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        work = self.tmp / "work"
+        work.mkdir()
+        seen = []
+        def fake(binary, args, cwd, extra_env=None):
+            seen.append((args[1], args[args.index("-o") + 1]))
+            Path(args[args.index("-o") + 1]).write_bytes(b"png")
+            return 0, b"", b""
+        old_conf = self.determinism.corpus.CONF
+        old_run = self.determinism.run
+        argv = sys.argv
+        out = io.StringIO()
+        try:
+            self.determinism.corpus.CONF = corpus
+            self.determinism.run = fake
+            compared, was_skipped, failures = self.determinism.check_case(
+                "stub", "v1", parent, "batch", work)
+            self.assertEqual((0, True, []), (compared, was_skipped, failures))
+            self.assertEqual([], seen)
+            sys.argv = ["determinism.py", "--binary", str(self.tmp / "no-such-binary"),
+                        "--conformance-dir", str(corpus), "--work-dir", str(work)]
+            with contextlib.redirect_stdout(out):
+                code = self.determinism.main()
+        finally:
+            sys.argv = argv
+            self.determinism.run = old_run
+            self.determinism.corpus.CONF = old_conf
+        self.assertEqual(0, code, out.getvalue())
+        self.assertIn("targets 1, skipped 1, nondeterministic 0", out.getvalue())
+        self.assertEqual(2, len(seen), seen)
+        self.assertEqual(["expected.pxl", "expected.pxl"],
+                         [doc for doc, _path in seen])
 
 class DeterminismOnlyFilterTest(unittest.TestCase):
     def setUp(self):
@@ -838,6 +1071,94 @@ class DifferentialOnlyFilterTest(unittest.TestCase):
             self.assertIn("--deps", args, args)
             self.assertEqual("-", args[args.index("--deps") + 1], args)
 
+    def test_pixels_output_paths_are_unique_across_batches(self):
+        (self.tmp / "cases").mkdir(parents=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True)
+        png = minimal_png(1, 1, bytes(4))
+        for batch in ("batch-a", "batch-b"):
+            batch_dir = self.tmp / "v1" / "cases" / batch
+            member = batch_dir / "members" / "overlay"
+            member.mkdir(parents=True)
+            (batch_dir / "manifest.tsv").write_text(
+                "member\tinput\tencoding\tcolors\noverlay\tsample\tchar\t1\n",
+                encoding="utf-8")
+            (member / "expected.pxl").write_text("{}", encoding="utf-8")
+        self.corpus.CONF = self.tmp
+        observed = []
+        def fake(command, args, cwd):
+            if args and args[0] == "compile":
+                out = args[args.index("-o") + 1]
+                observed.append(out)
+                Path(out).write_bytes(png)
+            return 0, b"", b""
+        self.differential.run = fake
+        argv = sys.argv
+        out = io.StringIO()
+        try:
+            sys.argv = ["differential.py", "--cpp", "fake-cpp", "--java", "fake-java",
+                        "--pixels", "--work-dir", str(self.tmp / "work")]
+            with contextlib.redirect_stdout(out):
+                code = self.differential.main()
+        finally:
+            sys.argv = argv
+        self.assertEqual(0, code, out.getvalue())
+        self.assertIn("compared 2, mismatches 0", out.getvalue())
+        self.assertIn("pixels compared 2, mismatches 0", out.getvalue())
+        self.assertEqual(4, len(observed), observed)
+        self.assertEqual(4, len(set(observed)), observed)
+
+    def test_batch_parent_with_document_is_skipped(self):
+        (self.tmp / "cases").mkdir(parents=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True)
+        batch = self.tmp / "v1" / "cases" / "batch-own-doc"
+        member = batch / "members" / "m1"
+        member.mkdir(parents=True)
+        (batch / "manifest.tsv").write_text(
+            "member\tinput\tencoding\tcolors\nm1\tsample\tchar\t1\n", encoding="utf-8")
+        (batch / "entry.pxl").write_text("{}", encoding="utf-8")
+        (member / "expected.pxl").write_text("{}", encoding="utf-8")
+        self.corpus.CONF = self.tmp
+        calls = []
+        def fake(command, args, cwd):
+            calls.append(list(args))
+            return 0, b"", b""
+        self.differential.run = fake
+        argv = sys.argv
+        out = io.StringIO()
+        try:
+            sys.argv = ["differential.py", "--cpp", "fake-cpp", "--java", "fake-java"]
+            with contextlib.redirect_stdout(out):
+                code = self.differential.main()
+        finally:
+            sys.argv = argv
+        self.assertEqual(0, code, out.getvalue())
+        self.assertIn("compared 1, mismatches 0", out.getvalue())
+        self.assertEqual(2, len(calls), calls)
+        self.assertTrue(all(args[1] == "expected.pxl" for args in calls), calls)
+
+    def test_invalid_bindings_is_reported_mismatch_not_crash(self):
+        (self.tmp / "cases").mkdir(parents=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True)
+        case = self.tmp / "v1" / "cases" / "bad-bindings"
+        case.mkdir(parents=True)
+        (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "bindings.json").write_text('{"targets": []}', encoding="utf-8")
+        self.corpus.CONF = self.tmp
+        calls = []
+        self.differential.run = lambda command, args, cwd: (
+            calls.append(list(args)), (0, b"", b""))[1]
+        argv = sys.argv
+        out = io.StringIO()
+        try:
+            sys.argv = ["differential.py", "--cpp", "fake-cpp", "--java", "fake-java"]
+            with contextlib.redirect_stdout(out):
+                code = self.differential.main()
+        finally:
+            sys.argv = argv
+        self.assertEqual(1, code, out.getvalue())
+        self.assertEqual([], calls)
+        self.assertIn("MISMATCH v1/bad-bindings", out.getvalue())
+        self.assertIn("compared 0, mismatches 1", out.getvalue())
 
 class DefaultBinaryPathTest(unittest.TestCase):
     def setUp(self):

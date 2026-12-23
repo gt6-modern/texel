@@ -72,6 +72,10 @@ def observe(binary, case_dir, argv, out_path, extra_env):
 
 
 def check_case(binary, suite, case_dir, mode, tmpdir):
+    if mode == "batch":
+        # A batch parent is metadata only (conformance validates its manifest); it is never
+        # a compile target even when a stray entry.pxl sits beside manifest.tsv.
+        return 0, True, []
     # 工作目录必须绝对化：子进程以 cwd=case_dir 启动，相对路径会被解释成用例目录下的同名路径，
     # 而父进程却在运行器目录里找产物——两次都「没有产物」会被当成确定性通过。
     tmpdir = Path(tmpdir).resolve()
@@ -92,7 +96,7 @@ def check_case(binary, suite, case_dir, mode, tmpdir):
         label = suite + "/" + case_dir.name
         if target is not None:
             label += "#" + target
-        stamp = case_dir.name + "-" + str(target)
+        stamp = corpus.case_identity(suite, case_dir) + "-" + str(target)
         argv = ["compile", document, "--asset-root", str(case_dir),
                 "-o", str(Path(tmpdir) / (stamp + ".png"))] + corpus.bind_args(values)
         if deps.exists():

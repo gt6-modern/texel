@@ -151,31 +151,31 @@ def _writer_layout_problem(data, width, height):
     return None
 
 
-def expected_size(case_name):
-    """(width, height) from the conformance index, when an index carries one.
+def expected_size_of(case_dir):
+    """(width, height) for one case directory, from its own suite's index row or its document.
 
     Contract 1 says equivalence is **dimensions and** row-major RGBA8. The pixel digest alone
     cannot see a transposed image: 4x2 and 2x4 have the same byte count, so a wrong shape with
     the right bytes would still match the digest.
 
-    There is more than one index: CASES.tsv holds the base suite and v1/CASES.tsv holds v1 (whose
-    rows carry no size column at all - the size lives in the case entry document there). Every
-    index that mentions this case is consulted, so a positive case never silently skips the size
-    assertion just because it lives outside the base suite.
+    The index is consulted by the case's path relative to its own suite's cases root, never by
+    bare basename: a v1 case named like a base case must not borrow the base row. The v1 index
+    carries no size column at all (the size lives in the entry document there), so those cases
+    fall back to `_size_from_document`.
     """
-    for index in (CONF / "CASES.tsv", CONF / "v1" / "CASES.tsv"):
-        found = _size_from_index(index, case_name)
-        if found is not None:
-            return found
-    return None
+    row = _case_index_row(case_dir)
+    if row is not None:
+        match = _re.fullmatch(r"(\d+)x(\d+)", row.get("size") or "")
+        if match:
+            return (int(match.group(1)), int(match.group(2)))
+    return _size_from_document(case_dir)
 
 
 def _size_from_document(case_dir):
     """宽高从入口文档里读（v1/CASES.tsv 没有 size 列，尺寸就写在文档自身）。
 
-    v1 索引的列里根本没有 size，于是 `_size_from_index` 恒返回 None，形状断言对**每一个**
-    v1 正例都被静默跳过。像素摘要看不见转置：4x2 与 2x4 字节数相同，RGBA 字节序列一致时
-    摘要仍然匹配。"""
+    索引行里没有 size 列时，形状断言对**每一个** v1 正例都会被静默跳过：像素摘要看不见
+    转置，4x2 与 2x4 字节数相同，RGBA 字节序列一致时摘要仍然匹配。"""
     document = document_of(case_dir)
     if document is None:
         return None
@@ -215,24 +215,36 @@ def _integral_dimension(value):
     return None
 
 
-def _size_from_index(index, case_name):
-    if not index.exists():
-        return None
-    rows = index.read_text(encoding="utf-8").splitlines()
-    if not rows:
-        return None
-    header = rows[0].split("	")
-    if "case" not in header or "size" not in header:
-        return None
-    case_at = header.index("case")
-    size_at = header.index("size")
-    for row in rows[1:]:
-        cells = row.split("	")
-        if len(cells) <= max(case_at, size_at) or cells[case_at] != case_name:
+def _case_index_row(case_dir):
+    """The corpus index row for this case directory as header -> cell, or None when unindexed.
+
+    The base suite index is CONF/CASES.tsv (case paths relative to CONF/cases); the v1 index
+    is CONF/v1/CASES.tsv (relative to CONF/v1/cases). A missing index, missing row, or
+    missing `case` column is not an enforcement error; it just means no row is known.
+    """
+    case_dir = Path(case_dir)
+    for cases_root, index in ((CONF / "cases", CONF / "CASES.tsv"),
+                              (CONF / "v1" / "cases", CONF / "v1" / "CASES.tsv")):
+        try:
+            relative = case_dir.resolve().relative_to(cases_root.resolve()).as_posix()
+        except ValueError:
             continue
-        match = _re.fullmatch(r"(\d+)x(\d+)", cells[size_at])
-        if match:
-            return (int(match.group(1)), int(match.group(2)))
+        try:
+            rows = index.read_text(encoding="utf-8-sig").splitlines()
+        except OSError:
+            return None
+        if not rows:
+            return None
+        header = rows[0].split("	")
+        if "case" not in header:
+            return None
+        case_at = header.index("case")
+        for row in rows[1:]:
+            cells = row.split("	")
+            if len(cells) <= case_at:
+                continue
+            if cells[case_at] == relative:
+                return {name: cells[at] for at, name in enumerate(header) if at < len(cells)}
         return None
     return None
 
@@ -295,38 +307,9 @@ TARGET_NAME_PATTERN = _re.compile(r"^[a-z][a-z0-9_-]*$")
 
 
 def _case_index_form(case_dir):
-    """The corpus index `form` column for this case directory, or None when not indexed.
-
-    The base suite index is CONF/CASES.tsv (case paths relative to CONF/cases); the v1 index
-    is CONF/v1/CASES.tsv (relative to CONF/v1/cases). A missing index, missing row, or
-    missing column is not an enforcement error; it just means no form is known.
-    """
-    case_dir = Path(case_dir)
-    for cases_root, index in ((CONF / "cases", CONF / "CASES.tsv"),
-                              (CONF / "v1" / "cases", CONF / "v1" / "CASES.tsv")):
-        try:
-            relative = case_dir.resolve().relative_to(cases_root.resolve()).as_posix()
-        except ValueError:
-            continue
-        try:
-            rows = index.read_text(encoding="utf-8-sig").splitlines()
-        except OSError:
-            return None
-        if not rows:
-            return None
-        header = rows[0].split("\t")
-        if "case" not in header or "form" not in header:
-            return None
-        case_at = header.index("case")
-        form_at = header.index("form")
-        for row in rows[1:]:
-            cells = row.split("\t")
-            if len(cells) <= max(case_at, form_at):
-                continue
-            if cells[case_at] == relative:
-                return cells[form_at]
-        return None
-    return None
+    """The corpus index `form` column for this case directory, or None when not indexed."""
+    row = _case_index_row(case_dir)
+    return row.get("form") if row is not None else None
 
 CODE_PATTERN = _re.compile(r"PXL\d{3}")
 
@@ -360,6 +343,11 @@ def classify(case_dir):
     names = {path.name for path in case_dir.iterdir() if path.is_file()}
     has_error = "expected.error" in names
     has_pixels = bool(pixel_oracle_names(names))
+    if _case_index_form(case_dir) == "bindings":
+        # §13.3.3: an indexed form=bindings case is a positive multi-target case. expected.error
+        # inside one is invalid (check_case rejects it), never a negative-test oracle: letting
+        # expected.error win here bypassed every per-target pixel oracle.
+        return "compile"
     if document is not None and has_error:
         return "negative"
     if document is not None:
@@ -383,6 +371,21 @@ def classify(case_dir):
     if has_error or has_pixels or "bindings.json" in names or "expected.dependencies.tsv" in names:
         return "missing-source"
     return "importer"
+
+
+def case_identity(suite, case_dir):
+    """A corpus-wide unique stem for one case directory, safe as a worker output filename.
+
+    Work paths used the bare basename, so two batches with members/<same-name> (or a base and a
+    v1 case sharing a name) wrote the same output files under --jobs and clobbered each other.
+    The path relative to the suite's cases root distinguishes them.
+    """
+    base = CONF / "cases" if suite == "base" else CONF / "v1" / "cases"
+    try:
+        rel = Path(case_dir).resolve().relative_to(base.resolve()).as_posix()
+    except ValueError:
+        rel = Path(case_dir).name
+    return suite + "-" + rel.replace("/", "__")
 
 
 def cases(suites):
@@ -588,7 +591,8 @@ def check_png_case(binary, suite, case_dir, report, tmpdir):
         return
     # 必须绝对化：同一个相对路径既做 cwd 又做 --asset-root，子进程切到该目录后会把资产根
     # 解析成「目录/目录」，resolver 拒绝它，这类用例就被报成 CLI001 的假失败。
-    work = (Path(tmpdir) / ("png-" + suite + "-" + case_dir.name)).resolve()
+    identity = case_identity(suite, case_dir)
+    work = (Path(tmpdir) / ("png-" + identity)).resolve()
     if work.exists():
         shutil.rmtree(str(work), ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
@@ -606,8 +610,8 @@ def check_png_case(binary, suite, case_dir, report, tmpdir):
     if not check_detail(report, name, err, case_dir / "expected.error"):
         return
     # §13.2c 的第二个条件：失败时不得留下任何输出文件。用独立路径跑 compile 验证。
-    out_png = (Path(tmpdir) / ("png-" + suite + "-" + case_dir.name + "-neg.png")).resolve()
-    out_deps = out_png.with_suffix(".tsv")
+    out_png = (Path(tmpdir) / ("png-" + identity + "-neg.png")).resolve()
+    out_deps = (Path(tmpdir) / ("png-" + identity + "-neg.tsv")).resolve()
     out_png.unlink(missing_ok=True)
     out_deps.unlink(missing_ok=True)
     ccode, _, cerr = run(binary, ["compile", "entry.pxl", "--asset-root", str(work),
@@ -672,8 +676,9 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
             # 规范 §13.2c：负例通过还要求**未产出任何输出文件**。只跑 check 看不到这一点——
             # 编译器哪怕先写出 PNG 再返回预期错误码，check 也照样通过。用独立输出路径跑一次
             # compile，失败后确认 PNG 与清单都没有出现。
-            out_png = Path(tmpdir) / (suite + "-" + case_dir.name + "-" + str(target) + "-neg.png")
-            out_deps = Path(tmpdir) / (suite + "-" + case_dir.name + "-" + str(target) + "-neg.tsv")
+            stem = case_identity(suite, case_dir) + "-" + str(target)
+            out_png = Path(tmpdir) / (stem + "-neg.png")
+            out_deps = Path(tmpdir) / (stem + "-neg.tsv")
             out_png.unlink(missing_ok=True)
             out_deps.unlink(missing_ok=True)
             carb = ["compile", document, "--asset-root", root, "-o", str(out_png),
@@ -701,6 +706,12 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
         # source document means the corpus copy is incomplete, never an importer-only skip.
         report.fail(name, "no source document " + entry)
         return
+    if _case_index_form(case_dir) == "bindings" and (case_dir / "expected.error").exists():
+        # §13.3.3: form=bindings is a positive multi-target case; expected.error is not an
+        # oracle it may carry, and letting it pick the negative branch bypassed every digest.
+        report.fail(name, "form=bindings case must not carry expected.error; every target"
+                    " needs expected.<name>.pixels.sha256")
+        return
     deps = case_dir / "expected.dependencies.tsv"
     for target, values in targets_of(case_dir):
         label = name if target is None else name + "#" + target
@@ -711,9 +722,10 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
             # 不完整，不是「平台不支持的用例」。静默跳过会让不完整的副本悄悄丢失覆盖。
             report.fail(label, "no " + digest.name)
             return
-        out_png = Path(tmpdir) / (suite + "-" + case_dir.name + "-" + str(target) + ".png")
+        stem = case_identity(suite, case_dir) + "-" + str(target)
+        out_png = Path(tmpdir) / (stem + ".png")
         argv = ["compile", entry, "--asset-root", root, "-o", str(out_png)] + bind_args(values)
-        deps_out = Path(tmpdir) / (suite + "-" + case_dir.name + "-" + str(target) + ".deps.tsv")
+        deps_out = Path(tmpdir) / (stem + ".deps.tsv")
         out_png.unlink(missing_ok=True)
         deps_out.unlink(missing_ok=True)
         if deps.exists():
@@ -732,10 +744,8 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
         if problem is not None:
             report.fail(label, problem)
             return
-        size = expected_size(case_dir.name)
-        # v1 索引没有 size 列：回落到入口文档自己的 width/height，别让形状断言静默跳过。
-        if size is None:
-            size = _size_from_document(case_dir)
+        # 本套件自身的索引行（v1 无 size 列）或入口文档的 width/height；不按裸文件名跨套件借行。
+        size = expected_size_of(case_dir)
         if size is None:
             report.fail(label, "cannot determine expected size for " + str(entry))
             return
