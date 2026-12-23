@@ -106,7 +106,14 @@ def main():
             continue
         for target, values in targets:
             label = suite + "/" + case_dir.name + ("" if target is None else "#" + target)
-            common = ["--asset-root", str(work)] + corpus.bind_args(values)
+            try:
+                bound = corpus.bind_args(values)
+            except (OSError, ValueError) as error:
+                mismatches.append((label,
+                                   (2, b"", str(error).encode("utf-8")),
+                                   (2, b"", b"invalid bindings")))
+                continue
+            common = ["--asset-root", str(work)] + bound
             # --deps - 让两个 CLI 都把依赖清单写到 stdout：清单格式也是契约的一部分，
             # 不传的话 stdout 恒为空，下面的 stdout 比对对清单什么都没看到。
             ours = run(command_of(args.cpp), ["check", document, "--deps", "-"] + common, work)
@@ -120,7 +127,7 @@ def main():
             if args.pixels:
                 observed = []
                 for tag, command in (("cpp", command_of(args.cpp)), ("java", java_command)):
-                    out_png = work_root / (corpus.case_identity(suite, case_dir) + "-" + str(target) + "-" + tag + ".png")
+                    out_png = work_root / (corpus.worker_stem(suite, case_dir, target) + "-" + tag + ".png")
                     if out_png.exists():
                         out_png.unlink()
                     argv = ["compile", document, "--asset-root", str(work), "-o", str(out_png),

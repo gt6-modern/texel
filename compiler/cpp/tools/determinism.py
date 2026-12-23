@@ -96,9 +96,13 @@ def check_case(binary, suite, case_dir, mode, tmpdir):
         label = suite + "/" + case_dir.name
         if target is not None:
             label += "#" + target
-        stamp = corpus.case_identity(suite, case_dir) + "-" + str(target)
+        try:
+            bound = corpus.bind_args(values)
+        except (OSError, ValueError) as error:
+            return 0, False, [(label, "invalid bindings: " + str(error), "")]
+        stamp = corpus.worker_stem(suite, case_dir, target)
         argv = ["compile", document, "--asset-root", str(case_dir),
-                "-o", str(Path(tmpdir) / (stamp + ".png"))] + corpus.bind_args(values)
+                "-o", str(Path(tmpdir) / (stamp + ".png"))] + bound
         if deps.exists():
             argv += ["--deps", str(Path(tmpdir) / (stamp + ".deps.tsv"))]
         first = observe(binary, case_dir, argv, Path(tmpdir) / (stamp + ".png"), None)
@@ -112,6 +116,12 @@ def check_case(binary, suite, case_dir, mode, tmpdir):
             or (second[0] == 0 and second[4] == "<missing>"))
         if first != second:
             failures.append((label, first, second))
+        elif first[0] not in (0, 2, 3) or second[0] not in (0, 2, 3):
+            # Repeated infrastructure failure is not determinism: exit 4 is host I/O
+            # (CLI001/CLI003), anything outside 0/2/3 is a crash. Identical failures
+            # must still fail the gate instead of counting as a stable target.
+            failures.append((label + " (infrastructure failure exit " + str(first[0])
+                             + "/" + str(second[0]) + ")", first, second))
         elif missing_output:
             failures.append((label + " (exit 0 without output)", first, second))
         elif missing_manifest:

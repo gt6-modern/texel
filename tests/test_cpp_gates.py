@@ -784,6 +784,234 @@ class ConformanceGateGuardTest(unittest.TestCase):
         self.assertEqual(2, len(observed))
         self.assertEqual(2, len(set(observed)), observed)
 
+    def test_indexed_bindings_dir_with_manifest_is_compile_and_fails_main(self):
+        # A form=bindings row makes the directory a single compile case even when a
+        # sibling manifest.tsv is present: the batch branch must not swallow it and its
+        # members must not be enumerated as standalone cases.
+        corpus = self.make_corpus()
+        (corpus / "v1" / "CASES.tsv").write_text(
+            "case\tform\nmasked\tbindings\n", encoding="utf-8")
+        case = corpus / "v1" / "cases" / "masked"
+        case.mkdir(parents=True)
+        (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "bindings.json").write_text(json.dumps({"targets": [
+            {"name": "copper", "bindings": {}},
+            {"name": "iron", "bindings": {}}]}), encoding="utf-8")
+        (case / "expected.error").write_text("PXL012\n", encoding="utf-8")
+        (case / "manifest.tsv").write_text(
+            "member\tinput\tencoding\tcolors\nok\tsample\tchar\t1\n", encoding="utf-8")
+        member = case / "members" / "ok"
+        member.mkdir(parents=True)
+        (member / "entry.pxl").write_text("{}", encoding="utf-8")
+        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        old = self.conformance.CONF
+        try:
+            self.conformance.CONF = corpus
+            enumerated = [(path.relative_to(corpus / "v1" / "cases").as_posix(), mode)
+                          for _suite, path, mode in self.conformance.cases(["v1"])]
+        finally:
+            self.conformance.CONF = old
+        self.assertEqual([("masked", "compile")], enumerated)
+        code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
+        self.assertEqual(1, code)
+        self.assertIn("FAIL v1/masked", out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+
+    def test_indexed_bindings_dir_with_only_error_detail_is_enumerated_and_fails(self):
+        corpus = self.make_corpus()
+        (corpus / "v1" / "CASES.tsv").write_text(
+            "case\tform\nbindings-detail\tbindings\n", encoding="utf-8")
+        case = corpus / "v1" / "cases" / "bindings-detail"
+        case.mkdir(parents=True)
+        (case / "expected.error_detail").write_text("bad signature\n", encoding="utf-8")
+        old = self.conformance.CONF
+        try:
+            self.conformance.CONF = corpus
+            enumerated = [(path.name, mode)
+                          for _suite, path, mode in self.conformance.cases(["v1"])]
+        finally:
+            self.conformance.CONF = old
+        self.assertEqual([("bindings-detail", "compile")], enumerated)
+        code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
+        self.assertEqual(1, code)
+        self.assertIn("FAIL v1/bindings-detail", out)
+        self.assertIn("no source document entry.pxl", out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+
+    def test_indexed_bindings_dir_with_manifest_and_oracles_fails(self):
+        corpus = self.make_corpus()
+        (corpus / "v1" / "CASES.tsv").write_text(
+            "case\tform\nmasked-oracles\tbindings\n", encoding="utf-8")
+        case = corpus / "v1" / "cases" / "masked-oracles"
+        case.mkdir(parents=True)
+        (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "bindings.json").write_text(json.dumps({"targets": [
+            {"name": "copper", "bindings": {}},
+            {"name": "iron", "bindings": {}}]}), encoding="utf-8")
+        for target in ("copper", "iron"):
+            (case / ("expected." + target + ".pixels.sha256")).write_text(
+                "0" * 64, encoding="utf-8")
+        (case / "manifest.tsv").write_text(
+            "member\tinput\tencoding\tcolors\nok\tsample\tchar\t1\n", encoding="utf-8")
+        code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
+        self.assertEqual(1, code)
+        self.assertIn("FAIL v1/masked-oracles", out)
+        self.assertIn("must not carry batch manifest.tsv", out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+
+    def test_worker_stem_distinguishes_hyphenated_case_and_target_collisions(self):
+        corpus = self.make_corpus()
+        rgba = bytes(4 * 4 * 4)
+        png = minimal_png(4, 4, rgba)
+        digest = hashlib.sha256(rgba).hexdigest()
+        cases = []
+        for case_name, target in (("foo", "dark-iron"), ("foo-dark", "iron")):
+            case = corpus / "v1" / "cases" / case_name
+            case.mkdir(parents=True)
+            (case / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+            (case / "bindings.json").write_text(json.dumps({"targets": [
+                {"name": target, "bindings": {}}]}), encoding="utf-8")
+            (case / ("expected." + target + ".pixels.sha256")).write_text(
+                digest, encoding="utf-8")
+            cases.append((case_name, target, case))
+        old_conf = self.conformance.CONF
+        old_run = self.conformance.run
+        observed = []
+        def fake(binary, argv, workdir):
+            out = argv[argv.index("-o") + 1]
+            observed.append(out)
+            Path(out).write_bytes(png)
+            return 0, "", ""
+        try:
+            self.conformance.CONF = corpus
+            self.conformance.run = fake
+            first = self.conformance.worker_stem("v1", cases[0][2], cases[0][1])
+            second = self.conformance.worker_stem("v1", cases[1][2], cases[1][1])
+            self.assertNotEqual(first, second)
+            report = self.conformance.Report()
+            work = self.tmp / "work"
+            work.mkdir()
+            for _name, _target, case in cases:
+                self.conformance.check_case("stub", "v1", case, "compile", report, work)
+        finally:
+            self.conformance.run = old_run
+            self.conformance.CONF = old_conf
+        self.assertEqual([], report.failures)
+        self.assertEqual(2, report.ok)
+        self.assertEqual(2, len(observed))
+        self.assertEqual(2, len(set(observed)), observed)
+
+    def test_worker_stem_is_bounded_for_long_names(self):
+        corpus = self.make_corpus()
+        rgba = bytes(4 * 4 * 4)
+        png = minimal_png(4, 4, rgba)
+        digest = hashlib.sha256(rgba).hexdigest()
+        long_case = "c" * 120
+        long_target = "t" * 131
+        case = corpus / "v1" / "cases" / long_case
+        case.mkdir(parents=True)
+        (case / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        (case / "bindings.json").write_text(json.dumps({"targets": [
+            {"name": long_target, "bindings": {}}]}), encoding="utf-8")
+        (case / ("expected." + long_target + ".pixels.sha256")).write_text(
+            digest, encoding="utf-8")
+        percent_case = "abc%" * 43
+        case2 = corpus / "v1" / "cases" / percent_case
+        case2.mkdir(parents=True)
+        (case2 / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        (case2 / "expected.pixels.sha256").write_text(digest, encoding="utf-8")
+        old_conf = self.conformance.CONF
+        old_run = self.conformance.run
+        observed = []
+        def fake(binary, argv, workdir):
+            out = argv[argv.index("-o") + 1]
+            observed.append(out)
+            Path(out).write_bytes(png)
+            return 0, "", ""
+        try:
+            self.conformance.CONF = corpus
+            self.conformance.run = fake
+            self.assertLessEqual(
+                len(self.conformance.worker_stem("v1", case, long_target)), 97)
+            self.assertLessEqual(
+                len(self.conformance.worker_stem("v1", case2, None)), 97)
+            report = self.conformance.Report()
+            work = self.tmp / "work"
+            work.mkdir()
+            self.conformance.check_case("stub", "v1", case, "compile", report, work)
+            self.conformance.check_case("stub", "v1", case2, "compile", report, work)
+        finally:
+            self.conformance.run = old_run
+            self.conformance.CONF = old_conf
+        self.assertEqual([], report.failures)
+        self.assertEqual(2, report.ok)
+        self.assertEqual(2, len(observed))
+        self.assertEqual(2, len(set(observed)), observed)
+
+    def test_v1_descriptive_size_column_does_not_override_document(self):
+        corpus = self.make_corpus()
+        (corpus / "v1" / "CASES.tsv").write_text(
+            "case\tform\tsize\nsingle-fill-4x4\tsingle\t2x8\n", encoding="utf-8")
+        v1 = corpus / "v1" / "cases" / "single-fill-4x4"
+        v1.mkdir(parents=True)
+        (v1 / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        (v1 / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (corpus / "CASES.tsv").write_text(
+            "case\tsize\nbase-4x4\t1x1\n", encoding="utf-8")
+        base = corpus / "cases" / "base-4x4"
+        base.mkdir(parents=True)
+        (base / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        old = self.conformance.CONF
+        try:
+            self.conformance.CONF = corpus
+            self.assertEqual((4, 4), self.conformance.expected_size_of(v1))
+            self.assertEqual((1, 1), self.conformance.expected_size_of(base))
+        finally:
+            self.conformance.CONF = old
+
+    def test_non_object_bindings_json_raises_value_error_and_fails_main(self):
+        case = self.tmp / "list-bindings"
+        case.mkdir()
+        (case / "bindings.json").write_text("[]", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.conformance.targets_of(case)
+        corpus = self.make_corpus()
+        main_case = corpus / "v1" / "cases" / "list-bindings"
+        main_case.mkdir(parents=True)
+        (main_case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (main_case / "bindings.json").write_text("[]", encoding="utf-8")
+        (main_case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
+        self.assertEqual(1, code)
+        self.assertIn("FAIL v1/list-bindings", out)
+        self.assertIn("bindings.json is not an object", out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+
+    def test_invalid_binding_value_raises_value_error_for_targets_and_main(self):
+        with self.assertRaises(ValueError):
+            self.conformance.binding_text([])
+        corpus = self.make_corpus()
+        case = corpus / "v1" / "cases" / "bad-binding-value"
+        case.mkdir(parents=True)
+        (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "bindings.json").write_text(json.dumps({"targets": [
+            {"name": "a", "bindings": {"x": []}}]}), encoding="utf-8")
+        (case / "expected.a.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        old = self.conformance.CONF
+        try:
+            self.conformance.CONF = corpus
+            targets = self.conformance.targets_of(case)
+            self.assertEqual([("a", {"x": []})], targets)
+            with self.assertRaises(ValueError):
+                self.conformance.bind_args(targets[0][1])
+        finally:
+            self.conformance.CONF = old
+        code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
+        self.assertEqual(1, code)
+        self.assertIn("FAIL v1/bad-binding-value", out)
+        self.assertIn("unsupported binding value", out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+
 class DeterminismGateGuardTest(unittest.TestCase):
     def setUp(self):
         self.determinism = load("determinism")
@@ -968,6 +1196,181 @@ class DeterminismGateGuardTest(unittest.TestCase):
         self.assertEqual(2, len(seen), seen)
         self.assertEqual(["expected.pxl", "expected.pxl"],
                          [doc for doc, _path in seen])
+
+    def test_repeated_exit_four_is_infrastructure_failure(self):
+        corpus = self.tmp / "corpus"
+        (corpus / "cases").mkdir(parents=True)
+        (corpus / "v1" / "cases").mkdir(parents=True)
+        case = corpus / "v1" / "cases" / "io-broken"
+        case.mkdir(parents=True)
+        (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        old_conf = self.determinism.corpus.CONF
+        old_run = self.determinism.run
+        def fake(binary, args, cwd, extra_env=None):
+            return 4, b"", b"CLI003: cannot write output\n"
+        try:
+            self.determinism.corpus.CONF = corpus
+            self.determinism.run = fake
+            compared, was_skipped, failures = self.determinism.check_case(
+                "stub", "v1", case, "compile", self.tmp / "work")
+            self.assertEqual(1, compared)
+            self.assertFalse(was_skipped)
+            self.assertEqual(1, len(failures), failures)
+            self.assertIn("infrastructure failure exit 4/4", failures[0][0])
+            argv = sys.argv
+            out = io.StringIO()
+            try:
+                sys.argv = ["determinism.py", "--binary",
+                            str(corpus / "no-such-binary"),
+                            "--conformance-dir", str(corpus),
+                            "--work-dir", str(self.tmp / "work")]
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    code = self.determinism.main()
+            finally:
+                sys.argv = argv
+        finally:
+            self.determinism.run = old_run
+            self.determinism.corpus.CONF = old_conf
+        self.assertEqual(1, code)
+        self.assertIn("targets 1, skipped 0, nondeterministic 1", out.getvalue())
+
+    def test_malformed_bindings_and_binding_values_are_reported_not_raised(self):
+        corpus = self.tmp / "corpus"
+        (corpus / "cases").mkdir(parents=True)
+        (corpus / "v1" / "cases").mkdir(parents=True)
+        bad_json = corpus / "v1" / "cases" / "bad-json"
+        bad_json.mkdir(parents=True)
+        (bad_json / "entry.pxl").write_text("{}", encoding="utf-8")
+        (bad_json / "bindings.json").write_text("[]", encoding="utf-8")
+        bad_value = corpus / "v1" / "cases" / "bad-value"
+        bad_value.mkdir(parents=True)
+        (bad_value / "entry.pxl").write_text("{}", encoding="utf-8")
+        (bad_value / "bindings.json").write_text(json.dumps({"targets": [
+            {"name": "a", "bindings": {"x": []}}]}), encoding="utf-8")
+        old_conf = self.determinism.corpus.CONF
+        old_run = self.determinism.run
+        calls = []
+        self.determinism.run = lambda binary, args, cwd, extra_env=None: (
+            calls.append(args), (0, b"", b""))[1]
+        try:
+            self.determinism.corpus.CONF = corpus
+            compared, was_skipped, failures = self.determinism.check_case(
+                "stub", "v1", bad_json, "compile", self.tmp / "work")
+            self.assertEqual((0, False), (compared, was_skipped))
+            self.assertEqual(1, len(failures), failures)
+            self.assertEqual("v1/bad-json", failures[0][0])
+            self.assertIn("invalid bindings", failures[0][1])
+            self.assertIn("bindings.json is not an object", failures[0][1])
+            compared, was_skipped, failures = self.determinism.check_case(
+                "stub", "v1", bad_value, "compile", self.tmp / "work")
+            self.assertEqual((0, False), (compared, was_skipped))
+            self.assertEqual(1, len(failures), failures)
+            self.assertEqual("v1/bad-value#a", failures[0][0])
+            self.assertIn("invalid bindings", failures[0][1])
+            self.assertIn("unsupported binding value", failures[0][1])
+            self.assertEqual([], calls)
+            argv = sys.argv
+            out = io.StringIO()
+            try:
+                sys.argv = ["determinism.py", "--binary",
+                            str(corpus / "no-such-binary"),
+                            "--conformance-dir", str(corpus),
+                            "--work-dir", str(self.tmp / "work")]
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    code = self.determinism.main()
+            finally:
+                sys.argv = argv
+        finally:
+            self.determinism.run = old_run
+            self.determinism.corpus.CONF = old_conf
+        self.assertEqual(1, code)
+        self.assertIn("targets 0, skipped 0, nondeterministic 2", out.getvalue())
+        self.assertIn("v1/bad-json", out.getvalue())
+        self.assertIn("invalid bindings", out.getvalue())
+
+    def test_hyphen_collision_stamps_are_distinct(self):
+        corpus = self.tmp / "corpus"
+        (corpus / "cases").mkdir(parents=True)
+        (corpus / "v1" / "cases").mkdir(parents=True)
+        cases = []
+        for case_name, target in (("foo", "dark-iron"), ("foo-dark", "iron")):
+            case = corpus / "v1" / "cases" / case_name
+            case.mkdir(parents=True)
+            (case / "entry.pxl").write_text("{}", encoding="utf-8")
+            (case / "bindings.json").write_text(json.dumps({"targets": [
+                {"name": target, "bindings": {}}]}), encoding="utf-8")
+            (case / ("expected." + target + ".pixels.sha256")).write_text(
+                "0" * 64, encoding="utf-8")
+            cases.append(case)
+        observed = []
+        png = minimal_png(4, 4, bytes(4 * 4 * 4))
+        def fake(binary, args, cwd, extra_env=None):
+            out = args[args.index("-o") + 1]
+            observed.append(out)
+            Path(out).write_bytes(png)
+            return 0, b"", b""
+        old_conf = self.determinism.corpus.CONF
+        old_run = self.determinism.run
+        try:
+            self.determinism.corpus.CONF = corpus
+            self.determinism.run = fake
+            work = self.tmp / "work"
+            work.mkdir()
+            for case in cases:
+                compared, was_skipped, failures = self.determinism.check_case(
+                    "stub", "v1", case, "compile", work)
+                self.assertEqual((1, False, []), (compared, was_skipped, failures))
+        finally:
+            self.determinism.run = old_run
+            self.determinism.corpus.CONF = old_conf
+        self.assertEqual(4, len(observed), observed)
+        self.assertEqual(observed[0], observed[1])
+        self.assertEqual(observed[2], observed[3])
+        self.assertNotEqual(observed[0], observed[2],
+                            "foo/dark-iron and foo-dark/iron must not share a stamp")
+
+    def test_long_case_and_target_stamps_stay_bounded(self):
+        corpus = self.tmp / "corpus"
+        (corpus / "cases").mkdir(parents=True)
+        (corpus / "v1" / "cases").mkdir(parents=True)
+        long_target = "t" * 131
+        long_case = corpus / "v1" / "cases" / ("c" * 120)
+        long_case.mkdir(parents=True)
+        (long_case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (long_case / "bindings.json").write_text(json.dumps({"targets": [
+            {"name": long_target, "bindings": {}}]}), encoding="utf-8")
+        (long_case / "expected.dependencies.tsv").write_text(
+            "entry\tpxl\tentry.pxl\n", encoding="utf-8")
+        percent_case = corpus / "v1" / "cases" / ("abc%" * 43)
+        percent_case.mkdir(parents=True)
+        (percent_case / "entry.pxl").write_text("{}", encoding="utf-8")
+        observed = []
+        png = minimal_png(4, 4, bytes(4 * 4 * 4))
+        def fake(binary, args, cwd, extra_env=None):
+            out = args[args.index("-o") + 1]
+            observed.append(out)
+            Path(out).write_bytes(png)
+            if "--deps" in args:
+                Path(args[args.index("--deps") + 1]).write_bytes(b"entry\tpxl\tentry.pxl\n")
+            return 0, b"", b""
+        old_conf = self.determinism.corpus.CONF
+        old_run = self.determinism.run
+        try:
+            self.determinism.corpus.CONF = corpus
+            self.determinism.run = fake
+            work = self.tmp / "work"
+            work.mkdir()
+            for case in (long_case, percent_case):
+                compared, was_skipped, failures = self.determinism.check_case(
+                    "stub", "v1", case, "compile", work)
+                self.assertEqual((1, False, []), (compared, was_skipped, failures))
+        finally:
+            self.determinism.run = old_run
+            self.determinism.corpus.CONF = old_conf
+        self.assertEqual(4, len(observed), observed)
+        for path in observed:
+            self.assertLessEqual(len(Path(path).name), 110, path)
 
 class DeterminismOnlyFilterTest(unittest.TestCase):
     def setUp(self):
@@ -1202,6 +1605,44 @@ class DifferentialOnlyFilterTest(unittest.TestCase):
         self.assertEqual([], calls)
         self.assertIn("MISMATCH v1/bad-bindings", out.getvalue())
         self.assertIn("compared 0, mismatches 1", out.getvalue())
+
+    def test_malformed_bindings_report_mismatch_and_valid_case_is_compared(self):
+        (self.tmp / "cases").mkdir(parents=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True)
+        bad_json = self.tmp / "v1" / "cases" / "aaa-bad-json"
+        bad_json.mkdir(parents=True)
+        (bad_json / "entry.pxl").write_text("{}", encoding="utf-8")
+        (bad_json / "bindings.json").write_text("[]", encoding="utf-8")
+        bad_value = self.tmp / "v1" / "cases" / "aab-bad-value"
+        bad_value.mkdir(parents=True)
+        (bad_value / "entry.pxl").write_text("{}", encoding="utf-8")
+        (bad_value / "bindings.json").write_text(json.dumps({"targets": [
+            {"name": "a", "bindings": {"x": []}}]}), encoding="utf-8")
+        good = self.tmp / "v1" / "cases" / "zzz-good"
+        good.mkdir(parents=True)
+        (good / "entry.pxl").write_text("{}", encoding="utf-8")
+        self.corpus.CONF = self.tmp
+        calls = []
+        def fake(command, args, cwd):
+            calls.append(list(args))
+            return 0, b"same", b""
+        self.differential.run = fake
+        argv = sys.argv
+        out = io.StringIO()
+        try:
+            sys.argv = ["differential.py", "--cpp", "fake-cpp", "--java", "fake-java"]
+            with contextlib.redirect_stdout(out):
+                code = self.differential.main()
+        finally:
+            sys.argv = argv
+        self.assertEqual(1, code, out.getvalue())
+        self.assertIn("MISMATCH v1/aaa-bad-json", out.getvalue())
+        self.assertIn("bindings.json is not an object", out.getvalue())
+        self.assertIn("MISMATCH v1/aab-bad-value#a", out.getvalue())
+        self.assertIn("unsupported binding value", out.getvalue())
+        self.assertIn("compared 1, mismatches 2", out.getvalue())
+        self.assertEqual(2, len(calls), calls)
+        self.assertTrue(all("entry.pxl" in args for args in calls), calls)
 
 class DefaultBinaryPathTest(unittest.TestCase):
     def setUp(self):

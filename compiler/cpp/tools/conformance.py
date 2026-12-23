@@ -40,7 +40,7 @@ def read_text(path):
 def expected_code(path):
     text = read_text(path)
     if not text:
-        raise SystemExit("empty expected.error: " + str(path))
+        raise ValueError("empty expected.error: " + str(path))
     return text.split()[0]
 
 
@@ -78,7 +78,7 @@ def binding_text(value):
         return value
     if isinstance(value, int):
         return str(value)
-    raise SystemExit("unsupported binding value: " + repr(value))
+    raise ValueError("unsupported binding value: " + repr(value))
 
 
 def bind_args(bindings):
@@ -163,11 +163,21 @@ def expected_size_of(case_dir):
     carries no size column at all (the size lives in the entry document there), so those cases
     fall back to `_size_from_document`.
     """
-    row = _case_index_row(case_dir)
-    if row is not None:
-        match = _re.fullmatch(r"(\d+)x(\d+)", row.get("size") or "")
-        if match:
-            return (int(match.group(1)), int(match.group(2)))
+    case_dir = Path(case_dir)
+    # Spec Extension §13.3.5: the v1 index's authoritative columns are only
+    # case/form/defect/expected/notes. Any extra column there (including a descriptive
+    # `size`) is not binding and must never override the entry document's dimensions.
+    try:
+        case_dir.resolve().relative_to((CONF / "v1" / "cases").resolve())
+        in_v1 = True
+    except ValueError:
+        in_v1 = False
+    if not in_v1:
+        row = _case_index_row(case_dir)
+        if row is not None:
+            match = _re.fullmatch(r"(\d+)x(\d+)", row.get("size") or "")
+            if match:
+                return (int(match.group(1)), int(match.group(2)))
     return _size_from_document(case_dir)
 
 
@@ -266,7 +276,7 @@ def targets_of(case_dir):
         return [(None, {})]
     loaded = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(loaded, dict):
-        raise SystemExit("bindings.json is not an object: " + str(path))
+        raise ValueError("bindings.json is not an object: " + str(path))
     if "targets" in loaded:
         targets = loaded["targets"]
         if not isinstance(targets, list) or not targets:
@@ -405,6 +415,20 @@ def case_identity(suite, case_dir):
     return suite + "-" + _escape_identity(rel)
 
 
+def worker_stem(suite, case_dir, target):
+    """Bounded, collision-free worker filename stem for one (suite, case, target).
+
+    The old ident + '-' + target concatenation collided when names contained hyphens
+    (case foo target dark-iron vs case foo-dark target iron) and exceeded the 255-char
+    component limit for long names. The hash covers the full identity tuple, so distinct
+    tuples never share a stem; the readable prefix is capped so the whole stem is <= 97.
+    """
+    ident = case_identity(suite, case_dir)
+    key = ident + "\x00" + ("" if target is None else str(target))
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    return ident[:80] + "-" + digest
+
+
 def cases(suites):
     """Every directory carrying a compile target, nested batch members included.
 
@@ -425,6 +449,13 @@ def cases(suites):
 
         def visit(case_dir):
             names = {path.name for path in case_dir.iterdir() if path.is_file()}
+            # §13.3.3 / §13.3.5: an index row declaring form=bindings makes the directory a
+            # positive multi-target compile case even when a manifest.tsv or a stray
+            # expected.error / detail-only file is present; never let the batch branch or
+            # the artifact filter classify it as metadata-only or drop it.
+            if _case_index_form(case_dir) == "bindings":
+                out.append((suite, case_dir, classify(case_dir)))
+                return
             if "manifest.tsv" in names:
                 # 批父目录只登记为 batch，不额外按自身产物分类，也不把父目录当普通容器。
                 out.append((suite, case_dir, "batch"))
@@ -608,8 +639,8 @@ def check_png_case(binary, suite, case_dir, report, tmpdir):
         return
     # 必须绝对化：同一个相对路径既做 cwd 又做 --asset-root，子进程切到该目录后会把资产根
     # 解析成「目录/目录」，resolver 拒绝它，这类用例就被报成 CLI001 的假失败。
-    identity = case_identity(suite, case_dir)
-    work = (Path(tmpdir) / ("png-" + identity)).resolve()
+    base = "png-" + worker_stem(suite, case_dir, None)
+    work = (Path(tmpdir) / base).resolve()
     if work.exists():
         shutil.rmtree(str(work), ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
@@ -627,8 +658,8 @@ def check_png_case(binary, suite, case_dir, report, tmpdir):
     if not check_detail(report, name, err, case_dir / "expected.error"):
         return
     # §13.2c 的第二个条件：失败时不得留下任何输出文件。用独立路径跑 compile 验证。
-    out_png = (Path(tmpdir) / ("png-" + identity + "-neg.png")).resolve()
-    out_deps = (Path(tmpdir) / ("png-" + identity + "-neg.tsv")).resolve()
+    out_png = (Path(tmpdir) / (base + "-neg.png")).resolve()
+    out_deps = (Path(tmpdir) / (base + "-neg.tsv")).resolve()
     out_png.unlink(missing_ok=True)
     out_deps.unlink(missing_ok=True)
     ccode, _, cerr = run(binary, ["compile", "entry.pxl", "--asset-root", str(work),
@@ -693,7 +724,7 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
             # 规范 §13.2c：负例通过还要求**未产出任何输出文件**。只跑 check 看不到这一点——
             # 编译器哪怕先写出 PNG 再返回预期错误码，check 也照样通过。用独立输出路径跑一次
             # compile，失败后确认 PNG 与清单都没有出现。
-            stem = case_identity(suite, case_dir) + "-" + str(target)
+            stem = worker_stem(suite, case_dir, target)
             out_png = Path(tmpdir) / (stem + "-neg.png")
             out_deps = Path(tmpdir) / (stem + "-neg.tsv")
             out_png.unlink(missing_ok=True)
@@ -723,11 +754,18 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
         # source document means the corpus copy is incomplete, never an importer-only skip.
         report.fail(name, "no source document " + entry)
         return
-    if _case_index_form(case_dir) == "bindings" and (case_dir / "expected.error").exists():
+    form = _case_index_form(case_dir)
+    if form == "bindings" and (case_dir / "expected.error").exists():
         # §13.3.3: form=bindings is a positive multi-target case; expected.error is not an
         # oracle it may carry, and letting it pick the negative branch bypassed every digest.
         report.fail(name, "form=bindings case must not carry expected.error; every target"
                     " needs expected.<name>.pixels.sha256")
+        return
+    if form == "bindings" and (case_dir / "manifest.tsv").exists():
+        # Contradictory batch metadata: a form=bindings row is a single compile case, not a
+        # batch parent; accepting manifest.tsv here let a bad bindings dir masquerade as
+        # metadata-only while its members were never gated.
+        report.fail(name, "form=bindings case must not carry batch manifest.tsv")
         return
     deps = case_dir / "expected.dependencies.tsv"
     for target, values in targets_of(case_dir):
@@ -739,7 +777,7 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
             # 不完整，不是「平台不支持的用例」。静默跳过会让不完整的副本悄悄丢失覆盖。
             report.fail(label, "no " + digest.name)
             return
-        stem = case_identity(suite, case_dir) + "-" + str(target)
+        stem = worker_stem(suite, case_dir, target)
         out_png = Path(tmpdir) / (stem + ".png")
         argv = ["compile", entry, "--asset-root", root, "-o", str(out_png)] + bind_args(values)
         deps_out = Path(tmpdir) / (stem + ".deps.tsv")
