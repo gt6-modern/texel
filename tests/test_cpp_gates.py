@@ -741,6 +741,49 @@ class ConformanceGateGuardTest(unittest.TestCase):
         self.assertEqual([], report.failures, "v1 case must not borrow the base 1x1 size")
         self.assertEqual(1, report.ok)
 
+    def test_case_identity_distinguishes_nested_path_from_flat_underscore_name(self):
+        corpus = self.make_corpus()
+        rgba = bytes(4 * 4 * 4)
+        png = minimal_png(4, 4, rgba)
+        digest = hashlib.sha256(rgba).hexdigest()
+        nested = corpus / "v1" / "cases" / "a" / "b"
+        flat = corpus / "v1" / "cases" / "a__b"
+        for case in (nested, flat):
+            case.mkdir(parents=True)
+            (case / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+            (case / "expected.pixels.sha256").write_text(digest, encoding="utf-8")
+        observed = []
+        old = self.conformance.CONF
+        old_run = self.conformance.run
+        def fake(binary, argv, workdir):
+            out = argv[argv.index("-o") + 1]
+            observed.append(out)
+            Path(out).write_bytes(png)
+            return 0, "", ""
+        try:
+            self.conformance.CONF = corpus
+            nested_id = self.conformance.case_identity("v1", nested)
+            flat_id = self.conformance.case_identity("v1", flat)
+            self.assertNotEqual(nested_id, flat_id,
+                                "nested a/b and flat a__b must not share a worker stem")
+            for stem in (nested_id, flat_id):
+                self.assertNotIn("/", stem)
+                self.assertNotIn("\\", stem)
+                self.assertNotIn(":", stem)
+            self.conformance.run = fake
+            work = self.tmp / "work"
+            work.mkdir()
+            report = self.conformance.Report()
+            for case in (nested, flat):
+                self.conformance.check_case("stub", "v1", case, "compile", report, work)
+        finally:
+            self.conformance.run = old_run
+            self.conformance.CONF = old
+        self.assertEqual([], report.failures)
+        self.assertEqual(2, report.ok)
+        self.assertEqual(2, len(observed))
+        self.assertEqual(2, len(set(observed)), observed)
+
 class DeterminismGateGuardTest(unittest.TestCase):
     def setUp(self):
         self.determinism = load("determinism")

@@ -373,19 +373,36 @@ def classify(case_dir):
     return "importer"
 
 
+def _escape_identity(rel):
+    """Injective filename escaping for a suite-relative POSIX path: % -> %25, / -> %2F.
+
+    Replacing '/' with '__' was ambiguous: nested 'a/b' and a top-level directory literally
+    named 'a__b' mapped to the same stem and collided under --jobs. Escaping '%' first makes the
+    mapping reversible, so distinct relative paths always give distinct stems on every platform
+    (the escapes use only characters that are valid in Windows and POSIX filenames).
+    """
+    return rel.replace("%", "%25").replace("/", "%2F")
+
+
 def case_identity(suite, case_dir):
     """A corpus-wide unique stem for one case directory, safe as a worker output filename.
 
     Work paths used the bare basename, so two batches with members/<same-name> (or a base and a
     v1 case sharing a name) wrote the same output files under --jobs and clobbered each other.
-    The path relative to the suite's cases root distinguishes them.
+    The path relative to the suite's cases root distinguishes them, escaped injectively so a
+    nested 'a/b' and a top-level 'a__b' cannot collide.
     """
     base = CONF / "cases" if suite == "base" else CONF / "v1" / "cases"
+    resolved = Path(case_dir).resolve()
     try:
-        rel = Path(case_dir).resolve().relative_to(base.resolve()).as_posix()
+        rel = resolved.relative_to(base.resolve()).as_posix()
     except ValueError:
-        rel = Path(case_dir).name
-    return suite + "-" + rel.replace("/", "__")
+        # Outside any corpus root: hash the full resolved path so two same-named scratch dirs
+        # in different parents stay distinct. The '%2F' prefix can never begin the relative
+        # branch, because an escaped relative path never starts with a bare '%2F'.
+        digest = hashlib.sha256(resolved.as_posix().encode("utf-8")).hexdigest()
+        return suite + "-%2F" + digest
+    return suite + "-" + _escape_identity(rel)
 
 
 def cases(suites):
