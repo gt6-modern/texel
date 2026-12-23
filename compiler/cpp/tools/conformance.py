@@ -335,6 +335,132 @@ CODE_PATTERN = _re.compile(r"PXL\d{3}")
 DOCUMENT_NAMES = ("entry.pxl", "expected.pxl", "input.pxl")
 
 
+def _v1_indexed_form(case_dir):
+    """The declared `form` for an indexed v1 case directory, else None.
+
+    Only directories under the current (v1) suite's cases root with an index row
+    whose `form` column is present count. Base rows and unindexed fixtures keep the
+    artifact-based fallback.
+    """
+    case_dir = Path(case_dir)
+    try:
+        case_dir.resolve().relative_to((CONF / "v1" / "cases").resolve())
+    except ValueError:
+        return None
+    return _case_index_form(case_dir)
+
+
+def _declares_members_asset(case_dir):
+    """True when expected.dependencies.tsv lists a dependency path under members/."""
+    path = Path(case_dir) / "expected.dependencies.tsv"
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        cells = [cell.strip() for cell in line.split("\t")]
+        if not cells or cells[0] == "entry":
+            continue
+        if any(cell.startswith("members/") for cell in cells):
+            return True
+    return False
+
+
+CURRENT_SUITE_FORMS = ("single", "graph", "bindings", "negative")
+EXPECTED_COLUMN_TOKENS = ("entry.pxl", "pixels", "dependencies", "error")
+
+
+def indexed_shape_problems(suite, case_dir):
+    """Shape problems for one indexed corpus row, or [] when the shape is valid.
+
+    Contract/Extension §13.3: `form` is the sole criterion for batch shape; the base
+    suite stops after rejecting stray batch metadata. Current-suite rows must carry
+    `entry.pxl` and, when the index has an `expected` column, the declared expected
+    files must match what the directory actually holds (§13.3.5).
+    """
+    case_dir = Path(case_dir)
+    row = _case_index_row(case_dir)
+    if row is None:
+        return []
+    form = row.get("form") or ""
+    problems = []
+    if (case_dir / "manifest.tsv").exists():
+        problems.append("form=" + form + " case must not carry batch manifest.tsv")
+    if (case_dir / "members").is_dir():
+        if suite == "base":
+            problems.append("form=" + form + " case must not carry batch members/")
+        elif form == "bindings" or not _declares_members_asset(case_dir):
+            problems.append("form=" + form + " case must not carry batch members/")
+    if suite == "base":
+        return problems
+    if form not in CURRENT_SUITE_FORMS:
+        problems.append("unsupported current-suite form: " + form)
+    if not (case_dir / "entry.pxl").is_file():
+        problems.append("form=" + form + " case has no entry.pxl"
+                        " (current-suite entry logical path is always entry.pxl)")
+    names = ({path.name for path in case_dir.iterdir() if path.is_file()}
+             if case_dir.is_dir() else set())
+    if "expected" in row:
+        cell = (row.get("expected") or "").strip()
+        if cell == "-":
+            notes = (row.get("notes") or "").strip()
+            if not notes.startswith("pending:"):
+                problems.append("pending case (expected '-') must have notes starting 'pending:'")
+            stale = sorted(name for name in names if name.startswith("expected."))
+            if stale:
+                problems.append("pending case must not carry expected.* files: "
+                                + ", ".join(stale))
+            return problems
+        tokens = [token.strip() for token in cell.split(",")]
+        declared = set(tokens)
+        for token in sorted(declared):
+            if token not in EXPECTED_COLUMN_TOKENS:
+                problems.append("index expected column has unknown token '" + token + "'")
+        repeats = sorted({token for token in tokens if tokens.count(token) > 1})
+        if repeats:
+            problems.append("index expected column repeats token(s): " + ",".join(repeats))
+        actual = set()
+        if (case_dir / "entry.pxl").is_file():
+            actual.add("entry.pxl")
+        if form != "bindings" and any(pixel_oracle_names(names)):
+            actual.add("pixels")
+        if (case_dir / "expected.dependencies.tsv").is_file():
+            actual.add("dependencies")
+        if (case_dir / "expected.error").is_file():
+            actual.add("error")
+        if declared != actual:
+            problems.append("index expected column declares [" + ",".join(sorted(declared))
+                            + "] but directory has [" + ",".join(sorted(actual)) + "]")
+        if form == "negative":
+            if "error" not in declared:
+                problems.append("form=negative requires expected column token 'error'")
+            if "pixels" in declared:
+                problems.append("form=negative must not declare 'pixels'")
+        elif form == "single":
+            if "pixels" not in declared:
+                problems.append("form=single requires expected column token 'pixels'")
+            for forbidden in ("error", "dependencies"):
+                if forbidden in declared:
+                    problems.append("form=single must not declare '" + forbidden + "'")
+        elif form == "graph":
+            for required in ("pixels", "dependencies"):
+                if required not in declared:
+                    problems.append("form=graph requires expected column token '"
+                                    + required + "'")
+            if "error" in declared:
+                problems.append("form=graph must not declare 'error'")
+        elif form == "bindings":
+            if declared != {"entry.pxl"}:
+                problems.append("form=bindings must declare exactly entry.pxl")
+    if form == "bindings" and (case_dir / "expected.pixels.sha256").exists():
+        problems.append("form=bindings case must not carry expected.pixels.sha256"
+                        " (targets use expected.<name>.pixels.sha256)")
+    if ((case_dir / "expected.error_detail").exists()
+            and not (case_dir / "expected.error").exists()):
+        problems.append("expected.error_detail present without expected.error")
+    return problems
+
+
 def document_of(case_dir):
     """The .pxl file this directory asks a compiler to read, if any.
 
@@ -344,6 +470,10 @@ def document_of(case_dir):
     two as documents silently drops 86 directories out of the gate — which is exactly the
     kind of omission a gate exists to prevent.
     """
+    if _v1_indexed_form(case_dir) is not None:
+        # Extension §13.3.1/§13.3.5: every current-suite indexed case reads entry.pxl;
+        # a renamed expected.pxl/input.pxl must not stand in for it.
+        return "entry.pxl"
     for name in DOCUMENT_NAMES:
         if (case_dir / name).exists():
             return name
@@ -358,15 +488,28 @@ def pixel_oracle_names(names):
 
 
 def classify(case_dir):
-    document = document_of(case_dir)
-    names = {path.name for path in case_dir.iterdir() if path.is_file()}
-    has_error = "expected.error" in names
-    has_pixels = bool(pixel_oracle_names(names))
-    if _case_index_form(case_dir) == "bindings":
+    form = _case_index_form(case_dir)
+    if form == "bindings":
         # §13.3.3: an indexed form=bindings case is a positive multi-target case. expected.error
         # inside one is invalid (check_case rejects it), never a negative-test oracle: letting
         # expected.error win here bypassed every per-target pixel oracle.
         return "compile"
+    v1_form = _v1_indexed_form(case_dir)
+    if v1_form is not None:
+        # §13.3.3/§13.3.5: the index `form` column, not artifact presence, decides what an
+        # indexed current-suite row means. A stray/missing oracle must fail the shape gate
+        # instead of silently turning a single into a png/decode/importer skip.
+        row = _case_index_row(case_dir) or {}
+        if ((row.get("expected") or "").strip() == "-"
+                and (row.get("notes") or "").strip().startswith("pending:")):
+            return "pending"
+        if v1_form == "negative":
+            return "negative"
+        return "compile"
+    document = document_of(case_dir)
+    names = {path.name for path in case_dir.iterdir() if path.is_file()}
+    has_error = "expected.error" in names
+    has_pixels = bool(pixel_oracle_names(names))
     if document is not None and has_error:
         return "negative"
     if document is not None:
@@ -469,7 +612,11 @@ def cases(suites):
             if members_root.is_dir() and not members_root.is_symlink():
                 for member in sorted(members_root.iterdir(), key=lambda p: p.name):
                     if member.is_dir() and not member.is_symlink():
-                        visit(member)
+                        # Every direct child of members/ is a member leaf: never rerun the
+                        # manifest/batch branch on it and never recurse into its own
+                        # subdirectories (they are assets, not cases). Nested batch metadata
+                        # is rejected by _batch_member_problem.
+                        out.append((suite, member, classify(member)))
 
         def visit(case_dir):
             names = {path.name for path in case_dir.iterdir() if path.is_file()}
@@ -546,6 +693,9 @@ def _batch_member_problem(member_dir, probe):
     """
     if not member_dir.is_dir():
         return "member directory does not exist"
+    if ((member_dir / "manifest.tsv").exists()
+            or (member_dir / "members").is_dir()):
+        return "batch member must not contain batch metadata (manifest.tsv or members/)"
     if document_of(member_dir) is not None:
         if (member_dir / "expected.error").exists():
             # Negative member: expected.error is its oracle.
@@ -734,28 +884,31 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
     name = suite + "/" + case_dir.name
     root = str(case_dir)
     form = _case_index_form(case_dir)
-    if form == "bindings":
-        # Extension §13.3.1: a form=bindings case's entry logical path is ALWAYS entry.pxl.
-        # document_of's fallback to expected.pxl/input.pxl would compile a renamed source and
-        # still pass while the real entry was gone.
+    shape = indexed_shape_problems(suite, case_dir)
+    if shape:
+        # §13.3 / Extension §13.3.5: indexed non-batch shape and index/artifact agreement
+        # are checked before any compile/negative/PNG work.
+        report.fail(name, "; ".join(shape))
+        return
+    if mode == "pending":
+        report.skip(name, "pending case (not counted as pass)")
+        return
+    if form == "bindings" or _v1_indexed_form(case_dir) is not None:
+        # Extension §13.3.1: an indexed current-suite case's entry logical path is ALWAYS
+        # entry.pxl; document_of's fallback to expected.pxl/input.pxl would compile a renamed
+        # source and still pass while the real entry was gone.
         document = "entry.pxl"
     else:
         document = document_of(case_dir) or ("expected.pxl" if mode == "single" else "entry.pxl")
-    if form is not None and form != "batch" and mode != "batch":
-        # §13.3: a form=single row must have neither manifest.tsv nor members/. An indexed
-        # non-batch row is never a batch parent; accepting either let a bad single dir
-        # masquerade as metadata-only while its real oracle was never checked.
-        if (case_dir / "manifest.tsv").exists():
-            report.fail(name, "form=" + form + " case must not carry batch manifest.tsv")
-            return
-        if (case_dir / "members").is_dir():
-            report.fail(name, "form=" + form + " case must not carry batch members/")
-            return
     if mode == "negative":
-        want = expected_code(case_dir / "expected.error")
-        if want is None:
-            report.skip(name, "no expected.error code")
+        if not (case_dir / "expected.error").is_file():
+            # A declared negative whose error oracle is gone is a broken copy, not a skip.
+            if mode == "negative" or _v1_indexed_form(case_dir) is not None:
+                report.fail(name, "no expected.error")
+            else:
+                report.skip(name, "no expected.error code")
             return
+        want = expected_code(case_dir / "expected.error")
         for target, values in targets_of(case_dir):
             label = name if target is None else name + "#" + target
             argv = ["check", document, "--asset-root", root] + bind_args(values)
@@ -859,6 +1012,21 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
                          str(size[0]) + "x" + str(size[1]))
             return
         got = hashlib.sha256(rgba).hexdigest()
+        if ((case_dir / "input.png").is_file()
+                and not (case_dir / "expected.error").exists()):
+            # Core §13.2a clauses 3 and 5: an accepted input.png is the round-trip reference,
+            # so the rendered output must match the decoded input dimensions and RGBA bytes.
+            try:
+                in_w, in_h, in_rgba = png_ref.decode_rgba8((case_dir / "input.png").read_bytes())
+            except (png_ref.PngRefError, OSError) as error:
+                report.fail(label, "reference cannot decode input.png: " + str(error))
+                return
+            in_sha = hashlib.sha256(in_rgba).hexdigest()
+            if (width, height) != (in_w, in_h) or got != in_sha:
+                report.fail(label, "round-trip mismatch: rendered " + str(width) + "x"
+                            + str(height) + " " + got[:16] + " vs input.png "
+                            + str(in_w) + "x" + str(in_h) + " " + in_sha[:16])
+                return
         if got != want:
             report.fail(label, "pixels " + got[:16] + " != " + want[:16])
             return
@@ -919,12 +1087,7 @@ def main():
 
     probe = str(Path(args.binary).with_name("png_probe.exe" if os.name == "nt" else "png_probe"))
     report = Report()
-    runnable = []
-    for suite, case_dir, mode in selected:
-        if mode == "importer":
-            report.skip(suite + "/" + case_dir.name, "importer-side case")
-            continue
-        runnable.append((suite, case_dir, mode))
+    runnable = list(selected)
 
     # 输出目录不用 tempfile：Windows 上 mkdtemp 建出的目录带**受保护**的 DACL（不继承父目录），
     # 子进程写它就 EACCES——本仓库在 Windows 上实测过，CLI 会报 CLI003 而不是跑出结果。
@@ -969,6 +1132,19 @@ def main():
                             local.fail(name, "unrunnable batch member(s): " + "; ".join(problems))
                         else:
                             local.metadata_pass()
+                    return local
+                shape = indexed_shape_problems(suite, case_dir)
+                if shape:
+                    # §13.3 / Extension §13.3.5: indexed non-batch shape and
+                    # expected-column agreement run before decode/PNG/importer dispatch,
+                    # so no mode branch can skip them.
+                    local.fail(name, "; ".join(shape))
+                    return local
+                if mode == "pending":
+                    local.skip(name, "pending case (not counted as pass)")
+                    return local
+                if mode == "importer":
+                    local.skip(name, "importer-side case")
                     return local
                 if not (case_dir / "expected.error").exists() and (case_dir / "input.png").is_file():
                     if not check_png_decode(probe, case_dir, name, local):

@@ -12,11 +12,14 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
   hand-written. It exists so an Unreal or Unity build machine needs neither a JVM nor a Python
   interpreter: the CLI serves each engine's pre-build step and the library serves in-process
   callers through the C ABI. Two gates back it: `compiler/cpp/tools/conformance.py` classifies
-  every corpus directory by its artifacts and index `form` — compile targets, negative cases,
-  PNG-importer negatives (executed against a synthetic asset document, not skipped), batch
-  parents whose manifests are validated, and the few importer-only directories skipped
-  explicitly; only directories holding an `expected.*` oracle or an `expected.error` count as
-  targets, which is what keeps a silently un-run case from reading as a pass — and
+  every corpus directory by its artifacts and index `form`. Compile and negative cases are
+  validated against their declared oracles (the index `expected` column for current-suite
+  cases); PNG-importer negatives run through a synthetic asset document except
+  `neg-png-bad-signature`, which runs against `png_probe` directly; standalone accepted-input
+  decode directories compare `png_probe` against the reference decoder without an `expected.*`
+  file; batch manifests are validated; and importer-only directories are skipped explicitly.
+  Every indexed case is checked whether the directory's artifacts match what the index claims,
+  which is what keeps a silently un-run case from reading as a pass — and
   `compiler/cpp/tools/determinism.py` proves two runs of every compile target (each bindings
   target with its own bindings) produce byte-identical output. `AGENTS.md` contract 7 now
   covers C++ as well.

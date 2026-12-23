@@ -159,7 +159,9 @@ class ConformanceGateGuardTest(unittest.TestCase):
         self.assertEqual(1, code)
         self.assertIn("no compile target", out)
         self.assertIn("ghost", out)
-        self.assertIn("passed 0, skipped 0, failed 1", out)
+        # Every direct member is now enumerated as a leaf by classify(), so the empty
+        # member is an importer-side SKIP in addition to the metadata failure.
+        self.assertIn("passed 0, skipped 1, failed 1", out)
 
     def test_batch_member_missing_oracle_is_failure(self):
         corpus = self.make_corpus()
@@ -537,7 +539,8 @@ class ConformanceGateGuardTest(unittest.TestCase):
         case.mkdir(parents=True)
         (case / "entry.pxl").write_text("{}", encoding="utf-8")
         (case / "bindings.json").write_text('{"base_color": "B87333FF"}', encoding="utf-8")
-        (case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        # form=bindings may carry only named target oracles: a default expected.pixels.sha256
+        # is itself a shape violation and would fail before targets_of reports the flat object.
         code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
         self.assertEqual(1, code)
         self.assertIn("FAIL v1/bindings-flat", out)
@@ -835,7 +838,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
         self.assertEqual(1, code)
         self.assertIn("FAIL v1/bindings-detail", out)
-        self.assertIn("no source document entry.pxl", out)
+        self.assertIn("form=bindings case has no entry.pxl", out)
         self.assertIn("passed 0, skipped 0, failed 1", out)
 
     def test_indexed_bindings_dir_with_manifest_and_oracles_fails(self):
@@ -1849,7 +1852,8 @@ class RoundTwelveConformanceTest(unittest.TestCase):
         self.stub_png_run(minimal_png(4, 4, rgba), calls)
         code, out, _ = self.run_conformance("--binary", "stub")
         self.assertEqual(1, code, out)
-        self.assertIn("FAIL v1/bindings-renamed: no source document entry.pxl", out)
+        self.assertIn("FAIL v1/bindings-renamed: form=bindings case has no entry.pxl",
+                      out)
         self.assertIn("passed 0, skipped 0, failed 1", out)
         self.assertEqual([], calls)
         # With entry.pxl present both targets compile and pass.
@@ -2117,6 +2121,534 @@ class RoundTwelveDifferentialTest(unittest.TestCase):
         self.assertIn("binding contains NUL", out)
         self.assertIn("compared 1, mismatches 1", out)
         self.assertEqual(2, len(calls), calls)
+
+
+def _png_chunk(name, payload):
+    return (struct.pack(">I", len(payload)) + name + payload
+            + struct.pack(">I", zlib.crc32(name + payload) & 0xffffffff))
+
+
+def _garbage_idat_png():
+    signature = b"\x89PNG\r\n\x1a\n"
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
+    return (signature + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", b"garbage")
+            + _png_chunk(b"IEND", b""))
+
+
+class RoundThirteenConformanceTest(unittest.TestCase):
+    """Round-13 findings: indexed shape/expected-column validation runs before any mode
+    dispatch, v1 entry documents are entry.pxl, pending rows are skipped, nested batch
+    members are leaf inputs, png_ref exceptions are normalized, round-trip input.png is
+    compared to rendered output, and CHANGELOG coverage wording is checked implicitly."""
+
+    V1_HEADER = "case\tform\tdefect\texpected\tnotes\tcovers"
+
+    def setUp(self):
+        self.conformance = load("conformance")
+        spec = importlib.util.spec_from_file_location(
+            "texel_spec_png_ref_ds13",
+            str(ROOT / "spec" / "conformance" / "tools" / "png_ref.py"))
+        self.png_ref = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.png_ref)
+        shutil.rmtree(str(WORK), ignore_errors=True)
+        self.tmp = WORK / "round13" / str(os.getpid())
+        self.tmp.mkdir(parents=True)
+        self.conformance.CONF = self.tmp
+
+    def tearDown(self):
+        shutil.rmtree(str(self.tmp), ignore_errors=True)
+        shutil.rmtree(str(WORK), ignore_errors=True)
+
+    def make_corpus(self):
+        (self.tmp / "cases").mkdir(parents=True, exist_ok=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True, exist_ok=True)
+
+    def write_index(self, suite, header, rows):
+        target = (self.tmp / "CASES.tsv" if suite == "base"
+                  else self.tmp / "v1" / "CASES.tsv")
+        target.write_text(header + "\n" + "".join(row + "\n" for row in rows),
+                          encoding="utf-8")
+
+    def v1_row(self, name, form, expected="-", notes="-"):
+        return "\t".join([name, form, "-", expected, notes, "-"])
+
+    def write_case(self, suite, name, files):
+        base = (self.tmp / "cases" if suite == "base"
+                else self.tmp / "v1" / "cases") / name
+        base.mkdir(parents=True, exist_ok=True)
+        for fname, data in files.items():
+            path = base / fname
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(data, bytes):
+                path.write_bytes(data)
+            else:
+                path.write_text(data, encoding="utf-8")
+        return base
+
+    def run_main(self, *extra):
+        argv = sys.argv
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            sys.argv = ["conformance.py", "--conformance-dir", str(self.tmp),
+                        "--work-dir", str(self.tmp / "work"), "--binary", "stub"] + list(extra)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = self.conformance.main()
+        finally:
+            sys.argv = argv
+        return code, out.getvalue(), err.getvalue()
+
+    def test_indexed_base_png_case_with_stray_manifest_fails_before_dispatch(self):
+        self.make_corpus()
+        self.write_index("base", "case\tform", ["neg-png-crc\tsingle"])
+        self.write_case("base", "neg-png-crc", {
+            "input.png": b"not a png",
+            "expected.error": "PXL006\n",
+            "manifest.tsv": "member\tinput\tencoding\tcolors\nalpha\tsample\tchar\t1\n",
+        })
+        calls = []
+
+        def fake(binary, argv, workdir):
+            calls.append(list(argv))
+            return 3, "", "PXL006: nope\n"
+
+        self.conformance.run = fake
+        code, out, _err = self.run_main()
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL base/neg-png-crc: form=single case must not carry batch manifest.tsv",
+                      out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+        self.assertEqual([], calls, "shape check must fail before png dispatch")
+
+    def test_indexed_base_importer_and_decode_with_stray_members_fail_before_skip(self):
+        self.make_corpus()
+        self.write_index("base", "case\tform", ["imp\tsingle", "dec\tsingle"])
+        self.write_case("base", "imp", {
+            "input.png": b"not a png",
+            "expected.error": "PXL999\n",
+            "members/alpha/entry.pxl": "{}",
+        })
+        self.write_case("base", "dec", {
+            "input.png": minimal_png(1, 1, bytes(4)),
+            "members/alpha/entry.pxl": "{}",
+        })
+        calls = []
+
+        def fake(binary, argv, workdir):
+            calls.append(list(argv))
+            return 3, "", "PXL006: nope\n"
+
+        self.conformance.run = fake
+        code, out, _err = self.run_main()
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL base/imp: form=single case must not carry batch members/", out)
+        self.assertIn("FAIL base/dec: form=single case must not carry batch members/", out)
+        self.assertIn("passed 0, skipped 0, failed 2", out)
+        self.assertEqual([], calls)
+
+    def test_indexed_v1_renamed_entry_document_fails_for_single_graph_negative(self):
+        self.make_corpus()
+        self.write_index("v1", "case\tform", [
+            "v1-single\tsingle", "v1-graph\tgraph", "v1-neg\tnegative",
+            "v1-input-only\tsingle",
+        ])
+        self.write_case("v1", "v1-single", {
+            "expected.pxl": '{"width": 4, "height": 4}',
+            "expected.pixels.sha256": "0" * 64,
+        })
+        self.write_case("v1", "v1-graph", {
+            "expected.pxl": '{"width": 4, "height": 4}',
+            "expected.pixels.sha256": "0" * 64,
+            "expected.dependencies.tsv": "entry\tpxl\tentry.pxl\t" + "0" * 64 + "\n",
+        })
+        self.write_case("v1", "v1-neg", {
+            "expected.pxl": '{"width": 4, "height": 4}',
+            "expected.error": "PXL006\n",
+        })
+        self.write_case("v1", "v1-input-only", {
+            "input.pxl": '{"width": 4, "height": 4}',
+            "expected.pixels.sha256": "0" * 64,
+        })
+        calls = []
+
+        def fake(binary, argv, workdir):
+            calls.append(list(argv))
+            return 0, "", ""
+
+        self.conformance.run = fake
+        code, out, _err = self.run_main()
+        self.assertEqual(1, code, out)
+        for name, form in (("v1-single", "single"), ("v1-graph", "graph"),
+                           ("v1-neg", "negative"), ("v1-input-only", "single")):
+            self.assertIn("FAIL v1/" + name + ": form=" + form
+                          + " case has no entry.pxl (current-suite entry logical path is always entry.pxl)",
+                          out)
+        self.assertIn("passed 0, skipped 0, failed 4", out)
+        self.assertEqual([], calls)
+
+    def test_indexed_v1_expected_column_must_match_directory_artifacts(self):
+        self.make_corpus()
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("single-extra", "single", "entry.pxl,pixels"),
+            self.v1_row("neg-missing", "negative", "entry.pxl,error"),
+            self.v1_row("graph-nodeps", "graph", "entry.pxl,pixels,dependencies"),
+            self.v1_row("single-gone", "single", "entry.pxl,pixels"),
+            self.v1_row("single-detail", "single", "entry.pxl,pixels"),
+        ])
+        self.write_case("v1", "single-extra", {
+            "entry.pxl": "{}",
+            "expected.pixels.sha256": "0" * 64,
+            "expected.error": "PXL012\n",
+        })
+        self.write_case("v1", "neg-missing", {"entry.pxl": "{}"})
+        self.write_case("v1", "graph-nodeps", {
+            "entry.pxl": "{}", "expected.pixels.sha256": "0" * 64,
+        })
+        self.write_case("v1", "single-gone", {"notes.md": "gone\n"})
+        self.write_case("v1", "single-detail", {
+            "entry.pxl": "{}",
+            "expected.pixels.sha256": "0" * 64,
+            "expected.error_detail": "bad\n",
+        })
+        calls = []
+
+        def fake(binary, argv, workdir):
+            calls.append(list(argv))
+            return 0, "", ""
+
+        self.conformance.run = fake
+        code, out, _err = self.run_main()
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/single-extra: index expected column declares [entry.pxl,pixels]"
+                      " but directory has [entry.pxl,error,pixels]", out)
+        self.assertIn("FAIL v1/neg-missing: index expected column declares [entry.pxl,error]"
+                      " but directory has [entry.pxl]", out)
+        self.assertIn("FAIL v1/graph-nodeps: index expected column declares"
+                      " [dependencies,entry.pxl,pixels] but directory has [entry.pxl,pixels]",
+                      out)
+        self.assertIn("FAIL v1/single-gone:", out)
+        self.assertIn("has no entry.pxl", out)
+        self.assertIn("but directory has []", out)
+        self.assertIn("FAIL v1/single-detail: expected.error_detail present without expected.error",
+                      out)
+        self.assertIn("passed 0, skipped 0, failed 5", out)
+        self.assertEqual([], calls)
+
+    def test_valid_indexed_v1_single_graph_negative_bindings_pass(self):
+        self.make_corpus()
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        png = minimal_png(4, 4, rgba)
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("single-ok", "single", "entry.pxl,pixels"),
+            self.v1_row("graph-ok", "graph", "entry.pxl,pixels,dependencies"),
+            self.v1_row("neg-ok", "negative", "entry.pxl,error"),
+            self.v1_row("bind-ok", "bindings", "entry.pxl"),
+        ])
+        dep_text = "entry\tpxl\tentry.pxl\t" + "0" * 64 + "\n"
+        files_by_case = {
+            "single-ok": {
+                "entry.pxl": '{"width": 4, "height": 4}',
+                "expected.pixels.sha256": digest,
+            },
+            "graph-ok": {
+                "entry.pxl": '{"width": 4, "height": 4}',
+                "expected.pixels.sha256": digest,
+                "expected.dependencies.tsv": dep_text,
+            },
+            "neg-ok": {
+                "entry.pxl": '{"width": 4, "height": 4}',
+                "expected.error": "PXL006\n",
+            },
+            "bind-ok": {
+                "entry.pxl": '{"width": 4, "height": 4}',
+                "bindings.json": json.dumps({"targets": [
+                    {"name": "copper", "bindings": {}},
+                    {"name": "iron", "bindings": {}}]}),
+                "expected.copper.pixels.sha256": digest,
+                "expected.iron.pixels.sha256": digest,
+            },
+        }
+        paths = {name: self.write_case("v1", name, files)
+                 for name, files in files_by_case.items()}
+        for name, path in paths.items():
+            self.assertEqual([], self.conformance.indexed_shape_problems("v1", path), name)
+        deps_bytes = (paths["graph-ok"] / "expected.dependencies.tsv").read_bytes()
+        calls = []
+
+        def fake(binary, argv, workdir):
+            calls.append(list(argv))
+            if "neg-ok" in " ".join(argv):
+                return 3, "", "PXL006: nope\n"
+            Path(argv[argv.index("-o") + 1]).write_bytes(png)
+            if "--deps" in argv:
+                Path(argv[argv.index("--deps") + 1]).write_bytes(deps_bytes)
+            return 0, "", ""
+
+        self.conformance.run = fake
+        code, out, _err = self.run_main()
+        self.assertEqual(0, code, out)
+        self.assertIn("passed 4, skipped 0, failed 0", out)
+        self.assertEqual(6, len(calls), calls)
+
+    def test_pending_case_is_skipped_not_passed_and_shape_checked(self):
+        self.make_corpus()
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        png = minimal_png(4, 4, rgba)
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("pending-one", "single", "-", "pending: waiting"),
+            self.v1_row("pending-bad", "single", "-", "pending: waiting"),
+            self.v1_row("zz-valid", "single", "entry.pxl,pixels"),
+        ])
+        pending_one = self.write_case("v1", "pending-one", {"entry.pxl": "{}"})
+        self.write_case("v1", "pending-bad", {
+            "entry.pxl": "{}", "expected.pixels.sha256": "0" * 64,
+        })
+        self.write_case("v1", "zz-valid", {
+            "entry.pxl": '{"width": 4, "height": 4}',
+            "expected.pixels.sha256": digest,
+        })
+        self.assertEqual("pending", self.conformance.classify(pending_one))
+        calls = []
+
+        def fake(binary, argv, workdir):
+            calls.append(list(argv))
+            Path(argv[argv.index("-o") + 1]).write_bytes(png)
+            return 0, "", ""
+
+        self.conformance.run = fake
+        code, out, _err = self.run_main()
+        self.assertEqual(1, code, out)
+        self.assertIn("SKIP v1/pending-one: pending case (not counted as pass)", out)
+        self.assertIn("FAIL v1/pending-bad: pending case must not carry expected.* files",
+                      out)
+        self.assertIn("passed 1, skipped 1, failed 1", out)
+        self.assertEqual(1, len(calls))
+        report = self.conformance.Report()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.conformance.check_case("stub", "v1", pending_one, "pending", report,
+                                        self.tmp / "work")
+        self.assertEqual(0, report.ok)
+        self.assertEqual(1, report.skipped)
+        self.assertEqual([], report.failures)
+
+    def test_nested_batch_member_metadata_is_rejected_and_member_enumerated(self):
+        self.make_corpus()
+        self.write_index("base", "case\tform", ["nested-batch\tbatch"])
+        batch = self.tmp / "cases" / "nested-batch"
+        batch.mkdir(parents=True)
+        (batch / "manifest.tsv").write_text(
+            "member\tinput\tencoding\tcolors\nalpha\tsample\tchar\t1\n",
+            encoding="utf-8")
+        alpha = batch / "members" / "alpha"
+        alpha.mkdir(parents=True)
+        (alpha / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        (alpha / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (alpha / "manifest.tsv").write_text(
+            "member\tinput\tencoding\tcolors\ninner\tsample\tchar\t1\n",
+            encoding="utf-8")
+        (alpha / "members" / "inner").mkdir(parents=True)
+        (alpha / "members" / "inner" / "entry.pxl").write_text("{}", encoding="utf-8")
+        enumerated = [(path.name, mode) for _s, path, mode in self.conformance.cases(["base"])]
+        self.assertIn(("nested-batch", "batch"), enumerated)
+        self.assertIn(("alpha", "compile"), enumerated)
+        self.assertNotIn("inner", [name for name, _mode in enumerated])
+        message = "batch member must not contain batch metadata (manifest.tsv or members/)"
+        self.assertEqual(message, self.conformance._batch_member_problem(alpha, "no-probe"))
+        manifest_only = self.tmp / "manifest-only"
+        manifest_only.mkdir()
+        (manifest_only / "entry.pxl").write_text("{}", encoding="utf-8")
+        (manifest_only / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (manifest_only / "manifest.tsv").write_text("member\ninner\n", encoding="utf-8")
+        self.assertEqual(message,
+                         self.conformance._batch_member_problem(manifest_only, "no-probe"))
+        members_only = self.tmp / "members-only"
+        members_only.mkdir()
+        (members_only / "entry.pxl").write_text("{}", encoding="utf-8")
+        (members_only / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (members_only / "members" / "inner").mkdir(parents=True)
+        self.assertEqual(message,
+                         self.conformance._batch_member_problem(members_only, "no-probe"))
+        rgba = bytes(4 * 4 * 4)
+        png = minimal_png(4, 4, rgba)
+        calls = []
+
+        def fake(binary, argv, workdir):
+            calls.append(list(argv))
+            Path(argv[argv.index("-o") + 1]).write_bytes(png)
+            return 0, "", ""
+
+        self.conformance.run = fake
+        code, out, _err = self.run_main()
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL base/nested-batch: unrunnable batch member(s): alpha: " + message,
+                      out)
+        self.assertIn("FAIL base/alpha: pixels", out)
+        self.assertIn("passed 0, skipped 0, failed 2", out)
+        self.assertNotIn("metadata checks passed", out)
+        self.assertEqual(1, len(calls))
+
+    def test_v1_graph_member_asset_declared_in_dependencies_is_allowed(self):
+        self.make_corpus()
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        png = minimal_png(4, 4, rgba)
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("graph-members", "graph", "entry.pxl,pixels,dependencies"),
+        ])
+        deps_with = ("entry\tpxl\tentry.pxl\t" + "0" * 64 + "\n"
+                     + "dependency\tpxl\tmembers/blade.pxl\t" + "1" * 64 + "\n")
+        case = self.write_case("v1", "graph-members", {
+            "entry.pxl": '{"width": 4, "height": 4}',
+            "expected.pixels.sha256": digest,
+            "expected.dependencies.tsv": deps_with,
+            "members/blade.pxl": "{}",
+        })
+        self.assertEqual([], self.conformance.indexed_shape_problems("v1", case))
+        deps_bytes = (case / "expected.dependencies.tsv").read_bytes()
+        calls = []
+
+        def fake(binary, argv, workdir):
+            calls.append(list(argv))
+            Path(argv[argv.index("-o") + 1]).write_bytes(png)
+            if "--deps" in argv:
+                Path(argv[argv.index("--deps") + 1]).write_bytes(deps_bytes)
+            return 0, "", ""
+
+        self.conformance.run = fake
+        code, out, _err = self.run_main()
+        self.assertEqual(0, code, out)
+        self.assertIn("passed 1, skipped 0, failed 0", out)
+        self.assertEqual(1, len(calls))
+        # Without a dependency whose logical path is under members/, the stray members/
+        # directory is rejected again.
+        (case / "expected.dependencies.tsv").write_text(
+            "entry\tpxl\tentry.pxl\t" + "0" * 64 + "\n", encoding="utf-8")
+        problems = self.conformance.indexed_shape_problems("v1", case)
+        self.assertIn("form=graph case must not carry batch members/", problems)
+        calls[:] = []
+        code, out, _err = self.run_main()
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/graph-members: form=graph case must not carry batch members/",
+                      out)
+        self.assertEqual([], calls)
+
+    def test_v1_bindings_members_dir_is_rejected(self):
+        self.make_corpus()
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("bind-members", "bindings", "entry.pxl"),
+        ])
+        case = self.write_case("v1", "bind-members", {
+            "entry.pxl": '{"width": 4, "height": 4}',
+            "bindings.json": json.dumps({"targets": [
+                {"name": "copper", "bindings": {}},
+                {"name": "iron", "bindings": {}}]}),
+            "expected.copper.pixels.sha256": digest,
+            "expected.iron.pixels.sha256": digest,
+            "members/alpha/entry.pxl": "{}",
+        })
+        problems = self.conformance.indexed_shape_problems("v1", case)
+        self.assertIn("form=bindings case must not carry batch members/", problems)
+        calls = []
+        self.conformance.run = lambda b, a, w: (calls.append(list(a)) or (0, "", ""))
+        code, out, _err = self.run_main()
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/bind-members: form=bindings case must not carry batch members/",
+                      out)
+        self.assertEqual([], calls)
+
+    def test_png_ref_decode_normalizes_struct_zlib_index_errors(self):
+        signature = b"\x89PNG\r\n\x1a\n"
+        short_ihdr = (signature + _png_chunk(b"IHDR", b"\x00\x00\x00")
+                      + _png_chunk(b"IEND", b""))
+        gray_ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0)
+        short_trns = (signature + _png_chunk(b"IHDR", gray_ihdr)
+                      + _png_chunk(b"tRNS", b"\x00")
+                      + _png_chunk(b"IDAT", zlib.compress(b"\x00\x7f"))
+                      + _png_chunk(b"IEND", b""))
+        malformed = (("short-ihdr", short_ihdr),
+                     ("garbage-idat", _garbage_idat_png()),
+                     ("short-trns", short_trns))
+        for label, data in malformed:
+            with self.subTest(label=label):
+                with self.assertRaises(self.png_ref.PngRefError):
+                    self.png_ref.decode_rgba8(data)
+        rgba = bytes(4 * 4 * 4)
+        self.assertEqual((4, 4, rgba), self.png_ref.decode_rgba8(minimal_png(4, 4, rgba)))
+
+    def test_malformed_png_errors_are_per_case_failures_without_traceback(self):
+        self.make_corpus()
+        garbage = _garbage_idat_png()
+        bad_input = self.tmp / "bad-decode"
+        bad_input.mkdir()
+        (bad_input / "input.png").write_bytes(garbage)
+        report = self.conformance.Report()
+        self.assertFalse(self.conformance.check_png_decode(
+            "no-such-probe", bad_input, "base/bad-decode", report))
+        self.assertEqual(0, report.ok)
+        self.assertEqual(1, len(report.failures), report.failures)
+        self.assertIn("reference cannot decode input.png", report.failures[0])
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("bad-out", "single", "entry.pxl,pixels"),
+        ])
+        self.write_case("v1", "bad-out", {
+            "entry.pxl": '{"width": 4, "height": 4}',
+            "expected.pixels.sha256": digest,
+        })
+
+        def fake(binary, argv, workdir):
+            Path(argv[argv.index("-o") + 1]).write_bytes(garbage)
+            return 0, "", ""
+
+        self.conformance.run = fake
+        code, out, err = self.run_main()
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/bad-out: compiler output is not a valid PNG", out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+        self.assertNotIn("Traceback", out + err)
+
+    def test_round_trip_input_png_must_match_rendered_output(self):
+        self.make_corpus()
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        png = minimal_png(4, 4, rgba)
+        case = self.tmp / "rt-case"
+        case.mkdir()
+        (case / "expected.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        (case / "expected.pixels.sha256").write_text(digest, encoding="utf-8")
+
+        def fake(binary, argv, workdir):
+            Path(argv[argv.index("-o") + 1]).write_bytes(png)
+            return 0, "", ""
+
+        self.conformance.run = fake
+        work = self.tmp / "work"
+        work.mkdir()
+
+        def check(input_png):
+            (case / "input.png").write_bytes(input_png)
+            report = self.conformance.Report()
+            self.conformance.check_case("stub", "base", case, "compile", report, work)
+            return report
+
+        matching = check(minimal_png(4, 4, rgba))
+        self.assertEqual([], matching.failures, matching.failures)
+        self.assertEqual(1, matching.ok)
+        same_size = check(minimal_png(4, 4, b"\x7f" * (4 * 4 * 4)))
+        self.assertEqual(0, same_size.ok)
+        self.assertEqual(1, len(same_size.failures), same_size.failures)
+        self.assertIn("round-trip mismatch", same_size.failures[0])
+        self.assertIn("vs input.png 4x4", same_size.failures[0])
+        other_size = check(minimal_png(16, 16, bytes(16 * 16 * 4)))
+        self.assertEqual(0, other_size.ok)
+        self.assertEqual(1, len(other_size.failures), other_size.failures)
+        self.assertIn("round-trip mismatch", other_size.failures[0])
+        self.assertIn("vs input.png 16x16", other_size.failures[0])
+
 
 if __name__ == "__main__":
     unittest.main()
