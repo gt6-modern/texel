@@ -76,6 +76,9 @@ def check_case(binary, suite, case_dir, mode, tmpdir):
         # A batch parent is metadata only (conformance validates its manifest); it is never
         # a compile target even when a stray entry.pxl sits beside manifest.tsv.
         return 0, True, []
+    if mode == "missing" or not Path(case_dir).is_dir():
+        return (0, False, [(suite + "/" + Path(case_dir).name,
+                            "indexed case directory not found", "")])
     # 工作目录必须绝对化：子进程以 cwd=case_dir 启动，相对路径会被解释成用例目录下的同名路径，
     # 而父进程却在运行器目录里找产物——两次都「没有产物」会被当成确定性通过。
     tmpdir = Path(tmpdir).resolve()

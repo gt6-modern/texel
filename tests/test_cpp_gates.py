@@ -65,7 +65,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         batch.mkdir(parents=True, exist_ok=True)
         lines = ["member\tinput\tencoding\tcolors"]
         for member in members:
-            lines.append(member + "\tsample:item\tchar\t1")
+            lines.append(member + "\tsample:item/material_family/copper/chain_overlay.png\tchar\t1")
             (batch / "members" / member).mkdir(parents=True, exist_ok=True)
         with (batch / "manifest.tsv").open("w", encoding="utf-8", newline="") as handle:
             handle.write("\n".join(lines) + "\n")
@@ -802,7 +802,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
             {"name": "iron", "bindings": {}}]}), encoding="utf-8")
         (case / "expected.error").write_text("PXL012\n", encoding="utf-8")
         (case / "manifest.tsv").write_text(
-            "member\tinput\tencoding\tcolors\nok\tsample\tchar\t1\n", encoding="utf-8")
+            "member\tinput\tencoding\tcolors\nok\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n", encoding="utf-8")
         member = case / "members" / "ok"
         member.mkdir(parents=True)
         (member / "entry.pxl").write_text("{}", encoding="utf-8")
@@ -855,7 +855,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
             (case / ("expected." + target + ".pixels.sha256")).write_text(
                 "0" * 64, encoding="utf-8")
         (case / "manifest.tsv").write_text(
-            "member\tinput\tencoding\tcolors\nok\tsample\tchar\t1\n", encoding="utf-8")
+            "member\tinput\tencoding\tcolors\nok\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n", encoding="utf-8")
         code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
         self.assertEqual(1, code)
         self.assertIn("FAIL v1/masked-oracles", out)
@@ -1163,7 +1163,7 @@ class DeterminismGateGuardTest(unittest.TestCase):
         member = parent / "members" / "m1"
         member.mkdir(parents=True)
         (parent / "manifest.tsv").write_text(
-            "member\tinput\tencoding\tcolors\nm1\tsample\tchar\t1\n", encoding="utf-8")
+            "member\tinput\tencoding\tcolors\nm1\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n", encoding="utf-8")
         (parent / "entry.pxl").write_text("{}", encoding="utf-8")
         (parent / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
         (member / "expected.pxl").write_text("{}", encoding="utf-8")
@@ -1398,7 +1398,7 @@ class DeterminismOnlyFilterTest(unittest.TestCase):
         member.mkdir(parents=True)
         (member / "entry.pxl").write_text("{}", encoding="utf-8")
         (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
-        (batch / "manifest.tsv").write_text("member\tinput\tencoding\tcolors\nalpha\tsample\tchar\t1\n",
+        (batch / "manifest.tsv").write_text("member\tinput\tencoding\tcolors\nalpha\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n",
                                              encoding="utf-8")
         self.corpus.CONF = self.tmp
         return batch, member
@@ -1465,7 +1465,7 @@ class DifferentialOnlyFilterTest(unittest.TestCase):
         member = batch / "members" / "alpha"
         member.mkdir(parents=True)
         (member / "entry.pxl").write_text("{}", encoding="utf-8")
-        (batch / "manifest.tsv").write_text("member\tinput\tencoding\tcolors\nalpha\tsample\tchar\t1\n",
+        (batch / "manifest.tsv").write_text("member\tinput\tencoding\tcolors\nalpha\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n",
                                              encoding="utf-8")
         self.corpus.CONF = self.tmp
         calls = []
@@ -1529,7 +1529,7 @@ class DifferentialOnlyFilterTest(unittest.TestCase):
             member = batch_dir / "members" / "overlay"
             member.mkdir(parents=True)
             (batch_dir / "manifest.tsv").write_text(
-                "member\tinput\tencoding\tcolors\noverlay\tsample\tchar\t1\n",
+                "member\tinput\tencoding\tcolors\noverlay\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n",
                 encoding="utf-8")
             (member / "expected.pxl").write_text("{}", encoding="utf-8")
         self.corpus.CONF = self.tmp
@@ -1563,7 +1563,7 @@ class DifferentialOnlyFilterTest(unittest.TestCase):
         member = batch / "members" / "m1"
         member.mkdir(parents=True)
         (batch / "manifest.tsv").write_text(
-            "member\tinput\tencoding\tcolors\nm1\tsample\tchar\t1\n", encoding="utf-8")
+            "member\tinput\tencoding\tcolors\nm1\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n", encoding="utf-8")
         (batch / "entry.pxl").write_text("{}", encoding="utf-8")
         (member / "expected.pxl").write_text("{}", encoding="utf-8")
         self.corpus.CONF = self.tmp
@@ -1741,20 +1741,28 @@ class RoundTwelveConformanceTest(unittest.TestCase):
             self.conformance.CONF = old
 
     def test_indexed_batch_without_manifest_is_batch_and_fails_main(self):
-        # form=batch is the criterion: deleting manifest.tsv must not demote the directory
-        # to an unclassified container whose members silently run without metadata checks.
+        # Base form=batch is the criterion: deleting manifest.tsv must not demote the
+        # directory to an unclassified container whose members silently run without checks.
+        # A v1 form=batch row is not a current-suite form and never enters this branch.
         self.make_corpus()
-        self.write_index(["batch-gone\tbatch"])
-        batch = self.tmp / "v1" / "cases" / "batch-gone"
+        (self.tmp / "CASES.tsv").write_text("case\tform\nbatch-gone\tbatch\n",
+                                             encoding="utf-8")
+        batch = self.tmp / "cases" / "batch-gone"
         member = batch / "members" / "alpha"
         member.mkdir(parents=True)
         (member / "entry.pxl").write_text("{}", encoding="utf-8")
         (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
-        self.assertEqual([("batch-gone", "batch"), ("alpha", "compile")],
-                         self.enumerate_v1())
+        old = self.conformance.CONF
+        try:
+            self.conformance.CONF = self.tmp
+            enumerated = [(path.name, mode)
+                          for _suite, path, mode in self.conformance.cases(["base"])]
+        finally:
+            self.conformance.CONF = old
+        self.assertEqual([("batch-gone", "batch"), ("alpha", "compile")], enumerated)
         code, out, _ = self.run_conformance("--binary", str(self.tmp / "no-such-binary"))
         self.assertEqual(1, code, out)
-        self.assertIn("FAIL v1/batch-gone: form=batch case has no manifest.tsv", out)
+        self.assertIn("FAIL base/batch-gone: form=batch case has no manifest.tsv", out)
         self.assertNotIn("metadata checks passed", out)
 
     def test_indexed_single_without_manifest_stays_compile(self):
@@ -1789,7 +1797,7 @@ class RoundTwelveConformanceTest(unittest.TestCase):
         (member / "entry.pxl").write_text("{}", encoding="utf-8")
         (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
         (case / "manifest.tsv").write_text(
-            "member\tinput\tencoding\tcolors\nalpha\tsample\tchar\t1\n",
+            "member\tinput\tencoding\tcolors\nalpha\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n",
             encoding="utf-8")
         self.assertEqual([("single-masked", "compile")], self.enumerate_v1())
         calls = []
@@ -2203,7 +2211,7 @@ class RoundThirteenConformanceTest(unittest.TestCase):
         self.write_case("base", "neg-png-crc", {
             "input.png": b"not a png",
             "expected.error": "PXL006\n",
-            "manifest.tsv": "member\tinput\tencoding\tcolors\nalpha\tsample\tchar\t1\n",
+            "manifest.tsv": "member\tinput\tencoding\tcolors\nalpha\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n",
         })
         calls = []
 
@@ -2438,14 +2446,14 @@ class RoundThirteenConformanceTest(unittest.TestCase):
         batch = self.tmp / "cases" / "nested-batch"
         batch.mkdir(parents=True)
         (batch / "manifest.tsv").write_text(
-            "member\tinput\tencoding\tcolors\nalpha\tsample\tchar\t1\n",
+            "member\tinput\tencoding\tcolors\nalpha\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n",
             encoding="utf-8")
         alpha = batch / "members" / "alpha"
         alpha.mkdir(parents=True)
         (alpha / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
         (alpha / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
         (alpha / "manifest.tsv").write_text(
-            "member\tinput\tencoding\tcolors\ninner\tsample\tchar\t1\n",
+            "member\tinput\tencoding\tcolors\ninner\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n",
             encoding="utf-8")
         (alpha / "members" / "inner").mkdir(parents=True)
         (alpha / "members" / "inner" / "entry.pxl").write_text("{}", encoding="utf-8")
@@ -2648,6 +2656,435 @@ class RoundThirteenConformanceTest(unittest.TestCase):
         self.assertEqual(1, len(other_size.failures), other_size.failures)
         self.assertIn("round-trip mismatch", other_size.failures[0])
         self.assertIn("vs input.png 16x16", other_size.failures[0])
+
+
+
+
+class RoundFourteenConformanceTest(unittest.TestCase):
+    """Round-14 findings in conformance.py: v1 round-trip scope, truncated index rows,
+    missing indexed directories, unsupported v1 batch forms, pending bindings, declared
+    members/ assets, importer-side batch members, manifest provenance and oracle formats."""
+
+    V1_HEADER = "case\tform\tdefect\texpected\tnotes"
+
+    def setUp(self):
+        self.conformance = load("conformance")
+        shutil.rmtree(str(WORK), ignore_errors=True)
+        self.tmp = WORK / "round14" / str(os.getpid())
+        self.tmp.mkdir(parents=True)
+        self.conformance.CONF = self.tmp
+
+    def tearDown(self):
+        shutil.rmtree(str(self.tmp), ignore_errors=True)
+        shutil.rmtree(str(WORK), ignore_errors=True)
+
+    def make_corpus(self):
+        (self.tmp / "cases").mkdir(parents=True, exist_ok=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True, exist_ok=True)
+        return self.tmp
+
+    def write_index(self, suite, header, rows):
+        target = (self.tmp / "CASES.tsv" if suite == "base"
+                  else self.tmp / "v1" / "CASES.tsv")
+        target.write_text(header + "\n" + "".join(row + "\n" for row in rows),
+                          encoding="utf-8")
+
+    def write_case(self, suite, name, files):
+        base = (self.tmp / "cases" if suite == "base"
+                else self.tmp / "v1" / "cases") / name
+        base.mkdir(parents=True, exist_ok=True)
+        for fname, data in files.items():
+            path = base / fname
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(data, bytes):
+                path.write_bytes(data)
+            else:
+                path.write_text(data, encoding="utf-8")
+        return base
+
+    def run_main(self, *extra):
+        argv = sys.argv
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            sys.argv = ["conformance.py", "--conformance-dir", str(self.tmp),
+                        "--work-dir", str(self.tmp / "work"), "--binary", "stub"] + list(extra)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = self.conformance.main()
+        finally:
+            sys.argv = argv
+        return code, out.getvalue(), err.getvalue()
+
+    def test_v1_graph_input_png_asset_skips_round_trip_but_base_still_checks(self):
+        self.make_corpus()
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        png = minimal_png(4, 4, rgba)
+        deps_text = "entry\tpxl\tentry.pxl\t" + "0" * 64 + "\n"
+        self.write_index("v1", self.V1_HEADER, [
+            "v1-input-asset\tgraph\t-\tentry.pxl,pixels,dependencies\t-",
+        ])
+        asset_case = self.write_case("v1", "v1-input-asset", {
+            "entry.pxl": '{"width": 4, "height": 4}',
+            "input.png": minimal_png(16, 16, bytes(16 * 16 * 4)),
+            "expected.pixels.sha256": digest,
+            "expected.dependencies.tsv": deps_text,
+        })
+        deps_bytes = (asset_case / "expected.dependencies.tsv").read_bytes()
+        calls = []
+        in_sha = hashlib.sha256(bytes(16 * 16 * 4)).hexdigest()
+
+        def fake(binary, argv, workdir):
+            if argv and argv[0] == "decode":
+                # main's standalone input.png decode cross-check runs png_probe first.
+                return 0, "16 16\n" + in_sha + "\n", ""
+            calls.append(list(argv))
+            Path(argv[argv.index("-o") + 1]).write_bytes(png)
+            if "--deps" in argv:
+                Path(argv[argv.index("--deps") + 1]).write_bytes(deps_bytes)
+            return 0, "", ""
+
+        self.conformance.run = fake
+        code, out, _ = self.run_main()
+        self.assertEqual(0, code, out)
+        self.assertIn("passed 1, skipped 0, failed 0", out)
+        self.assertEqual(1, len(calls), calls)
+        base = self.write_case("base", "syn-input-conflict", {
+            "expected.pxl": '{"width": 4, "height": 4}',
+            "expected.pixels.sha256": digest,
+            "input.png": minimal_png(16, 16, bytes(16 * 16 * 4)),
+        })
+        report = self.conformance.Report()
+        self.conformance.check_case("stub", "base", base, "compile", report,
+                                    self.tmp / "work")
+        self.assertEqual(0, report.ok)
+        self.assertEqual(1, len(report.failures), report.failures)
+        self.assertIn("round-trip mismatch", report.failures[0])
+
+    def test_truncated_v1_row_fails_and_abbreviated_header_is_allowed(self):
+        self.make_corpus()
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        png = minimal_png(4, 4, rgba)
+        self.write_index("v1", "case\tform\tdefect\texpected\tnotes", [
+            "trunc\tnegative\tstructure",
+        ])
+        trunc = self.write_case("v1", "trunc", {
+            "entry.pxl": "{}",
+            "expected.error": "PXL006\n",
+        })
+        row = self.conformance._case_index_row(trunc)
+        self.assertEqual({"case", "form", "defect", "expected", "notes"}, set(row))
+        self.assertIsNone(row.get("expected"))
+        self.assertIsNone(row.get("notes"))
+        calls = []
+
+        def fake(binary, argv, workdir):
+            calls.append(list(argv))
+            Path(argv[argv.index("-o") + 1]).write_bytes(png)
+            return 0, "", ""
+
+        self.conformance.run = fake
+        code, out, _ = self.run_main()
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/trunc: index row is truncated: missing cell for column expected",
+                      out)
+        self.assertIn("missing cell for column notes", out)
+        self.assertEqual([], calls)
+        shutil.rmtree(str(trunc))
+        shutil.rmtree(str(self.tmp / "work"), ignore_errors=True)
+        self.write_index("v1", "case\tform", ["abbrev\tsingle"])
+        self.write_case("v1", "abbrev", {
+            "entry.pxl": '{"width": 4, "height": 4}',
+            "expected.pixels.sha256": digest,
+        })
+        calls[:] = []
+        code, out, _ = self.run_main()
+        self.assertEqual(0, code, out)
+        self.assertIn("passed 1, skipped 0, failed 0", out)
+        self.assertEqual(1, len(calls), calls)
+
+    def test_v1_form_batch_is_a_leaf_and_fails_unsupported_form(self):
+        self.make_corpus()
+        self.write_index("v1", "case\tform", ["v1-batch\tbatch"])
+        batch = self.tmp / "v1" / "cases" / "v1-batch"
+        member = batch / "members" / "alpha"
+        member.mkdir(parents=True)
+        (member / "entry.pxl").write_text("{}", encoding="utf-8")
+        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (batch / "manifest.tsv").write_text(
+            "member\tinput\tencoding\tcolors\n"
+            "alpha\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n",
+            encoding="utf-8")
+        old = self.conformance.CONF
+        try:
+            self.conformance.CONF = self.tmp
+            enumerated = [(path.relative_to(self.tmp / "v1" / "cases").as_posix(), mode)
+                          for _suite, path, mode in self.conformance.cases(["v1"])]
+        finally:
+            self.conformance.CONF = old
+        self.assertEqual([("v1-batch", "compile")], enumerated)
+        calls = []
+        self.conformance.run = lambda binary, argv, workdir: (
+            calls.append(list(argv)), (0, "", ""))[1]
+        code, out, _ = self.run_main()
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/v1-batch:", out)
+        self.assertIn("unsupported current-suite form: batch", out)
+        self.assertNotIn("metadata checks passed", out)
+        self.assertEqual([], calls)
+
+    def test_pending_bindings_is_classified_pending_and_skipped(self):
+        self.make_corpus()
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        png = minimal_png(4, 4, rgba)
+        self.write_index("v1", self.V1_HEADER, [
+            "bind-pending\tbindings\t-\t-\tpending: waiting for stage 2",
+            "zz-valid\tsingle\t-\tentry.pxl,pixels\t-",
+        ])
+        pending = self.write_case("v1", "bind-pending", {
+            "entry.pxl": '{"width": 4, "height": 4}',
+            "bindings.json": json.dumps({"targets": [
+                {"name": "copper", "bindings": {}},
+                {"name": "iron", "bindings": {}}]}),
+        })
+        self.write_case("v1", "zz-valid", {
+            "entry.pxl": '{"width": 4, "height": 4}',
+            "expected.pixels.sha256": digest,
+        })
+        self.assertEqual("pending", self.conformance.classify(pending))
+        calls = []
+
+        def fake(binary, argv, workdir):
+            calls.append(list(argv))
+            Path(argv[argv.index("-o") + 1]).write_bytes(png)
+            return 0, "", ""
+
+        self.conformance.run = fake
+        code, out, _ = self.run_main()
+        self.assertEqual(0, code, out)
+        self.assertIn("SKIP v1/bind-pending: pending case (not counted as pass)", out)
+        self.assertIn("passed 1, skipped 1, failed 0", out)
+        self.assertEqual(1, len(calls), calls)
+        self.assertIn("zz-valid", " ".join(calls[0]))
+
+    def test_v1_negative_members_asset_allowed_but_single_stray_members_fails(self):
+        self.make_corpus()
+        self.write_index("v1", self.V1_HEADER, [
+            "neg-members\tnegative\t-\tentry.pxl,error\t-",
+            "single-stray\tsingle\t-\tentry.pxl,pixels\t-",
+        ])
+        neg = self.write_case("v1", "neg-members", {
+            "entry.pxl": '{"assets":{"bad":{"kind":"png","path":"members/bad.png"}}}',
+            "expected.error": "PXL006\n",
+            "members/bad.png": b"not a png",
+        })
+        self.assertEqual([], self.conformance.indexed_shape_problems("v1", neg))
+        single = self.write_case("v1", "single-stray", {
+            "entry.pxl": '{"width": 4, "height": 4}',
+            "expected.pixels.sha256": "0" * 64,
+            "members/bad.png": b"not a png",
+        })
+        problems = self.conformance.indexed_shape_problems("v1", single)
+        self.assertIn("form=single case must not carry batch members/", problems)
+        calls = []
+
+        def fake(binary, argv, workdir):
+            calls.append(list(argv))
+            return 3, "", "PXL006: bad png\n"
+
+        self.conformance.run = fake
+        report = self.conformance.Report()
+        work = self.tmp / "work"
+        work.mkdir()
+        self.conformance.check_case("stub", "v1", neg, "negative", report, work)
+        self.assertEqual([], report.failures, report.failures)
+        self.assertEqual(1, report.ok)
+        self.assertEqual(2, len(calls), calls)
+
+    def test_batch_importer_side_member_metadata_needs_no_png_probe(self):
+        self.make_corpus()
+        self.write_index("base", "case\tform", ["png-batch\tbatch"])
+        batch = self.tmp / "cases" / "png-batch"
+        member = batch / "members" / "alpha"
+        member.mkdir(parents=True)
+        sample = "sample:item/material_family/copper/chain_overlay.png"
+        (batch / "manifest.tsv").write_text(
+            "member\tinput\tencoding\tcolors\n"
+            "alpha\t" + sample + "\tchar\t1\n", encoding="utf-8")
+        (member / "input.png").write_bytes(minimal_png(1, 1, bytes([0, 0, 0, 255])))
+        (member / "expected.error").write_text("PXL005\n", encoding="utf-8")
+        (member / "notes.md").write_text("manifest input: " + sample + "\n",
+                                           encoding="utf-8")
+        self.assertIsNone(self.conformance._batch_member_problem(member, "no-such-probe"))
+        calls = []
+        self.conformance.run = lambda binary, argv, workdir: (
+            calls.append(list(argv)), (0, "", ""))[1]
+        _code, out, _err = self.run_main("--only", "png-batch")
+        self.assertIn("metadata checks passed 1", out)
+        self.assertNotIn("FAIL", out)
+        self.assertIn("skipped 1, failed 0", out)
+        self.assertEqual([], calls)
+
+    def test_batch_manifest_header_input_provenance_and_notes_disagreement_fail(self):
+        self.make_corpus()
+        sample = "sample:item/material_family/copper/chain_overlay.png"
+        variants = {
+            "batch-header": ("member\tinput\tencoding\n"
+                             "alpha\t" + sample + "\tchar\n", None),
+            "batch-input": ("member\tinput\tencoding\tcolors\n"
+                            "alpha\tgenerated:item/x.png\tchar\t1\n", None),
+            "batch-prov": ("member\tinput\tencoding\tcolors\n"
+                           "alpha\tsample:item/material_family/copper/not_registered.png"
+                           "\tchar\t1\n", None),
+            "batch-notes": ("member\tinput\tencoding\tcolors\n"
+                            "alpha\t" + sample + "\tchar\t1\n",
+                            "manifest input: sample:item/material_family/wood/chain_overlay.png\n"),
+        }
+        for name, (manifest_text, notes_text) in variants.items():
+            batch = self.tmp / "cases" / name
+            member = batch / "members" / "alpha"
+            member.mkdir(parents=True)
+            (batch / "manifest.tsv").write_text(manifest_text, encoding="utf-8")
+            if notes_text is not None:
+                (member / "notes.md").write_text(notes_text, encoding="utf-8")
+        code, out, _ = self.run_main()
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL base/batch-header: batch manifest header must be exactly member,"
+                      " input, encoding, colors", out)
+        self.assertIn("FAIL base/batch-input: invalid batch manifest:", out)
+        self.assertIn("input must be sample:<path relative to samples/>", out)
+        self.assertIn("FAIL base/batch-prov: invalid batch manifest:", out)
+        self.assertIn("input sample path is not registered in samples/MANIFEST.tsv", out)
+        self.assertIn("FAIL base/batch-notes: invalid batch manifest:", out)
+        self.assertIn("does not agree with members/alpha/notes.md", out)
+        self.assertNotIn("metadata checks passed", out)
+
+    def test_negative_oracle_format_gaps_fail(self):
+        self.make_corpus()
+        self.write_index("v1", self.V1_HEADER, [
+            "bad-error\tnegative\t-\tentry.pxl,error\t-",
+            "bad-detail\tnegative\t-\tentry.pxl,error\t-",
+            "bad-deps\tnegative\t-\tentry.pxl,error,dependencies\t-",
+        ])
+        self.write_case("v1", "bad-error", {
+            "entry.pxl": "{}",
+            "expected.error": "PXL006\nPXL012\n",
+        })
+        self.write_case("v1", "bad-detail", {
+            "entry.pxl": "{}",
+            "expected.error": "PXL006\n",
+            "expected.error_detail": "  \n\n",
+        })
+        self.write_case("v1", "bad-deps", {
+            "entry.pxl": "{}",
+            "expected.error": "PXL006\n",
+            "expected.dependencies.tsv": "not a dependency manifest\n",
+        })
+        calls = []
+        self.conformance.run = lambda binary, argv, workdir: (
+            calls.append(list(argv)), (3, "", "PXL006: nope\n"))[1]
+        code, out, _ = self.run_main()
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/bad-error: expected.error must be a single line", out)
+        self.assertIn("FAIL v1/bad-detail: expected.error_detail is empty", out)
+        self.assertIn("FAIL v1/bad-deps: expected.dependencies.tsv line 1 must have exactly"
+                      " 4 tab-separated cells", out)
+        self.assertEqual([], calls)
+        case = self.write_case("base", "neg-bad-deps", {
+            "entry.pxl": "{}",
+            "expected.error": "PXL006\n",
+            "expected.dependencies.tsv": "garbage\n",
+        })
+        report = self.conformance.Report()
+        work = self.tmp / "work"
+        work.mkdir(exist_ok=True)
+        self.conformance.check_case("stub", "base", case, "negative", report, work)
+        self.assertEqual(0, report.ok)
+        self.assertEqual(1, len(report.failures), report.failures)
+        self.assertIn("must have exactly 4 tab-separated cells", report.failures[0])
+        self.assertEqual([], calls)
+
+
+class RoundFourteenMissingIndexTest(unittest.TestCase):
+    """Round-14 finding: an indexed directory that is entirely absent must fail all three
+    gates (conformance, determinism, differential), not vanish from the corpus walk."""
+
+    def setUp(self):
+        self.conformance = load("conformance")
+        self.determinism = load("determinism")
+        self.differential = load("differential")
+        shutil.rmtree(str(WORK), ignore_errors=True)
+        self.tmp = WORK / "round14_missing" / str(os.getpid())
+        (self.tmp / "cases").mkdir(parents=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True)
+        (self.tmp / "CASES.tsv").write_text("case\tform\nghost\tbatch\n",
+                                             encoding="utf-8")
+        self._confs = [(self.conformance, self.conformance.CONF),
+                       (self.determinism.corpus, self.determinism.corpus.CONF),
+                       (self.differential.corpus, self.differential.corpus.CONF)]
+        self._drun = self.determinism.run
+        self._diffrun = self.differential.run
+
+    def tearDown(self):
+        self.determinism.run = self._drun
+        self.differential.run = self._diffrun
+        for module, conf in self._confs:
+            module.CONF = conf
+        shutil.rmtree(str(self.tmp), ignore_errors=True)
+        shutil.rmtree(str(WORK), ignore_errors=True)
+
+    def run_conformance(self, *extra):
+        argv = sys.argv
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            sys.argv = ["conformance.py", "--conformance-dir", str(self.tmp),
+                        "--work-dir", str(self.tmp / "work"), "--binary", "stub"] + list(extra)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = self.conformance.main()
+        finally:
+            sys.argv = argv
+        return code, out.getvalue(), err.getvalue()
+
+    def test_missing_indexed_directory_fails_conformance_determinism_differential(self):
+        code, out, _ = self.run_conformance("--list")
+        self.assertEqual(0, code, out)
+        self.assertIn('total 1 {"missing": 1}', out)
+        code, out, _ = self.run_conformance()
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL base/ghost: indexed case directory not found: base/ghost", out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+        argv = sys.argv
+        out = io.StringIO()
+        try:
+            sys.argv = ["determinism.py", "--binary", str(self.tmp / "no-such-binary"),
+                        "--conformance-dir", str(self.tmp),
+                        "--work-dir", str(self.tmp / "det-work")]
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = self.determinism.main()
+        finally:
+            sys.argv = argv
+        self.assertEqual(1, code)
+        text = out.getvalue()
+        self.assertIn("base/ghost", text)
+        self.assertIn("indexed case directory not found", text)
+        calls = []
+        self.differential.run = lambda command, args, cwd: (
+            calls.append(list(args)), (0, b"", b""))[1]
+        argv = sys.argv
+        out = io.StringIO()
+        try:
+            sys.argv = ["differential.py", "--cpp", "fake-cpp", "--java", "fake-java",
+                        "--conformance-dir", str(self.tmp)]
+            with contextlib.redirect_stdout(out):
+                code = self.differential.main()
+        finally:
+            sys.argv = argv
+        self.assertEqual(1, code)
+        text = out.getvalue()
+        self.assertIn("MISMATCH base/ghost", text)
+        self.assertIn("indexed case directory not found", text)
+        self.assertEqual([], calls)
 
 
 if __name__ == "__main__":
