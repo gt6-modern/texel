@@ -486,6 +486,105 @@ class ConformanceGateGuardTest(unittest.TestCase):
             self.conformance.CONF = old
 
 
+    def test_targets_of_bindings_form_rejects_flat_object(self):
+        corpus = self.make_corpus()
+        index = corpus / "v1" / "CASES.tsv"
+        index.write_text("case\tform\nbindings-flat\tbindings\n", encoding="utf-8")
+        case = corpus / "v1" / "cases" / "bindings-flat"
+        case.mkdir(parents=True)
+        (case / "bindings.json").write_text('{"base_color": "B87333FF"}', encoding="utf-8")
+        old = self.conformance.CONF
+        try:
+            self.conformance.CONF = corpus
+            with self.assertRaises(ValueError) as caught:
+                self.conformance.targets_of(case)
+            self.assertIn("targets array", str(caught.exception))
+            # 非 form=bindings（或未索引）的扁平对象仍按单目标通过。
+            index.write_text("case\tform\nbindings-flat\tsingle\n", encoding="utf-8")
+            self.assertEqual([(None, {"base_color": "B87333FF"})],
+                             self.conformance.targets_of(case))
+            index.unlink()
+            self.assertEqual([(None, {"base_color": "B87333FF"})],
+                             self.conformance.targets_of(case))
+        finally:
+            self.conformance.CONF = old
+
+    def test_targets_of_bindings_form_requires_bindings_file(self):
+        corpus = self.make_corpus()
+        index = corpus / "v1" / "CASES.tsv"
+        index.write_text("case\tform\nbindings-missing\tbindings\n", encoding="utf-8")
+        case = corpus / "v1" / "cases" / "bindings-missing"
+        case.mkdir(parents=True)
+        old = self.conformance.CONF
+        try:
+            self.conformance.CONF = corpus
+            with self.assertRaises(ValueError) as caught:
+                self.conformance.targets_of(case)
+            self.assertIn("targets array", str(caught.exception))
+            index.write_text("case\tform\nbindings-missing\tsingle\n", encoding="utf-8")
+            self.assertEqual([(None, {})], self.conformance.targets_of(case))
+            index.unlink()
+            self.assertEqual([(None, {})], self.conformance.targets_of(case))
+        finally:
+            self.conformance.CONF = old
+
+    def test_bindings_form_flat_object_fails_conformance_main(self):
+        corpus = self.make_corpus()
+        (corpus / "v1" / "CASES.tsv").write_text(
+            "case\tform\nbindings-flat\tbindings\n", encoding="utf-8")
+        case = corpus / "v1" / "cases" / "bindings-flat"
+        case.mkdir(parents=True)
+        (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "bindings.json").write_text('{"base_color": "B87333FF"}', encoding="utf-8")
+        (case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
+        self.assertEqual(1, code)
+        self.assertIn("FAIL v1/bindings-flat", out)
+        self.assertIn("targets array", out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+
+    def test_graph_asset_dependencies_are_not_cases(self):
+        corpus = self.make_corpus()
+        self.conformance.CONF = corpus
+        graph = corpus / "v1" / "cases" / "graph-asset-names"
+        graph.mkdir(parents=True)
+        (graph / "entry.pxl").write_text("{}", encoding="utf-8")
+        (graph / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        parts = graph / "parts"
+        parts.mkdir()
+        (parts / "entry.pxl").write_text("{}", encoding="utf-8")
+        (parts / "expected.error").write_text("PXL006\n", encoding="utf-8")
+        neg = corpus / "v1" / "cases" / "negative" / "neg-x"
+        neg.mkdir(parents=True)
+        (neg / "entry.pxl").write_text("{}", encoding="utf-8")
+        (neg / "expected.error").write_text("PXL006\n", encoding="utf-8")
+        enumerated = [(case_dir.name, mode)
+                      for _suite, case_dir, mode in self.conformance.cases(["v1"])]
+        self.assertIn(("graph-asset-names", "compile"), enumerated)
+        self.assertIn(("neg-x", "negative"), enumerated)
+        self.assertNotIn("parts", [name for name, _mode in enumerated])
+
+    def test_batch_member_asset_subdirectories_are_not_cases(self):
+        corpus = self.make_corpus()
+        self.conformance.CONF = corpus
+        batch = self.make_batch("batch-graph", ["alpha"])
+        member = batch / "members" / "alpha"
+        (member / "expected.pxl").write_text("{}", encoding="utf-8")
+        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        sub = member / "sub"
+        sub.mkdir()
+        (sub / "entry.pxl").write_text("{}", encoding="utf-8")
+        (sub / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        enumerated = [(case_dir.name, mode)
+                      for _suite, case_dir, mode in self.conformance.cases(["base"])]
+        self.assertIn(("batch-graph", "batch"), enumerated)
+        self.assertIn(("alpha", "compile"), enumerated)
+        self.assertNotIn("sub", [name for name, _mode in enumerated])
+        self.assertNotIn("members", [name for name, _mode in enumerated])
+        self.assertNotIn(("batch-graph", "compile"), enumerated,
+                         "a batch parent is registered as batch only")
+
+
 class DeterminismGateGuardTest(unittest.TestCase):
     def setUp(self):
         self.determinism = load("determinism")
@@ -554,6 +653,43 @@ class DeterminismGateGuardTest(unittest.TestCase):
             self.determinism.corpus.targets_of = original_targets
             self.determinism.corpus.bind_args = original_bind
         self.assertTrue(failures, "successful exit with no output must not pass the gate")
+
+    def test_invalid_bindings_are_reported_not_raised(self):
+        corpus = self.tmp / "corpus"
+        (corpus / "cases").mkdir(parents=True)
+        (corpus / "v1" / "cases").mkdir(parents=True)
+        (corpus / "v1" / "CASES.tsv").write_text(
+            "case\tform\nbindings-flat\tbindings\n", encoding="utf-8")
+        case = corpus / "v1" / "cases" / "bindings-flat"
+        case.mkdir(parents=True)
+        (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "bindings.json").write_text('{"base_color": "B87333FF"}', encoding="utf-8")
+        (case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        old = self.determinism.corpus.CONF
+        try:
+            self.determinism.corpus.CONF = corpus
+            compared, was_skipped, failures = self.determinism.check_case(
+                "no-such-binary", "v1", case, "compile", self.tmp / "work")
+            self.assertEqual(0, compared)
+            self.assertFalse(was_skipped)
+            self.assertEqual(1, len(failures))
+            self.assertEqual("v1/bindings-flat", failures[0][0])
+            self.assertIn("invalid bindings", failures[0][1])
+            argv = sys.argv
+            out = io.StringIO()
+            try:
+                sys.argv = ["determinism.py", "--binary", str(corpus / "no-such-binary"),
+                            "--conformance-dir", str(corpus),
+                            "--work-dir", str(self.tmp / "work")]
+                with contextlib.redirect_stdout(out):
+                    code = self.determinism.main()
+            finally:
+                sys.argv = argv
+            self.assertEqual(1, code)
+            self.assertIn("v1/bindings-flat", out.getvalue())
+            self.assertIn("invalid bindings", out.getvalue())
+        finally:
+            self.determinism.corpus.CONF = old
 
 
 

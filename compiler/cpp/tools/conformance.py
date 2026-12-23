@@ -244,7 +244,13 @@ def targets_of(case_dir):
     name is part of the expectation and must not be flattened away.
     """
     path = case_dir / "bindings.json"
+    # §13.3.3 的 >=2 target 是「按索引声明了 form=bindings」的强制契约：必须在两个
+    # early return 之前取到 form，否则缺少 bindings.json 或扁平对象都会绕过检查。
+    form = _case_index_form(case_dir)
     if not path.exists():
+        if form == "bindings":
+            raise ValueError("form=bindings requires bindings.json with a targets array"
+                             " of at least 2 targets: " + str(path))
         return [(None, {})]
     loaded = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(loaded, dict):
@@ -276,9 +282,12 @@ def targets_of(case_dir):
             out.append((name, bindings))
         # 规范 Extension §13.3.3：form=bindings 额外要求至少两个 target；索引里声明了
         # form 却只给一个 target 时，不能把它当成普通多 target 用例静默放行。
-        if _case_index_form(case_dir) == "bindings" and len(out) < 2:
+        if form == "bindings" and len(out) < 2:
             raise ValueError("form=bindings requires at least 2 targets: " + str(path))
         return out
+    if form == "bindings":
+        raise ValueError("form=bindings requires an explicit targets array, not a flat"
+                         " bindings object: " + str(path))
     return [(None, loaded)]
 
 
@@ -389,19 +398,32 @@ def cases(suites):
             # os.walk 对不存在的目录直接产出空序列：不拦住的话，--conformance-dir 指错
             # 会打印 "passed 0, skipped 0, failed 0" 并以 exit 0 退出——门禁撒谎。
             raise SystemExit("conformance corpus directory not found: " + str(base))
-        for dirpath, dirnames, filenames in os.walk(str(base)):
-            dirnames.sort()
-            case_dir = Path(dirpath)
-            names = set(filenames)
+        # 一个用例目录是叶子边界：图形/批成员的资产依赖（如 parts/entry.pxl）按其逻辑路径
+        # 放在用例目录之下，递归下降会把它们误当成独立用例（§13.3.1 没有保留这些名字）。
+        artifact_names = (set(DOCUMENT_NAMES) | {"input.png", "expected.error",
+                                                "bindings.json", "expected.dependencies.tsv"})
+
+        def visit(case_dir):
+            names = {path.name for path in case_dir.iterdir() if path.is_file()}
             if "manifest.tsv" in names:
+                # 批父目录只登记为 batch，不额外按自身产物分类，也不把父目录当普通容器。
                 out.append((suite, case_dir, "batch"))
-            # expected.pixels.sha256 is included so an orphaned positive (its document
-            # deleted) is still enumerated and fails in check_case instead of vanishing.
-            if not (names & (set(DOCUMENT_NAMES) | {"input.png", "expected.error",
-                                                   "bindings.json", "expected.dependencies.tsv"}
-                             | set(pixel_oracle_names(names)))):
-                continue
-            out.append((suite, case_dir, classify(case_dir)))
+                members_root = case_dir / "members"
+                if members_root.is_dir() and not members_root.is_symlink():
+                    for member in sorted(members_root.iterdir(), key=lambda p: p.name):
+                        if member.is_dir() and not member.is_symlink():
+                            visit(member)
+                return
+            if names & (artifact_names | set(pixel_oracle_names(names))):
+                out.append((suite, case_dir, classify(case_dir)))
+                return
+            for child in sorted(case_dir.iterdir(), key=lambda p: p.name):
+                if child.is_dir() and not child.is_symlink():
+                    visit(child)
+
+        for child in sorted(base.iterdir(), key=lambda p: p.name):
+            if child.is_dir() and not child.is_symlink():
+                visit(child)
     return out
 
 

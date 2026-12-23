@@ -81,7 +81,13 @@ def check_case(binary, suite, case_dir, mode, tmpdir):
         return 0, True, []
     deps = case_dir / "expected.dependencies.tsv"
     failures = []
-    targets = corpus.targets_of(case_dir)
+    try:
+        targets = corpus.targets_of(case_dir)
+    except (OSError, ValueError) as error:
+        # 损坏的 bindings.json / form=bindings 缺 target 是语料失败，不是门禁崩溃：
+        # 不抓就会在整个线程池里抛出，连一行判定都不打印。
+        return 0, False, [(suite + "/" + case_dir.name,
+                            "invalid bindings: " + str(error), "")]
     for target, values in targets:
         label = suite + "/" + case_dir.name
         if target is not None:
