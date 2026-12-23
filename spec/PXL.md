@@ -1503,10 +1503,12 @@ resolver 不得搜索备用目录、不得读环境变量、不得联网。
 上述结果描述依赖语义；标准文件系统 resolver 的宿主权限、锁或读取失败按 Extension §8.4 单独传播，
 不得折算成 `MISSING` 或文档超限。
 
+「大小写折叠」只指 ASCII `A`–`Z` 与 `a`–`z` 的互换；逻辑路径段只含 ASCII（Extension §7），因此磁盘上非 ASCII 的名字（例如 U+212A KELVIN SIGN `\u212a`）与任何 ASCII 段都不构成折叠相等，按不相等处理。实现不得使用 locale、Unicode 大小写表或宿主语言的 Unicode 折叠原语。
+
 ### Extension §8.3 平台无关的内存 resolver fixture
 
 conformance 使用**内存** resolver：它以逻辑路径为键保存字节，**同时保存每个路径段的原始拼写**。
-判定固定为：完全一致 → `OK`；仅大小写折叠后相等 → `CASE_MISMATCH`；否则 `MISSING`。
+判定固定为：完全一致 → `OK`；仅 ASCII 大小写折叠后相等 → `CASE_MISMATCH`；否则 `MISSING`。
 因此大小写规则与 `..` 逃逸都能在**平台无关**的语料里判定（PRD Extension §13.2）。
 
 ### Extension §8.4 标准文件系统 resolver（只进平台测试）

@@ -107,7 +107,7 @@ Logical paths are relative, slash-separated, lowercase portable paths. Empty seg
 
 ## Extension §8 Asset root and resolver
 
-Compilation receives one entry logical path, one explicit asset resolver/root, and entry bindings. Resolver results distinguish `OK`, `MISSING`, `CASE_MISMATCH`, and `ESCAPE`. Host I/O failures are not language-format errors and are mapped to stable CLI errors. The filesystem resolver must prevent symlink, junction, and other reparse-point escapes, and must still spell-check every logical path segment on a case-insensitive filesystem, without relying on directory traversal order. Hardlinks are deliberately outside this rule: they do not create a path divergence, so a containment test cannot see them (see the normative text for the same statement).
+Compilation receives one entry logical path, one explicit asset resolver/root, and entry bindings. Resolver results distinguish `OK`, `MISSING`, `CASE_MISMATCH`, and `ESCAPE`. Host I/O failures are not language-format errors and are mapped to stable CLI errors. The filesystem resolver must prevent symlink, junction, and other reparse-point escapes, and must still spell-check every logical path segment on a case-insensitive filesystem, without relying on directory traversal order. Hardlinks are deliberately outside this rule: they do not create a path divergence, so a containment test cannot see them (see the normative text for the same statement). Case folding is ASCII-only (`A`–`Z` <-> `a`–`z`); logical path segments are ASCII, so a non-ASCII on-disk name such as U+212A KELVIN SIGN is never a folded match and classifies as `MISSING`; locale or Unicode case tables must not be used.
 
 ## Extension §9 Dependency graph and manifest
 

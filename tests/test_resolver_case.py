@@ -138,5 +138,48 @@ class AmbiguousAliasTerminationTest(unittest.TestCase):
             shutil.rmtree(base, ignore_errors=True)
 
 
+class AsciiCaseFoldingTest(unittest.TestCase):
+    """§8.2：折叠只指 ASCII A-Z 与 a-z 的互换；非 ASCII 名字（如 U+212A）不与 ASCII 段折叠相等。"""
+
+    def test_memory_resolver_non_ascii_on_disk_name_is_missing(self):
+        mem = resolver.MemoryResolver({"\u212a.pxl": b"x"})
+        self.assertEqual(resolver.MISSING, mem.fetch("k.pxl")[0])
+        self.assertEqual(resolver.OK, mem.fetch("\u212a.pxl")[0])
+
+    def test_memory_resolver_ascii_folding_unchanged(self):
+        mem = resolver.MemoryResolver({"K.pxl": b"x"})
+        self.assertEqual(resolver.CASE_MISMATCH, mem.fetch("k.pxl")[0])
+
+    def test_filesystem_resolver_non_ascii_name_is_missing(self):
+        base = WORK / "ascii_fold_kelvin"
+        if base.exists():
+            shutil.rmtree(base)
+        root = base / "root"
+        root.mkdir(parents=True)
+        try:
+            (root / "\u212a.pxl").write_text("hello", encoding="utf-8")
+            if not (root / "\u212a.pxl").exists() or (root / "k.pxl").exists():
+                self.skipTest("宿主文件系统把 U+212A 与 k 视为同一名字")
+            resolver_ = resolver.FileSystemResolver(root)
+            self.assertEqual(resolver.MISSING, resolver_.fetch("k.pxl")[0])
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    def test_filesystem_resolver_ascii_case_mismatch_unchanged(self):
+        base = WORK / "ascii_fold_upper"
+        if base.exists():
+            shutil.rmtree(base)
+        root = base / "root"
+        root.mkdir(parents=True)
+        try:
+            (root / "K.pxl").write_text("hello", encoding="utf-8")
+            if "K.pxl" not in os.listdir(str(root)):
+                self.skipTest("宿主文件系统改写了 K.pxl 的目录项拼写")
+            resolver_ = resolver.FileSystemResolver(root)
+            self.assertEqual(resolver.CASE_MISMATCH, resolver_.fetch("k.pxl")[0])
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

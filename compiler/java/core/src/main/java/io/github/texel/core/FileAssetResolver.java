@@ -168,7 +168,7 @@ public final class FileAssetResolver implements AssetResolver {
                 candidates.add(segment);
             }
             for (String child : children) {
-                if (!child.equals(segment) && child.equalsIgnoreCase(segment)) {
+                if (!child.equals(segment) && AsciiFold.equalsIgnoreCase(child, segment)) {
                     candidates.add(child);
                 }
             }

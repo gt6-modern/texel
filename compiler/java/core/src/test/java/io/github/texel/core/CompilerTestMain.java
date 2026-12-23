@@ -103,6 +103,10 @@ public final class CompilerTestMain {
                         "折叠后才相等的键也算拼写不匹配");
                 equal(AssetResolver.Status.MISSING, mem.resolve("Parts/missing.pxl").status(),
                         "折叠目录+不存在末段 → 整条路径不存在，MISSING");
+                MemoryAssetResolver asciiOnly = MemoryAssetResolver.of(
+                        java.util.Collections.singletonMap("\u212a.pxl", "x".getBytes(UTF8)));
+                equal(AssetResolver.Status.MISSING, asciiOnly.resolve("k.pxl").status(),
+                        "ASCII-only 折叠：磁盘上的 U+212A KELVIN SIGN 与 k 不构成折叠相等");
             }
         });
         run("v1.resolver-file-case-scope", new Body() {
@@ -118,6 +122,9 @@ public final class CompilerTestMain {
                         "整条路径折叠后与现有文件相等 → CASE_MISMATCH");
                 equal(AssetResolver.Status.MISSING, resolver.resolve("Parts/missing.pxl").status(),
                         "折叠目录+不存在末段 → MISSING");
+                java.nio.file.Files.write(root.resolve("\u212a.pxl"), "x".getBytes(UTF8));
+                equal(AssetResolver.Status.MISSING, resolver.resolve("k.pxl").status(),
+                        "ASCII-only 折叠：磁盘上 U+212A KELVIN SIGN 与 k 不折叠相等 → MISSING");
             }
         });
         run("v1.resolver-case-sibling-fallback", new Body() {

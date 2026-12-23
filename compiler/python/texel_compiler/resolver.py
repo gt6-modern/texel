@@ -4,7 +4,7 @@ core 只依赖抽象 resolver,不直接搜索文件系统。resolver 对逻辑�
 OK / MISSING / CASE_MISMATCH / ESCAPE。
 
 * MemoryResolver:conformance 用。以逻辑路径为键存字节,**同时保存每个路径段的原始拼写**;
-  完全一致才 OK,仅大小写折叠后相等即 CASE_MISMATCH。它让大小写规则在平台无关的语料里
+  完全一致才 OK,仅 ASCII 大小写折叠后相等即 CASE_MISMATCH。它让大小写规则在平台无关的语料里
   可判定(§13.3.2),不依赖宿主文件系统是否大小写敏感。
 * FileSystemResolver:CLI 用。逐段枚举真实目录并按 ASCII 精确比较拼写,用路径段关系判断
   是否落在 root 内(不做字符串前缀判断),拒绝经 symlink/junction 逃出 root 的目标。
@@ -19,6 +19,21 @@ CASE_MISMATCH = "CASE_MISMATCH"
 ESCAPE = "ESCAPE"
 
 
+def _ascii_fold(text):
+    """只折叠 ASCII A-Z -> a-z（Extension §8.2）：非 ASCII 字符原样保留。
+
+    逻辑路径段只含 ASCII（Extension §7）；磁盘上非 ASCII 的名字（如 U+212A）
+    与任何 ASCII 段都不构成折叠相等，不得使用 str.lower 等 Unicode 折叠原语。
+    """
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if 65 <= code <= 90:
+            code += 32
+        out.append(chr(code))
+    return "".join(out)
+
+
 class MemoryResolver(object):
     """以逻辑路径为键的内存 resolver。"""
 
@@ -29,7 +44,7 @@ class MemoryResolver(object):
         self.spelling = dict(spelling or {})
         folded = {}
         for key in sorted(self.files):
-            folded.setdefault(key.lower(), []).append(key)
+            folded.setdefault(_ascii_fold(key), []).append(key)
         self._folded = folded
 
     def fetch(self, logical_path):
@@ -38,7 +53,7 @@ class MemoryResolver(object):
             if actual == logical_path:
                 return OK, self.files[actual]
             return CASE_MISMATCH, None
-        if self._folded.get(logical_path.lower()):
+        if self._folded.get(_ascii_fold(logical_path)):
             return CASE_MISMATCH, None
         return MISSING, None
 
@@ -123,13 +138,13 @@ class FileSystemResolver(object):
             # 走不通或终点不是常规文件时，仍要按排序顺序试本段的折叠兄弟项——否则区分大小写
             # 的文件系统上存在一个无关的空目录项（root/parts/ 与 root/Parts/blade.pxl 并存）
             # 就会把 CASE_MISMATCH 变成 MISSING（与 C++ resolver.cpp 的候选列表一致）。
-            folded_segment = segment.lower()
+            folded_segment = _ascii_fold(segment)
             candidates = []
             if segment in names:
                 candidates.append((segment, False))
             candidates.extend(
                 (name, True) for name in names
-                if name != segment and name.lower() == folded_segment)
+                if name != segment and _ascii_fold(name) == folded_segment)
             if not candidates:
                 return MISSING, None
             if len(candidates) == 1:
