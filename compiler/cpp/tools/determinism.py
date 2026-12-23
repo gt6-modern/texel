@@ -110,9 +110,8 @@ def check_case(binary, suite, case_dir, mode, tmpdir):
 
 
 def main():
-    default_binary = Path(__file__).resolve().parents[1] / "build" / "texel-compiler-cpp"
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default=str(default_binary))
+    parser.add_argument("--binary", default=str(corpus.default_binary_path()))
     parser.add_argument("--suite", action="append", choices=["base", "v1"], default=None)
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--conformance-dir", default=None)

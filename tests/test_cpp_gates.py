@@ -7,15 +7,33 @@ reporting green while observing nothing (relative work dirs, missing baselines, 
 import importlib.util
 import contextlib
 import io
+import json
 import os
 import shutil
+import struct
 import sys
 import unittest
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = ROOT / "compiler" / "cpp" / "tools"
 WORK = ROOT / "tests" / "_tmp" / "cpp_gates"
+
+
+def minimal_png(width, height, rgba):
+    """A contract-6 writer-layout PNG: RGBA8, filter 0 on every row, IHDR/IDAT/IEND."""
+    def chunk(name, payload):
+        return (struct.pack(">I", len(payload)) + name + payload
+                + struct.pack(">I", zlib.crc32(name + payload) & 0xffffffff))
+    raw = bytearray()
+    stride = width * 4
+    for row in range(height):
+        raw.append(0)
+        raw.extend(rgba[row * stride:(row + 1) * stride])
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b""))
 
 
 def load(name):
@@ -367,6 +385,106 @@ class ConformanceGateGuardTest(unittest.TestCase):
         self.assertEqual(1, len(report.failures))
         self.assertIn("stderr lacks the expected reason", report.failures[0])
 
+    def write_size_case(self, name, body):
+        case = self.tmp / name
+        case.mkdir()
+        (case / "entry.pxl").write_bytes(body)
+        return case
+
+    def test_size_from_document_accepts_bom_and_integral_floats(self):
+        case = self.write_size_case(
+            "bom-float", b'\xef\xbb\xbf{"width": 4.0, "height": 2.0}')
+        self.assertEqual((4, 2), self.conformance._size_from_document(case))
+
+    def test_size_from_document_rejects_non_integral_float(self):
+        case = self.write_size_case("half-float", b'{"width": 4.5, "height": 2.0}')
+        self.assertIsNone(self.conformance._size_from_document(case))
+
+    def test_size_from_document_keeps_direct_integers(self):
+        case = self.write_size_case("int-size", b'{"width": 4, "height": 2}')
+        self.assertEqual((4, 2), self.conformance._size_from_document(case))
+
+    def test_positive_missing_expected_size_is_failure(self):
+        case = self.tmp / "no-size"
+        case.mkdir()
+        (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        png = minimal_png(4, 2, bytes(4 * 2 * 4))
+        (self.tmp / "work").mkdir()
+
+        def fake(binary, argv, workdir):
+            Path(argv[argv.index("-o") + 1]).write_bytes(png)
+            return 0, "", ""
+
+        self.conformance.run = fake
+        report = self.conformance.Report()
+        self.conformance.check_case("stub", "base", case, "compile", report, self.tmp / "work")
+        self.assertEqual(0, report.ok)
+        self.assertEqual(1, len(report.failures), report.failures)
+        self.assertIn("cannot determine expected size", report.failures[0])
+
+    def write_bindings(self, case_dir, targets):
+        case_dir.mkdir(parents=True, exist_ok=True)
+        (case_dir / "bindings.json").write_text(
+            json.dumps({"targets": targets}), encoding="utf-8")
+
+    def test_targets_of_rejects_duplicate_names(self):
+        case = self.tmp / "dup-targets"
+        self.write_bindings(case, [{"name": "copper", "bindings": {}},
+                                   {"name": "copper", "bindings": {}}])
+        with self.assertRaises(ValueError):
+            self.conformance.targets_of(case)
+
+    def test_targets_of_rejects_invalid_name(self):
+        case = self.tmp / "bad-name"
+        self.write_bindings(case, [{"name": "Bad Name", "bindings": {}}])
+        with self.assertRaises(ValueError):
+            self.conformance.targets_of(case)
+
+    def test_targets_of_bindings_form_requires_two_targets(self):
+        corpus = self.make_corpus()
+        (corpus / "v1" / "CASES.tsv").write_text(
+            "case\tform\nbindings-one\tbindings\n", encoding="utf-8")
+        case = corpus / "v1" / "cases" / "bindings-one"
+        self.write_bindings(case, [{"name": "only", "bindings": {}}])
+        old = self.conformance.CONF
+        try:
+            self.conformance.CONF = corpus
+            with self.assertRaises(ValueError):
+                self.conformance.targets_of(case)
+        finally:
+            self.conformance.CONF = old
+
+    def test_targets_of_bindings_form_single_target_accepted_without_bindings_form(self):
+        corpus = self.make_corpus()
+        index = corpus / "v1" / "CASES.tsv"
+        index.write_text("case\tform\nbindings-one\tsingle\n", encoding="utf-8")
+        case = corpus / "v1" / "cases" / "bindings-one"
+        self.write_bindings(case, [{"name": "only", "bindings": {}}])
+        old = self.conformance.CONF
+        try:
+            self.conformance.CONF = corpus
+            self.assertEqual([("only", {})], self.conformance.targets_of(case))
+            index.unlink()
+            self.assertEqual([("only", {})], self.conformance.targets_of(case))
+        finally:
+            self.conformance.CONF = old
+
+    def test_targets_of_bindings_form_accepts_two_distinct_targets(self):
+        corpus = self.make_corpus()
+        (corpus / "v1" / "CASES.tsv").write_text(
+            "case\tform\nbindings-two\tbindings\n", encoding="utf-8")
+        case = corpus / "v1" / "cases" / "bindings-two"
+        self.write_bindings(case, [{"name": "copper", "bindings": {"base_color": "B87333FF"}},
+                                   {"name": "iron", "bindings": {}}])
+        old = self.conformance.CONF
+        try:
+            self.conformance.CONF = corpus
+            self.assertEqual([("copper", {"base_color": "B87333FF"}), ("iron", {})],
+                             self.conformance.targets_of(case))
+        finally:
+            self.conformance.CONF = old
+
 
 class DeterminismGateGuardTest(unittest.TestCase):
     def setUp(self):
@@ -548,6 +666,74 @@ class DifferentialOnlyFilterTest(unittest.TestCase):
         # differential runs both CLIs per target (cpp + java): one target is two calls.
         self.assertEqual(2, len(calls), "one member target must be compared with --only parent")
         self.assertIn("compared 1, mismatches 0", out.getvalue())
+
+    def test_pixels_passes_deps_dash_and_compares_stdout(self):
+        (self.tmp / "v1" / "cases").mkdir(parents=True)
+        case = self.tmp / "cases" / "diff-case"
+        case.mkdir(parents=True)
+        (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        self.corpus.CONF = self.tmp
+        calls = []
+        png = minimal_png(1, 1, bytes([0, 0, 0, 0]))
+
+        def fake(command, args, cwd):
+            calls.append(list(args))
+            if "compile" in args:
+                Path(args[args.index("-o") + 1]).write_bytes(png)
+            stdout = b"cpp manifest" if "cpp" in command[0] else b"java manifest"
+            return 0, stdout, b""
+
+        self.differential.run = fake
+        argv = sys.argv
+        out = io.StringIO()
+        try:
+            sys.argv = ["differential.py", "--cpp", "fake-cpp", "--java", "fake-java",
+                        "--pixels", "--only", "diff-case",
+                        "--work-dir", str(self.tmp / "work")]
+            with contextlib.redirect_stdout(out):
+                code = self.differential.main()
+        finally:
+            sys.argv = argv
+        self.assertNotEqual(0, code)
+        self.assertIn("MISMATCH", out.getvalue())
+        self.assertTrue(any("check" in args for args in calls), calls)
+        self.assertTrue(any("compile" in args for args in calls), calls)
+        for args in calls:
+            self.assertIn("--deps", args, args)
+            self.assertEqual("-", args[args.index("--deps") + 1], args)
+
+
+class DefaultBinaryPathTest(unittest.TestCase):
+    def setUp(self):
+        self.conformance = load("conformance")
+        shutil.rmtree(str(WORK), ignore_errors=True)
+        self.tmp = WORK / "default_binary" / str(os.getpid())
+        self.tmp.mkdir(parents=True)
+
+    def tearDown(self):
+        shutil.rmtree(str(self.tmp), ignore_errors=True)
+        shutil.rmtree(str(WORK), ignore_errors=True)
+
+    def binary_name(self):
+        return "texel-compiler-cpp" + (".exe" if os.name == "nt" else "")
+
+    def test_prefers_existing_release_candidate(self):
+        root = self.tmp / "release"
+        release = root / "build" / "cpp" / "Release" / self.binary_name()
+        release.parent.mkdir(parents=True)
+        release.write_bytes(b"")
+        self.assertEqual(release, self.conformance.default_binary_path(root))
+
+    def test_falls_back_to_build_cpp_candidate(self):
+        root = self.tmp / "empty"
+        root.mkdir()
+        self.assertEqual(root / "build" / "cpp" / self.binary_name(),
+                         self.conformance.default_binary_path(root))
+
+    def test_real_root_points_under_root_build_cpp(self):
+        path = self.conformance.default_binary_path()
+        under = ROOT / "build" / "cpp"
+        self.assertIn(path.parent, (under, under / "Release"), str(path))
 
 
 if __name__ == "__main__":

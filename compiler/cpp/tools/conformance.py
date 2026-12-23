@@ -23,7 +23,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from decimal import Decimal
 from pathlib import Path
+import re as _re
 
 ROOT = Path(__file__).resolve().parents[3]
 CONF = ROOT / "spec" / "conformance"
@@ -178,16 +180,38 @@ def _size_from_document(case_dir):
     if document is None:
         return None
     try:
-        parsed = json.loads((case_dir / document).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        text = (case_dir / document).read_text(encoding="utf-8-sig")
+        parsed = json.loads(text, parse_float=Decimal)
+    except (OSError, ValueError, ArithmeticError):
         return None
     if not isinstance(parsed, dict):
         return None
     width = parsed.get("width")
     height = parsed.get("height")
-    if (isinstance(width, int) and isinstance(height, int)
-            and not isinstance(width, bool) and not isinstance(height, bool)):
-        return (width, height)
+    width_value = _integral_dimension(width)
+    height_value = _integral_dimension(height)
+    if width_value is None or height_value is None:
+        return None
+    return (width_value, height_value)
+
+
+def _integral_dimension(value):
+    """JSON 数字 → 整数维度；只接受真正的整数值，布尔、非整数与超范围值返回 None。
+
+    parse_float=Decimal 让 4.0 保持精确十进制：不经 float 就不会有 4.000000000000001
+    这类舍入把非法尺寸洗成整数，也避免大整数被 float 截断。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return None
+        if value != value.to_integral_value():
+            return None
+        if value.adjusted() > 9:
+            return None
+        return int(value)
     return None
 
 
@@ -229,11 +253,71 @@ def targets_of(case_dir):
         targets = loaded["targets"]
         if not isinstance(targets, list) or not targets:
             raise ValueError("bindings.json targets must be a nonempty list: " + str(path))
-        return [(item.get("name"), item.get("bindings") or {}) for item in targets]
+        names = set()
+        out = []
+        for item in targets:
+            if not isinstance(item, dict):
+                raise ValueError("bindings.json target must be an object: " + str(path))
+            name = item.get("name")
+            if not isinstance(name, str) or TARGET_NAME_PATTERN.fullmatch(name) is None:
+                raise ValueError("bindings.json target name " + repr(name)
+                                 + " does not match " + TARGET_NAME_PATTERN.pattern
+                                 + ": " + str(path))
+            if name in names:
+                raise ValueError("bindings.json target name is duplicated: " + name
+                                 + " in " + str(path))
+            names.add(name)
+            bindings = item.get("bindings")
+            if bindings is None:
+                bindings = {}
+            elif not isinstance(bindings, dict):
+                raise ValueError("bindings.json bindings for target " + name
+                                 + " must be an object: " + str(path))
+            out.append((name, bindings))
+        # 规范 Extension §13.3.3：form=bindings 额外要求至少两个 target；索引里声明了
+        # form 却只给一个 target 时，不能把它当成普通多 target 用例静默放行。
+        if _case_index_form(case_dir) == "bindings" and len(out) < 2:
+            raise ValueError("form=bindings requires at least 2 targets: " + str(path))
+        return out
     return [(None, loaded)]
 
 
-import re as _re
+TARGET_NAME_PATTERN = _re.compile(r"^[a-z][a-z0-9_-]*$")
+
+
+def _case_index_form(case_dir):
+    """The corpus index `form` column for this case directory, or None when not indexed.
+
+    The base suite index is CONF/CASES.tsv (case paths relative to CONF/cases); the v1 index
+    is CONF/v1/CASES.tsv (relative to CONF/v1/cases). A missing index, missing row, or
+    missing column is not an enforcement error; it just means no form is known.
+    """
+    case_dir = Path(case_dir)
+    for cases_root, index in ((CONF / "cases", CONF / "CASES.tsv"),
+                              (CONF / "v1" / "cases", CONF / "v1" / "CASES.tsv")):
+        try:
+            relative = case_dir.resolve().relative_to(cases_root.resolve()).as_posix()
+        except ValueError:
+            continue
+        try:
+            rows = index.read_text(encoding="utf-8-sig").splitlines()
+        except OSError:
+            return None
+        if not rows:
+            return None
+        header = rows[0].split("\t")
+        if "case" not in header or "form" not in header:
+            return None
+        case_at = header.index("case")
+        form_at = header.index("form")
+        for row in rows[1:]:
+            cells = row.split("\t")
+            if len(cells) <= max(case_at, form_at):
+                continue
+            if cells[case_at] == relative:
+                return cells[form_at]
+        return None
+    return None
 
 CODE_PATTERN = _re.compile(r"PXL\d{3}")
 
@@ -630,7 +714,10 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
         # v1 索引没有 size 列：回落到入口文档自己的 width/height，别让形状断言静默跳过。
         if size is None:
             size = _size_from_document(case_dir)
-        if size is not None and (width, height) != size:
+        if size is None:
+            report.fail(label, "cannot determine expected size for " + str(entry))
+            return
+        if (width, height) != size:
             report.fail(label, "size " + str(width) + "x" + str(height) + " != " +
                          str(size[0]) + "x" + str(size[1]))
             return
@@ -652,10 +739,20 @@ def default_work_dir(binary):
     return Path(binary).resolve().parent / "texel-gate-work"
 
 
+def default_binary_path(root=None):
+    """Default compiler path under <root>/build/cpp (single- and multi-config layouts)."""
+    base = Path(root or ROOT) / "build" / "cpp"
+    name = "texel-compiler-cpp" + (".exe" if os.name == "nt" else "")
+    candidates = [base / name, base / "Release" / name]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
+
+
 def main():
-    default_binary = Path(__file__).resolve().parents[1] / "build" / "texel-compiler-cpp"
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default=str(default_binary))
+    parser.add_argument("--binary", default=str(default_binary_path()))
     parser.add_argument("--suite", action="append", choices=["base", "v1"], default=None)
     parser.add_argument("--list", action="store_true", help="enumerate only, run nothing")
     parser.add_argument("--only", default=None, help="substring filter on the case name")

@@ -98,9 +98,11 @@ def main():
         for target, values in corpus.targets_of(case_dir):
             label = suite + "/" + case_dir.name + ("" if target is None else "#" + target)
             common = ["--asset-root", str(work)] + corpus.bind_args(values)
-            ours = run(command_of(args.cpp), ["check", document] + common, work)
+            # --deps - 让两个 CLI 都把依赖清单写到 stdout：清单格式也是契约的一部分，
+            # 不传的话 stdout 恒为空，下面的 stdout 比对对清单什么都没看到。
+            ours = run(command_of(args.cpp), ["check", document, "--deps", "-"] + common, work)
             java_command = ["cmd", "/c", args.java] if args.java_wrapper else [args.java]
-            theirs = run(java_command, ["check", document] + common, work)
+            theirs = run(java_command, ["check", document, "--deps", "-"] + common, work)
             compared += 1
             if (ours[0] != theirs[0] or normalize(ours[1]) != normalize(theirs[1])
                     or normalize(ours[2]) != normalize(theirs[2])):
@@ -112,16 +114,18 @@ def main():
                     out_png = work_root / (case_dir.name + "-" + str(target) + "-" + tag + ".png")
                     if out_png.exists():
                         out_png.unlink()
-                    argv = ["compile", document, "--asset-root", str(work), "-o", str(out_png)]
-                    code, _, err = run(command, argv + corpus.bind_args(values), work)
+                    argv = ["compile", document, "--asset-root", str(work), "-o", str(out_png),
+                            "--deps", "-"]
+                    code, out, err = run(command, argv + corpus.bind_args(values), work)
                     if code != 0:
                         # 失败也要可比：比**归一化后的完整 stderr**，不能截断——两个程序名
                         # 前缀长度不同，任何定长截断都会在相同诊断上切出不同的尾巴。
-                        observed.append(("exit", code, normalize(err)))
+                        observed.append(("exit", code, normalize(err), normalize(out)))
                         continue
                     try:
                         width, height, rgba = corpus.png_ref.decode_rgba8(out_png.read_bytes())
-                        observed.append((width, height, hashlib.sha256(rgba).hexdigest()))
+                        observed.append((width, height, hashlib.sha256(rgba).hexdigest(),
+                                         normalize(out)))
                     except Exception as exc:
                         decode_failures.append((label, tag, str(exc)))
                         observed.append(None)
