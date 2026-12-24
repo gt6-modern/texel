@@ -134,6 +134,18 @@ int main() {
   check_equal(texel::escape_line("a\x01" "b"), "a\\u0001b", "text: control char escaped");
   check_equal(texel::escape_line("\x7F"), "\\u007F", "text: DEL escaped");
   check_equal(texel::escape_line("\xC2\x85"), "\\u0085", "text: NEL escaped");
+  // C1 整段 U+0080..U+009F 都是控制字符：之前只转义 U+0085，其余原样作为 UTF-8
+  // 漏进 C ABI 诊断，违反 texel.h 的单行承诺。
+  check_equal(texel::escape_line("x\xC2\x9B.pxl"), "x\\u009B.pxl",
+              "text: C1 control U+009B escaped");
+  check_equal(texel::escape_line("\xC2\x9F"), "\\u009F", "text: C1 control U+009F escaped");
+  check_equal(texel::escape_line("\xC2\xA0"), "\xC2\xA0",
+              "text: printable U+00A0 passthrough");
+  check_equal(texel::describe_code_point(0x9B), "\\u009B", "text: describe U+009B escaped");
+  check_equal(texel::describe_code_point(0x85), "\\u0085", "text: describe U+0085 escaped");
+  check_equal(texel::describe_code_point(0x9F), "\\u009F", "text: describe U+009F escaped");
+  check_equal(texel::describe_code_point(0xA0), "\xC2\xA0",
+              "text: describe U+00A0 passthrough");
   check_equal(texel::escape_line("\xE2\x80\xA8"), "\\u2028", "text: LINE SEPARATOR escaped");
   check_equal(texel::escape_line("\xE4\xBD\xA0\xE5\xA5\xBD"), "\xE4\xBD\xA0\xE5\xA5\xBD",
               "text: CJK passthrough");

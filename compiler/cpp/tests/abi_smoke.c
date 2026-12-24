@@ -257,6 +257,24 @@ int main(void) {
     if (!ok) return 1;
   }
 
+  /* C ABI diagnostics must escape every control character, including the C1 block
+     U+0080..U+009F: U+009B becomes the ASCII sequence \\u009B and the raw UTF-8
+     bytes C2 9B never leak into texel_result_error_message. */
+  {
+    texel_result* escaped = NULL;
+    const int escaped_status = texel_compile("x\xC2\x9B.pxl", NULL, NULL, &escaped);
+    const char* escaped_code = escaped != NULL ? texel_result_error_code(escaped) : NULL;
+    const char* escaped_message =
+        escaped != NULL ? texel_result_error_message(escaped) : NULL;
+    const int ok = escaped_status != TEXEL_OK && escaped_status == TEXEL_FORMAT_ERROR
+        && escaped != NULL && escaped_code != NULL
+        && strcmp(escaped_code, "PXL008") == 0 && escaped_message != NULL
+        && strstr(escaped_message, "\\u009B") != NULL
+        && strstr(escaped_message, "\xC2\x9B") == NULL;
+    texel_result_free(escaped);
+    if (!ok) return 1;
+  }
+
   /* A valid document with one 64 KiB sprite name, shared by a handful of stamps,
      must compile through the C ABI and stamp its pixel. */
   if (!long_sprite_name_ok()) return 1;

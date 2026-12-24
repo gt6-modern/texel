@@ -109,6 +109,7 @@ std::string usage_text() {
       + "  --deps FILE        写出依赖清单,FILE 为 - 时写到标准输出\n"
       + "  -o, --out OUT      输出路径\n"
       + "  --json             只与 capabilities 合用:打印能力档案\n"
+      + "  --                 其后的参数一律视为位置参数(入口逻辑路径可以 - 开头)\n"
       + "\n"
       + "一次调用只编译一个入口;批量请由构建脚本(UE 的 UAT 前置步骤、Unity 的\n"
       + "IPreprocessBuildWithReport)逐个驱动,这样每个资产的失败也不会拖垮整批。\n"
@@ -1180,12 +1181,19 @@ int run_main(const std::vector<NativeString>& args) {
     return usage("未知子命令 " + options.mode);
   }
   std::map<std::string, std::string> binds;
+  // `--` 之后不再识别选项：入口逻辑路径允许以 '-' 开头（与 Java CLI 的 Main.java:83 一致）。
+  bool literal = false;
   for (std::size_t i = 1; i < args.size(); ++i) {
     const NativeString& argument = args[i];
+    if (!literal && native_equals(argument, "--")) {
+      literal = true;
+      continue;
+    }
     const bool has_value = i + 1 < args.size();
-    if (native_equals(argument, "--asset-root") || native_equals(argument, "--deps")
-        || native_equals(argument, "-o") || native_equals(argument, "--out")
-        || native_equals(argument, "--bind")) {
+    if (!literal
+        && (native_equals(argument, "--asset-root") || native_equals(argument, "--deps")
+            || native_equals(argument, "-o") || native_equals(argument, "--out")
+            || native_equals(argument, "--bind"))) {
       if (!has_value) {
         return usage(native_to_utf8_display(argument) + " 缺少参数");
       }
@@ -1227,7 +1235,7 @@ int run_main(const std::vector<NativeString>& args) {
       }
       continue;
     }
-    if (!argument.empty() && argument[0] == static_cast<NativeChar>('-')) {
+    if (!literal && !argument.empty() && argument[0] == static_cast<NativeChar>('-')) {
       return usage("未知选项 " + native_to_utf8_display(argument));
     }
     // 入口的存在与否按「是否见过操作数」判定，不按值是否为空：空串入口会漏过重复判定，

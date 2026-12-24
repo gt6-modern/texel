@@ -16,9 +16,15 @@ from pathlib import Path
 from importer import __main__ as main_mod
 from importer import extract_png
 from importer.__main__ import collect_inputs
-from pxl_oracle import render_pxl_text
 
-ROOT = Path(__file__).resolve().parent.parent
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    # pxl_oracle 与测试同目录:直接 `python -m unittest tests.test_cli` 时 tests/ 不在
+    # sys.path 上,不补这一条模块会在导入期就失败。
+    sys.path.insert(0, str(TESTS_DIR))
+from pxl_oracle import render_pxl_text  # noqa: E402
+
+ROOT = TESTS_DIR.parent
 FIXTURE = ROOT / "spec" / "conformance" / "cases" / "syn-16x16-tricolor" / "input.png"
 
 #: 临时目录放在仓库内(`.gitignore` 已忽略):系统 temp 在本机的沙箱下删除会被拒。
@@ -702,6 +708,104 @@ class CliTest(unittest.TestCase):
 
     def test_no_input_is_a_usage_error(self):
         self.assertEqual(2, run_cli().returncode)
+
+
+CPP_CLI_CANDIDATES = (
+    ROOT / "build" / "win" / "Release" / "texel-compiler-cpp.exe",
+    ROOT / "build" / "win" / "Release" / "texel-compiler-cpp",
+    ROOT / "build" / "win" / "texel-compiler-cpp.exe",
+    ROOT / "build" / "cpp" / "Release" / "texel-compiler-cpp.exe",
+    ROOT / "build" / "cpp" / "Release" / "texel-compiler-cpp",
+    ROOT / "build" / "cpp" / "texel-compiler-cpp.exe",
+    ROOT / "build" / "cpp" / "texel-compiler-cpp",
+)
+
+
+def find_cpp_cli():
+    override = os.environ.get("TEXEL_CPP_CLI")
+    candidates = ([Path(override)] if override else []) + list(CPP_CLI_CANDIDATES)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+class CppCliTerminatorTest(unittest.TestCase):
+    """F10：C++ CLI 用 `--` 结束选项解析,入口逻辑路径可以 '-' 开头。"""
+
+    ENTRY = (
+        '{"format":"PXL","version":1,"encoding":"char","width":1,"height":1,'
+        '"palette":["FF0000FF"],"layers":[{"name":"base","blend":"normal",'
+        '"ops":[{"op":"fill","slot":1}]}]}\n'
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cli = find_cpp_cli()
+        if cls.cli is None:
+            raise unittest.SkipTest("texel-compiler-cpp 未构建,跳过 C++ CLI 回归")
+
+    def setUp(self):
+        self.sandbox = ROOT / "tests" / "_sandbox" / (
+            "cpp-cli-%d-%s" % (os.getpid(), self._testMethodName))
+        shutil.rmtree(str(self.sandbox), ignore_errors=True)
+        self.root = self.sandbox / "root"
+        self.root.mkdir(parents=True)
+        (self.root / "-entry.pxl").write_text(self.ENTRY, encoding="utf-8")
+        self.addCleanup(shutil.rmtree, str(self.sandbox), True)
+
+    def run_cpp_cli(self, *args):
+        return subprocess.run(
+            [str(self.cli)] + [str(arg) for arg in args],
+            cwd=str(self.sandbox), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+
+    def test_check_accepts_hyphen_entry_after_double_dash(self):
+        # check 本身不产出;清单走 --deps - 写到标准输出。
+        completed = self.run_cpp_cli(
+            "check", "--asset-root", self.root, "--deps", "-", "--", "-entry.pxl")
+        stderr = completed.stderr.decode("utf-8", "replace")
+        self.assertEqual(0, completed.returncode, stderr)
+        lines = completed.stdout.decode("utf-8").splitlines()
+        self.assertTrue(lines, "check --deps - 应当打印清单")
+        columns = lines[0].split("\t")
+        self.assertEqual("entry", columns[0], lines[0])
+        self.assertEqual("-entry.pxl", columns[2], lines[0])
+
+        # 不带 --deps - 时同样接受 `--` 之后的连字符入口。
+        quiet = self.run_cpp_cli("check", "--asset-root", self.root, "--", "-entry.pxl")
+        self.assertEqual(0, quiet.returncode, quiet.stderr.decode("utf-8", "replace"))
+
+    def test_check_without_terminator_rejects_hyphen_entry_as_unknown_option(self):
+        completed = self.run_cpp_cli("check", "--asset-root", self.root, "-entry.pxl")
+        stderr = completed.stderr.decode("utf-8", "replace")
+        self.assertEqual(2, completed.returncode, stderr)
+        self.assertIn("CLI004", stderr)
+        self.assertIn("未知选项", stderr)
+        self.assertIn("-entry.pxl", stderr)
+
+    def test_double_dash_makes_all_following_arguments_positional(self):
+        out = self.sandbox / "out.png"
+        compiled = self.run_cpp_cli(
+            "compile", "--asset-root", self.root, "-o", out, "--", "-entry.pxl")
+        self.assertEqual(0, compiled.returncode, compiled.stderr.decode("utf-8", "replace"))
+        self.assertTrue(out.is_file(), "compile 应当真的写出 PNG")
+
+        # `--` 之后的 -o 也是位置参数:第二个位置参数触发只接受一个入口的用法错。
+        second_out = self.sandbox / "second.png"
+        duplicate = self.run_cpp_cli(
+            "compile", "--asset-root", self.root, "--", "-entry.pxl", "-o", second_out)
+        stderr = duplicate.stderr.decode("utf-8", "replace")
+        self.assertEqual(2, duplicate.returncode, stderr)
+        self.assertIn("CLI004", stderr)
+        self.assertIn("一次调用只接受一个入口", stderr)
+        self.assertFalse(second_out.exists())
+
+    def test_help_documents_double_dash(self):
+        completed = self.run_cpp_cli("--help")
+        stdout = completed.stdout.decode("utf-8")
+        self.assertEqual(0, completed.returncode, stdout)
+        self.assertIn("  --                 其后", stdout)
 
 
 if __name__ == "__main__":

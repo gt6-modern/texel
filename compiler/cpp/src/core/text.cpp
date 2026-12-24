@@ -6,7 +6,10 @@ namespace {
 constexpr char kHex[] = "0123456789ABCDEF";
 
 bool needs_escape(std::uint32_t code_point) {
-  return code_point < 0x20 || code_point == 0x7F || code_point == 0x85
+  // C0、DEL 与整段 C1 控制字符（U+0080..U+009F，含 NEL U+0085）都必须转义：
+  // texel.h 承诺诊断是单行 UTF-8，只有转义后 C1 才不会原样漏进 C ABI 消息。
+  return code_point < 0x20 || code_point == 0x7F
+      || (code_point >= 0x80 && code_point <= 0x9F)
       || code_point == 0x2028 || code_point == 0x2029;
 }
 

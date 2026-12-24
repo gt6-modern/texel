@@ -815,108 +815,250 @@ struct SearchKey {
 
 using WalkMemo = std::map<SearchKey, ResolveStatus>;
 
+#ifndef _WIN32
+// 走到下一段前，父目录句柄已经关掉。POSIX 的 walk_inside 用父句柄把第一段查找锚定在
+// 已校验的目录对象上；这里按 match_segment 的同一组检查重新打开并复核，这样显式栈上
+// 不必为每一层保留一个打开的目录 fd（默认 RLIMIT_NOFILE 只有 1024）。
+// 父目录在两次打开之间消失时按缺失处理；逃出根或身份不符仍按 escape。
+ResolveStatus open_walk_parent(const fs::path& current, const fs::path& root,
+                               const fs::path& checked, FileHandle* dir) {
+  const auto missing = [&] {
+    return escapes_root(current, root) ? ResolveStatus::kEscape : ResolveStatus::kMissing;
+  };
+  dir->fd = ::open(current.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (!dir->valid()) {
+    const int code = errno;
+    if (code == ENOENT || code == ENOTDIR) return missing();
+    throw_io("打开目录失败: " + diagnostic_text(current) + ": " + std::strerror(code));
+  }
+  fs::path real;
+  std::string why;
+  if (!handle_real_path(*dir, &real, &why)) throw_io(why + ": " + diagnostic_text(current));
+  if (!is_within(real, root)) return ResolveStatus::kEscape;
+  FileHandle expected;
+  if (!open_checked_identity(checked, &expected) || !matches_validated_object(*dir, expected)) {
+    return ResolveStatus::kEscape;
+  }
+  return ResolveStatus::kOk;
+}
+#endif
+
 // 解析剩余各段。某段先试逐字节相同的名字（若有）；它缺失或在后续段走不通，再把
 // **所有**仅大小写折叠命中的兄弟项按固定（排序后）顺序试一遍：任一支能走到完整文件
 // 即 kOk（调用方据此报 CASE_MISMATCH），一支都不行才是 MISSING。结果因此与文件系统
 // 枚举顺序无关。
 // 每进入一个「目录 + 剩余路径起点」先查记忆（目录身份 + index + 链接跳数 + 悬垂标志）：
 // 失败（kMissing / kEscape）记下来，经别名或路径收敛再次到达同一状态时直接复用，
-// 避免歧义分支指数级重复搜索；成功分支不缓存。普通路径仍走循环——递归深度不随
-// 路径长度增长。
-ResolveStatus walk_segments(const std::vector<std::string>& segments, std::size_t index,
+// 避免歧义分支指数级重复搜索；成功分支不缓存。
+//
+// 显式帧栈迭代：歧义段的每个候选压一帧继续向后的段，帧里不保存任何 FileHandle。
+// 进入歧义候选前才（在 POSIX 上）重开并复核父目录句柄，walk_inside 返回后立刻关闭，
+// 因此路径深度不再消耗调用栈，也不再每层占一个目录 fd（RLIMIT_NOFILE/EMFILE）。
+// 单候选段在同一帧内推进，与递归版的行为逐点一致。
+ResolveStatus walk_segments(const std::vector<std::string>& segments, std::size_t start_index,
                             const fs::path& root, const ResolveWalk& state, ResolveWalk* found,
                             WalkMemo* memo) {
-  ResolveWalk current_state = state;
-  for (; index < segments.size(); ++index) {
-    DirectoryIdentity identity;
+  struct WalkFrame {
+    ResolveWalk state;
+    std::size_t index = 0;
+    bool entered = false;
+    bool identified = false;
     SearchKey key;
-    const bool identified = path_directory_identity(current_state.current, &identity);
-    if (identified) {
-      key = SearchKey{identity, index, current_state.hops, current_state.missing};
-      const auto remembered = memo->find(key);
-      if (remembered != memo->end()) return remembered->second;
-    }
-    const auto remember = [&](ResolveStatus status) {
-      if (identified && status != ResolveStatus::kOk) (*memo)[key] = status;
-      return status;
-    };
-    const std::string& segment = segments[index];
-    if (segment.empty() || segment == "." || segment == "..") {
-      return remember(ResolveStatus::kEscape);
-    }
-    FileHandle dir;
-    std::vector<std::string> folded;
-    const ResolveStatus spelling =
-        match_segment(current_state.current, root, current_state.checked, segment, dir, &folded);
-    if (spelling == ResolveStatus::kEscape) return remember(ResolveStatus::kEscape);
-    // 精确项（若有）排第一：整条路径逐字节一致优先于任何折叠分支。精确分支在后面某段
-    // 走不通时，仍要按排序顺序试本段的折叠兄弟项——否则区分大小写的文件系统上存在一个
-    // 无关的空目录项（root/parts/ 与 root/Parts/ 并存）就会把 CASE_MISMATCH 变成 MISSING。
     std::vector<std::pair<std::string, bool>> candidates;
-    if (spelling == ResolveStatus::kOk) candidates.emplace_back(segment, false);
-    for (const std::string& name : folded) candidates.emplace_back(name, true);
-    if (candidates.empty()) return remember(ResolveStatus::kMissing);
+    std::size_t pos = 0;
+    bool escaped = false;
+  };
+  std::vector<WalkFrame> stack;
+  stack.reserve(segments.size() + 1);
+  stack.push_back(WalkFrame{state, start_index});
+
+  // 结束栈顶帧并把失败交给父帧的候选循环。父帧还有候选就返回 kOk 让主循环继续；
+  // 全部祖先都耗尽时返回最终状态（失败状态只有 kMissing/kEscape）。
+  // 每个非 OK 状态在弹出时按该帧进入时算好的键记忆，和递归版的 remember 一致。
+  const auto propagate_failure = [&](ResolveStatus status) -> ResolveStatus {
+    while (true) {
+      WalkFrame failing = std::move(stack.back());
+      stack.pop_back();
+      if (failing.identified && status != ResolveStatus::kOk) {
+        (*memo)[failing.key] = status;
+      }
+      if (stack.empty()) return status;
+      WalkFrame& parent = stack.back();
+      if (status == ResolveStatus::kEscape) parent.escaped = true;
+      if (parent.pos < parent.candidates.size()) return ResolveStatus::kOk;
+      status = parent.escaped ? ResolveStatus::kEscape : ResolveStatus::kMissing;
+    }
+  };
+
+  for (;;) {
+    WalkFrame& frame = stack.back();
+    if (frame.index >= segments.size()) {
+      *found = frame.state;
+      return ResolveStatus::kOk;
+    }
+    if (!frame.entered) {
+      DirectoryIdentity identity;
+      frame.identified = path_directory_identity(frame.state.current, &identity);
+      if (frame.identified) {
+        frame.key = SearchKey{identity, frame.index, frame.state.hops, frame.state.missing};
+        const auto remembered = memo->find(frame.key);
+        if (remembered != memo->end()) {
+          const ResolveStatus status = propagate_failure(remembered->second);
+          if (status != ResolveStatus::kOk) return status;
+          continue;
+        }
+      }
+      const std::string& segment = segments[frame.index];
+      if (segment.empty() || segment == "." || segment == "..") {
+        const ResolveStatus status = propagate_failure(ResolveStatus::kEscape);
+        if (status != ResolveStatus::kOk) return status;
+        continue;
+      }
+      std::vector<std::string> folded;
+      ResolveStatus spelling;
+      {
+        // 目录句柄只活到候选表建好：任何下降之前必须关掉，帧里不存句柄。
+        FileHandle dir;
+        spelling =
+            match_segment(frame.state.current, root, frame.state.checked, segment, dir, &folded);
+      }
+      if (spelling == ResolveStatus::kEscape) {
+        const ResolveStatus status = propagate_failure(ResolveStatus::kEscape);
+        if (status != ResolveStatus::kOk) return status;
+        continue;
+      }
+      // 精确项（若有）排第一：整条路径逐字节一致优先于任何折叠分支。精确分支在后面某段
+      // 走不通时，仍要按排序顺序试本段的折叠兄弟项——否则区分大小写的文件系统上存在一个
+      // 无关的空目录项（root/parts/ 与 root/Parts/ 并存）就会把 CASE_MISMATCH 变成 MISSING。
+      frame.candidates.clear();
+      if (spelling == ResolveStatus::kOk) frame.candidates.emplace_back(segment, false);
+      for (const std::string& name : folded) frame.candidates.emplace_back(name, true);
+      if (frame.candidates.empty()) {
+        const ResolveStatus status = propagate_failure(ResolveStatus::kMissing);
+        if (status != ResolveStatus::kOk) return status;
+        continue;
+      }
+      frame.pos = 0;
+      frame.escaped = false;
+      frame.entered = true;
+    }
+
+    const bool last = frame.index + 1 == segments.size();
+    const bool single = frame.candidates.size() == 1;
     // 末段必须是**常规文件**才算走通：只消费完所有段不算数。否则 root/PARTS/icon.pxl/
     // （目录）会在第一个折叠候选上返回 kOk，调用方看到「不是常规文件」就报 MISSING，
     // 而后面还有一个 root/Parts/icon.pxl 常规文件——结果取决于排序，Java/Python 报的是
     // CASE_MISMATCH/PXL008。所以终态判定属于每条候选分支自己的终止条件。
-    const bool last = index + 1 == segments.size();
-    const auto terminal = [&](const ResolveWalk& state) -> ResolveStatus {
+    const auto terminal = [&](const ResolveWalk& walk) -> ResolveStatus {
       if (!last) return ResolveStatus::kOk;
       std::error_code failure;
-      const bool regular = fs::is_regular_file(state.current, failure);
+      const bool regular = fs::is_regular_file(walk.current, failure);
       if (failure && !is_missing_error(failure)) {
         // 状态查询本身失败（权限、锁、设备异常）：不能当成「文件不存在」。
-        throw_io("查询文件类型失败: " + diagnostic_text(state.current) + ": " + error_message_utf8(failure));
+        throw_io("查询文件类型失败: " + diagnostic_text(walk.current) + ": "
+                 + error_message_utf8(failure));
       }
       if (regular && !failure) return ResolveStatus::kOk;
-      return escapes_root(state.current, root)
+      return escapes_root(walk.current, root)
           ? ResolveStatus::kEscape : ResolveStatus::kMissing;
     };
-    if (candidates.size() == 1) {
-      ResolveWalk next = current_state;
-      next.folded = current_state.folded || candidates[0].second;
-      if (!walk_inside(path_from_utf8(candidates[0].first), root, next.checked, next.hops, next.missing, &dir)) {
-        return remember(ResolveStatus::kEscape);
+
+    bool handled = false;
+    while (frame.pos < frame.candidates.size()) {
+      const std::string& name = frame.candidates[frame.pos].first;
+      const bool folded = frame.candidates[frame.pos].second;
+      ResolveWalk next = frame.state;
+      next.folded = frame.state.folded || folded;
+      const fs::path candidate_path = path_from_utf8(name);
+      ResolveStatus parent_status = ResolveStatus::kOk;
+      bool walked = false;
+#ifdef _WIN32
+      // Win32 has no handle-relative open in the supported API; walk_inside ignores parent.
+      walked = walk_inside(candidate_path, root, next.checked, next.hops, next.missing, nullptr);
+#else
+      {
+        FileHandle parent;
+        parent_status = open_walk_parent(frame.state.current, root, frame.state.checked, &parent);
+        if (parent_status == ResolveStatus::kOk) {
+          walked = walk_inside(candidate_path, root, next.checked, next.hops, next.missing,
+                               &parent);
+        }
       }
-      next.current = current_state.current / path_from_utf8(candidates[0].first);
-      const ResolveStatus status = terminal(next);
-      if (status != ResolveStatus::kOk) return remember(status);
-      current_state = std::move(next);
-      continue;
-    }
-    bool escaped = false;
-    for (const auto& candidate : candidates) {
-      ResolveWalk next = current_state;
-      next.folded = current_state.folded || candidate.second;
-      const fs::path candidate_path = path_from_utf8(candidate.first);
-      if (!walk_inside(candidate_path, root, next.checked, next.hops, next.missing, &dir)) {
-        escaped = true;
+#endif
+      if (parent_status != ResolveStatus::kOk) {
+        // 重新打开/复核失败只在竞态下发生：按得到的判定处理，不把消失的父目录硬说成逃逸。
+        if (single) {
+          const ResolveStatus result = propagate_failure(parent_status);
+          if (result != ResolveStatus::kOk) return result;
+          handled = true;
+          break;
+        }
+        if (parent_status == ResolveStatus::kEscape) frame.escaped = true;
+        ++frame.pos;
         continue;
       }
-      next.current = current_state.current / candidate_path;
+      if (!walked) {
+        if (single) {
+          const ResolveStatus result = propagate_failure(ResolveStatus::kEscape);
+          if (result != ResolveStatus::kOk) return result;
+          handled = true;
+          break;
+        }
+        frame.escaped = true;
+        ++frame.pos;
+        continue;
+      }
+      next.current = frame.state.current / candidate_path;
       if (last) {
-        // 目录/缺失的末段不返回 kOk：继续试剩下的候选分支。
         const ResolveStatus status = terminal(next);
         if (status == ResolveStatus::kOk) {
-          *found = next;
+          if (single) {
+            frame.state = std::move(next);
+            ++frame.index;
+            frame.entered = false;
+            frame.candidates.clear();
+            frame.pos = 0;
+            frame.escaped = false;
+            handled = true;
+            break;
+          }
+          *found = std::move(next);
           return ResolveStatus::kOk;
         }
-        if (status == ResolveStatus::kEscape) escaped = true;
+        if (single) {
+          const ResolveStatus result = propagate_failure(status);
+          if (result != ResolveStatus::kOk) return result;
+          handled = true;
+          break;
+        }
+        // 目录/缺失的末段不返回 kOk：继续试剩下的候选分支。
+        if (status == ResolveStatus::kEscape) frame.escaped = true;
+        ++frame.pos;
         continue;
       }
-      ResolveWalk deeper;
-      const ResolveStatus status = walk_segments(segments, index + 1, root, next, &deeper, memo);
-      if (status == ResolveStatus::kOk) {
-        *found = deeper;
-        return ResolveStatus::kOk;
+      if (single) {
+        frame.state = std::move(next);
+        ++frame.index;
+        frame.entered = false;
+        frame.candidates.clear();
+        frame.pos = 0;
+        frame.escaped = false;
+        handled = true;
+        break;
       }
-      if (status == ResolveStatus::kEscape) escaped = true;
+      // 歧义段：每个候选压入一个处理 index+1 的子帧；父帧的 pos 已推进，子帧失败返回后
+      // 继续试下一个候选（成功则整个解析立即以 kOk 收束）。
+      const std::size_t child_index = frame.index + 1;
+      ++frame.pos;
+      stack.push_back(WalkFrame{std::move(next), child_index});
+      handled = true;
+      break;
     }
-    return remember(escaped ? ResolveStatus::kEscape : ResolveStatus::kMissing);
+    if (handled) continue;
+    const ResolveStatus status = propagate_failure(
+        frame.escaped ? ResolveStatus::kEscape : ResolveStatus::kMissing);
+    if (status != ResolveStatus::kOk) return status;
   }
-  *found = current_state;
-  return ResolveStatus::kOk;
 }
 
 }  // namespace

@@ -2,9 +2,17 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 #ifdef _WIN32
 #include <process.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #else
+#include <cerrno>
+#include <cstring>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -25,6 +33,16 @@ std::string unique_temp_name(const char* stem) {
 namespace {
 int g_failures = 0;
 int g_checks = 0;
+#ifdef _WIN32
+fs::path deep_extended_path(const fs::path& value) {
+  const fs::path::string_type& native = value.native();
+  if (native.compare(0, 4, LR"(\\?\)") == 0) return value;
+  if (native.size() >= 2 && native[0] == L'\\' && native[1] == L'\\') {
+    return fs::path(LR"(\\?\UNC\)" + native.substr(2));
+  }
+  return fs::path(LR"(\\?\)" + native);
+}
+#endif
 void check(bool condition, const std::string& name) {
   ++g_checks;
   if (!condition) {
@@ -409,6 +427,109 @@ int main() {
     threw = true;
   }
   check(threw, "resolver: non-directory root is host io failure");
+
+  // 深路径：每层先建精确目录 a，再尝试建仅大小写不同的兄弟 A（区分大小写文件系统上两者
+  // 并存并形成歧义分支；Windows 上 A 与 a 是同一个目录项）。真实入口在 (.../a)^1200/e.pxl。
+  // 旧实现每层递归一帧、并在递归期间一直持有父目录句柄：POSIX 默认 1024 个 fd 会 EMFILE，
+  // 递归栈深度也随路径长度线性增长。这里钉住：显式栈迭代 + 任意时刻至多一个目录句柄。
+  {
+    const auto root = sandbox / "root";
+    constexpr int kDepth = 1200;
+    std::vector<fs::path> created;
+    std::string skip_reason;
+    bool failed = false;
+    fs::path parent = root;
+    for (int level = 0; level < kDepth && !failed; ++level) {
+      const fs::path exact = parent / "a";
+      const fs::path folded = parent / "A";
+#ifdef _WIN32
+      // Windows 的路径长度上限是 259 个字符：整条 1200 层链只能走 \\?\(或 \\?\UNC\) 扩展拼写。
+      if (CreateDirectoryW(deep_extended_path(exact).c_str(), nullptr)) {
+        created.push_back(exact);
+      } else {
+        const DWORD code = GetLastError();
+        if (code != ERROR_ALREADY_EXISTS) {
+          skip_reason = "CreateDirectoryW(a) GetLastError="
+              + std::to_string(static_cast<unsigned long>(code));
+          failed = true;
+          break;
+        }
+      }
+      // 大小写不敏感的文件系统（本机 NTFS）上第二个名字就是同一个目录项，报
+      // ERROR_ALREADY_EXISTS；这不影响夹具，精确分支仍然存在。
+      if (CreateDirectoryW(deep_extended_path(folded).c_str(), nullptr)) {
+        created.push_back(folded);
+      } else {
+        const DWORD code = GetLastError();
+        if (code != ERROR_ALREADY_EXISTS) {
+          skip_reason = "CreateDirectoryW(A) GetLastError="
+              + std::to_string(static_cast<unsigned long>(code));
+          failed = true;
+          break;
+        }
+      }
+#else
+      if (::mkdir(exact.c_str(), 0777) == 0) {
+        created.push_back(exact);
+      } else if (errno != EEXIST) {
+        skip_reason = std::string("mkdir(a): ") + std::strerror(errno);
+        failed = true;
+        break;
+      }
+      if (::mkdir(folded.c_str(), 0777) == 0) {
+        created.push_back(folded);
+      } else if (errno != EEXIST) {
+        skip_reason = std::string("mkdir(A): ") + std::strerror(errno);
+        failed = true;
+        break;
+      }
+#endif
+      parent = exact;
+    }
+    fs::path leaf = parent / "e.pxl";
+    bool leaf_written = false;
+    if (!failed) {
+#ifdef _WIN32
+      std::ofstream out(deep_extended_path(leaf), std::ios::binary);
+#else
+      std::ofstream out(leaf, std::ios::binary);
+#endif
+      out << "deep";
+      out.close();
+      leaf_written = static_cast<bool>(out);
+      if (!leaf_written) skip_reason = "无法在 1200 层目录下创建 e.pxl";
+    }
+    if (leaf_written) {
+      std::string chain;
+      chain.reserve(static_cast<std::size_t>(kDepth) * 2 + 16);
+      for (int level = 0; level < kDepth; ++level) chain += "a/";
+      const auto deep_ok = resolver.resolve(chain + "e.pxl", "");
+      check(deep_ok.status == texel::ResolveStatus::kOk && deep_ok.bytes == "deep",
+            "resolver: 1200-level sibling chain resolves with bounded stack and handles");
+      const auto deep_missing = resolver.resolve(chain + "absent.pxl", "");
+      check(deep_missing.status == texel::ResolveStatus::kMissing,
+            "resolver: 1200-level chain missing leaf is MISSING");
+    } else {
+      std::printf("SKIP deep path fixture: %s\n", skip_reason.c_str());
+    }
+    // 清理必须自己从最深处向根逐层删：Windows 上普通路径超过 MAX_PATH，remove_all 也未必
+    // 处理超长链；逐层使用扩展拼写最稳。
+    std::error_code ignored;
+    if (leaf_written) {
+#ifdef _WIN32
+      fs::remove(deep_extended_path(leaf), ignored);
+#else
+      fs::remove(leaf, ignored);
+#endif
+    }
+    for (auto it = created.rbegin(); it != created.rend(); ++it) {
+#ifdef _WIN32
+      RemoveDirectoryW(deep_extended_path(*it).c_str());
+#else
+      ::rmdir(it->c_str());
+#endif
+    }
+  }
 
   fs::remove_all(sandbox);
   if (g_failures != 0) {
