@@ -588,6 +588,119 @@ void test_param_phase_priority() {
         "param priority: stage P reference precedes unexpected param member");
 }
 
+std::string many_params_json(int count, const std::string& last_entry) {
+  std::string out = "{";
+  for (int index = 0; index < count; ++index) {
+    if (index != 0) out += ",";
+    const std::string name = "p" + std::to_string(index);
+    if (index == count - 1 && !last_entry.empty()) {
+      out += "\"" + name + "\":" + last_entry;
+    } else {
+      out += "\"" + name + "\":{\"type\":\"integer\",\"default\":0}";
+    }
+  }
+  return out + "}";
+}
+
+void test_phase_p_consistency_matrix() {
+  const std::string width = R"("width":1)";
+  const auto with_width_reference = [&width](const std::string& source) {
+    std::string doc = source;
+    doc.replace(doc.find(width), width.size(), R"("width":"$n")");
+    return doc;
+  };
+
+  // params 必须是对象（null / 数组），且先于任何参引扫描报 PXL001。
+  for (const char* shape : {"null", "[]"}) {
+    DocSpec spec = solid(1, 1);
+    spec.params = shape;
+    const Outcome out = run({{"entry.pxl", with_width_reference(document(spec))}});
+    check(out.code == "PXL001", "phase P: non-object params precedes width reference");
+  }
+
+  // 阶段 P 的参引/默认值错误不能被非法参数名抢占。
+  const std::string mixed_params =
+      R"({"n":{"type":"integer","default":1},"B":{"type":"integer","default":1}})";
+  {
+    DocSpec spec = solid(1, 1);
+    spec.params = mixed_params;
+    spec.palette = R"(["$Invalid"])";
+    const Outcome out = run({{"entry.pxl", document(spec)}});
+    check(out.code == "PXL012", "phase P: invalid palette reference name with invalid param name");
+  }
+  {
+    DocSpec spec = solid(1, 1);
+    spec.params = mixed_params;
+    spec.palette = R"(["$foo"])";
+    const Outcome out = run({{"entry.pxl", document(spec)}});
+    check(out.code == "PXL012", "phase P: undeclared palette reference with invalid param name");
+  }
+  {
+    DocSpec spec = solid(1, 1);
+    spec.params = R"({"B":{"type":"integer","default":1},"r":{"type":"integer"}})";
+    const Outcome out = run({{"entry.pxl", document(spec)}});
+    check(out.code == "PXL012", "phase P: missing required binding beats invalid param name");
+  }
+  for (const char* params : {
+           R"({"B":{"type":"integer","default":1},"bad":{"type":"integer","default":true}})",
+           R"({"bad":{"type":"integer","default":true},"B":{"type":"integer","default":1}})"}) {
+    DocSpec spec = solid(1, 1);
+    spec.params = params;
+    const Outcome out = run({{"entry.pxl", document(spec)}});
+    check(out.code == "PXL012", "phase P: invalid default beats invalid param name in both orders");
+  }
+  {
+    DocSpec spec = solid(1, 1);
+    spec.params = R"({"B":{"type":"integer","default":1}})";
+    const Outcome out = run({{"entry.pxl", document(spec)}});
+    check(out.code == "PXL001", "phase P: invalid param name alone is PXL001");
+  }
+  {
+    DocSpec spec = solid(1, 1);
+    spec.params = R"({"n":{"type":"integer","default":1}})";
+    const Outcome out = run({{"entry.pxl", with_width_reference(document(spec))}});
+    check(out.code == "PXL012", "phase P: forbidden-position reference alone is PXL012");
+  }
+
+  // 声明数上限（PXL002）排在阶段 3/4/5 之后：缺 type / 默认值类型错都要先报出来。
+  for (const int count : {256, 257}) {
+    DocSpec valid = solid(1, 1);
+    valid.params = many_params_json(count, "");
+    const Outcome out = run({{"entry.pxl", document(valid)}});
+    if (count == 256) {
+      check(out.ok, "phase P: 256 valid params compile");
+    } else {
+      check(out.code == "PXL002", "phase P: 257 valid params hit declaration limit");
+    }
+    DocSpec missing_type = solid(1, 1);
+    missing_type.params = many_params_json(count, R"({"default":0})");
+    check(run({{"entry.pxl", document(missing_type)}}).code == "PXL001",
+          "phase P: missing type at " + std::to_string(count)
+              + " declarations is PXL001 before PXL002");
+    DocSpec bad_default = solid(1, 1);
+    bad_default.params = many_params_json(count, R"({"type":"integer","default":true})");
+    check(run({{"entry.pxl", document(bad_default)}}).code == "PXL012",
+          "phase P: bad default at " + std::to_string(count)
+              + " declarations is PXL012 before PXL002");
+  }
+  check(run({{"entry.pxl", document(solid(1, 1))}}).ok, "phase P: valid control compiles");
+
+  {
+    DocSpec many_assets = solid(1, 1);
+    std::string assets = "{";
+    for (int index = 0; index < 4097; ++index) {
+      if (index != 0) assets += ",";
+      const std::string name = "a" + std::to_string(index);
+      assets += "\"" + name + "\":{\"kind\":\"pxl\",\"path\":\"unused"
+          + std::to_string(index) + ".pxl\"}";
+    }
+    assets += "}";
+    many_assets.assets = assets;
+    check(run({{"entry.pxl", document(many_assets)}}).code == "PXL002",
+          "phase P: 4097 unused assets hit the declaration limit");
+  }
+}
+
 // 一份用 $p 绑定到名字的 stamp 文档：name 同时出现在 params 默认值与 sprites 键里。
 std::string sprite_stamp_document(const std::string& name, int op_count) {
   std::string ops = "[";
@@ -774,6 +887,7 @@ int main() {
   test_png_target_repeats_current_document_in_chain();
   test_reference_syntax_precedes_invalid_symbol_default();
   test_param_phase_priority();
+  test_phase_p_consistency_matrix();
   test_long_sprite_name_cleanup();
   if (g_failures != 0) {
     std::printf("%d graph checks failed\n", g_failures);

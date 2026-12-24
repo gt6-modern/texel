@@ -47,8 +47,12 @@ public final class PxlParser {
             // 与 PxlCompiler.loadNode 的 v1 阶段 P 完全同序（§11.2 行 3 → 行 4 → 绑定/替换），
             // 只是公开入口没有 bindings API，按空绑定补默认值：否则带参引的具体文档
             // 从未替换就进 Validator，阶段 6 的声明数/结构错误会盖掉更早的 PXL012。
+            // 前置条件：顶层 params 存在但不是对象 → PXL001，先于任何参引扫描。
+            Params.requireParamsObject(root);
+            // 阶段 P1：所有可识别声明的默认值类型（全部扫完，非法参数名不得抢先）。
+            Params.validateDefaultTypes(root);
             Params.scanReferences(root);
-            Map<String, Params.Decl> declarations = Params.parse(root);
+            Map<String, Params.Decl> declarations = Params.lenientDeclarations(root);
             Params.validateSymbolDefaults(declarations, root.members.get("assets"),
                     root.members.get("sprites"));
             Map<String, Json.Value> canonical = Params.bind(declarations,
@@ -57,8 +61,21 @@ public final class PxlParser {
                     root.members.get("sprites"));
             Json.Value concrete = Params.substitute(root, canonical, declarations,
                     new LinkedHashMap<String, Map<String, String>>());
+            // 只有阶段 P 全部通过后，才做阶段 4 的严格参数声明校验（名字/成员/类型域 PXL001）。
+            Params.parse(root);
             // 原文档作为声明来源：替换后的具体文档已经没有 params/assets，数不出声明数。
             Doc doc = Validator.validate(document, concrete, true, "", root);
+            // 公开 parser 没有 asset resolver：带外部资产引用的文档在这里没有可用的渲染器，
+            // 必须在返回前显式拒绝（PXL009），不能把一个 render 必炸的句柄交出去。
+            for (Doc.Layer layer : doc.layers) {
+                for (Doc.Op op : layer.ops) {
+                    if (op.asset != null) {
+                        throw new PxlFormatException(Codes.PXL009,
+                                "PxlParser 没有 asset resolver，无法解析外部资产引用 \"" + op.asset
+                                        + "\"；请使用 PxlCompiler");
+                    }
+                }
+            }
             return new Renderer(doc);
         }
         if (version >= 0L && version <= 65535L) {

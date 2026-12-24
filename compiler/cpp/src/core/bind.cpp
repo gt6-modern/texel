@@ -466,10 +466,15 @@ Doc bind_and_substitute(std::size_t doc_bytes, const JsonValue& root, const Give
       canonical.emplace(name, convert(name, declaration, found->second));
       continue;
     }
-    if (declaration.fallback == nullptr) {
+    if (declaration.fallback != nullptr) {
+      canonical.emplace(name, *declaration.fallback);
+      continue;
+    }
+    // 只有形状完整的声明才按"必需参数"在阶段 P 报 PXL012；名字或成员集合非法的条目
+    // 留给阶段 4 的 PXL001（默认值/符号/参引检查仍已在阶段 P 跑过）。
+    if (declaration.analyzed.required) {
       fail_missing_required(name, missing_location);
     }
-    canonical.emplace(name, *declaration.fallback);
   }
   for (auto& entry : canonical) {
     JsonValue& value = entry.second;
@@ -524,7 +529,7 @@ void check_bindings_impl(const ParamPhase& phase, const Given& given, bool typed
       (void)convert(entry.first, entry.second, found->second);
       continue;
     }
-    if (entry.second.fallback == nullptr) {
+    if (entry.second.fallback == nullptr && entry.second.analyzed.required) {
       fail_missing_required(entry.first, missing_location);
     }
   }

@@ -260,37 +260,34 @@ class Session(object):
         if not isinstance(root, dict):
             raise PxlError("PXL001", "顶层必须是 JSON 对象")
         version = _dispatch_version(root)
-        # v1 阶段 P 的内部顺序是「参数声明语法 → 参引语法 → bindings → 白名单外参引」
-        # （PXL-v1 §11.2 行 3 的列举顺序）：声明外壳要先于参引扫描（发布态复核 E18）。
-        if version == 1 and "params" in root and not isinstance(root["params"], dict):
-            raise PxlError("PXL001", "params 必须是对象", [logical_path])
-        # 参数阶段先于结构阶段：白名单外的参引必须先报 PXL012（E10）。
-        if version == 1:
-            paramlib.scan_references(root)
-        # 显式 null 不等于「没写」：Java 侧一律 PXL001（发布态复核 F12）。
-        # 但 assets 的 null 检查要排在整个参数阶段之后（E16：参引错误先报 PXL012）。
-        if "params" in root and root["params"] is None:
-            raise PxlError("PXL001", "params 必须是对象", [logical_path])
         params = {}
         asset_decls = {}
         bound = {}
         sprites = root.get("sprites") if isinstance(root.get("sprites"), dict) else {}
         if version == 1:
-            params = paramlib.parse_params(root.get("params"))
-
-            # 整个参数阶段（缺必需、未声明、类型、默认符号）都要先于 assets 结构检查：
-            # 只提前某一种错误会被 parse_assets 抢先覆盖（发布态复核 E05/E06/E07）。
+            # 前置条件：顶层 params 存在时必须是对象（先于任何参引扫描）。
+            if "params" in root and not isinstance(root["params"], dict):
+                raise PxlError("PXL001", "params 必须是对象", [logical_path])
+            # §11.2 行 3/4：阶段 P 的全部 PXL012 必须先于阶段 4 的任何 params
+            # 名字/成员/type 域 PXL001，且与声明顺序无关。
+            # P1：所有「对象 + 五个合法 type 字符串」条目上的 default 字面量类型。
+            lenient = paramlib.parse_lenient_params(root.get("params"))
+            # P2：参引白名单 + 后缀语法（[a-z][a-z0-9_]{0,63}）。
+            paramlib.scan_references(root)
+            # 整个参数阶段都要先于 assets 结构检查（发布态复核 E05/E06/E07）：
+            # 结构合法性交给后面的 parse_assets，这里只提供原始字典供符号/绑定校验。
             raw_assets = root.get("assets") if isinstance(root.get("assets"), dict) else {}
-            bound = paramlib.canonical_bindings(params, raw_bindings, sprites, raw_assets,
+            # P3：asset/sprite 的 default 必须指向本文档已声明的名字。
+            paramlib.validate_symbol_defaults(lenient, raw_assets, sprites)
+            # P4：bindings 未知/类型、缺必需、参引存在性与 §6.2 类型兼容、完整替换。
+            bound = paramlib.canonical_bindings(lenient, raw_bindings, sprites, raw_assets,
                                                 source_kinds=source_kinds, typed=typed,
                                                 missing_location=missing_location)
-            paramlib.validate_symbol_defaults(params, raw_assets, sprites)
-            # 参数替换也要在 assets 结构检查之前：替换阶段才发现的错误（未声明参引、
-            # 参引类型不符）必须先报（发布态复核 E11/E12）。这里用**原始** assets 字典，
-            # 结构合法性交给后面的 parse_assets。
             forwarded = {}
-            concrete = paramlib.substitute(root, params, bound, sprites, raw_assets,
+            concrete = paramlib.substitute(root, lenient, bound, sprites, raw_assets,
                                            forwarded=forwarded)
+            # 阶段 P 全部通过后，才轮到阶段 4 的严格 params / assets 结构校验。
+            params = paramlib.parse_params(root.get("params"))
             if "assets" in root and root["assets"] is None:
                 raise PxlError("PXL001", "assets 必须是对象", [logical_path])
             asset_decls = paramlib.parse_assets(root.get("assets"))

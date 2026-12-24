@@ -108,6 +108,34 @@ def parse_params(node):
     return result
 
 
+def parse_lenient_params(node):
+    """阶段 P 的宽松声明表：只收「对象 + 五个合法 type 字符串」的条目。
+
+    §11.2 行 3/4：阶段 P 的全部 PXL012 必须先于阶段 4 的 params 名字/成员/type
+    域 PXL001 完成。因此这里故意容忍非法参数名与多余成员，让 P1–P4 能按与声明
+    顺序无关的方式跑完；严格校验留给 parse_params。
+    """
+    if not _is_object(node):
+        return {}
+    result = {}
+    for name in node:
+        entry = node[name]
+        if not _is_object(entry):
+            continue
+        kind = entry.get("type")
+        if not _is_string(kind) or kind not in PARAM_TYPES:
+            continue
+        label = "参数 " + str(name) + " 的 default"
+        if "default" in entry:
+            # P1：default 必须是声明类型的 JSON 字面量（不符即 PXL012）。
+            _check_typed(kind, entry["default"], label)
+            value = _canonical_value(kind, entry["default"], None, None, label)
+            result[name] = ParamDecl(name, kind, value, True)
+        else:
+            result[name] = ParamDecl(name, kind, None, False)
+    return result
+
+
 def _check_text(name):
     if not isinstance(name, str) or len(name) != 8:
         return False
@@ -156,8 +184,13 @@ def scan_references(node, path=(), op_kind=None):
     """
     if _is_string(node):
         # 数组里的字符串也要判（E08）：否则会落到结构阶段报 PXL001。
-        if node.startswith("$") and not _reference_allowed(path[:-1], path[-1] if path else "", op_kind):
-            raise PxlError("PXL012", "参引 " + node + " 出现在不允许的位置: " + path_text(path))
+        if node.startswith("$"):
+            if not _reference_allowed(path[:-1], path[-1] if path else "", op_kind):
+                raise PxlError("PXL012", "参引 " + node + " 出现在不允许的位置: "
+                               + path_text(path))
+            # P2：白名单位置上的参引后缀必须匹配 [a-z][a-z0-9_]{0,63}。
+            if not name_is_valid(node[1:]):
+                raise PxlError("PXL012", "参引不合法: " + node)
         return
     if isinstance(node, dict):
         # 只有真正的 layers[i].ops[j] 对象才提供 op selector（W07 的 from.op 不能覆盖它）。
@@ -171,6 +204,8 @@ def scan_references(node, path=(), op_kind=None):
                 if not _reference_allowed(path, key, here):
                     raise PxlError("PXL012", "参引 " + value + " 出现在不允许的位置: "
                                     + path_text(path + (key,)))
+                if not name_is_valid(value[1:]):
+                    raise PxlError("PXL012", "参引不合法: " + value)
             else:
                 scan_references(value, path + (key,), here)
     elif isinstance(node, list):

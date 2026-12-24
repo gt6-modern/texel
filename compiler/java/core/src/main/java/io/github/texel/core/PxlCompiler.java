@@ -476,8 +476,10 @@ public final class PxlCompiler {
             if (version == 1) {
                 // 阶段 P：声明 → bindings → 替换。替换后的**具体文档**才进入 v0 阶段 3 起的校验。
                 // 规范 §11.2 行 3（参引禁令 PXL012）先于行 4（params 成员/名字语法 PXL001）。
+                Params.requireParamsObject(root);
+                Params.validateDefaultTypes(root);
                 Params.scanReferences(root);
-                Map<String, Params.Decl> declarations = Params.parse(root);
+                Map<String, Params.Decl> declarations = Params.lenientDeclarations(root);
                 Params.validateSymbolDefaults(declarations, root.members.get("assets"),
                         root.members.get("sprites"));
                 canonical = typedBindings != null
@@ -486,6 +488,8 @@ public final class PxlCompiler {
                 Params.validateSymbolValues(canonical, declarations,
                         root.members.get("assets"), root.members.get("sprites"));
                 Json.Value concrete = Params.substitute(root, canonical, declarations, forwarded);
+                // 阶段 P 全部通过后，才做阶段 4 的严格参数声明校验（名字/成员/类型域 PXL001）。
+                Params.parse(root);
                 // 声明数上限属于阶段 6，必须排在阶段 3（结构）与阶段 4（encoding 取值）之后：
                 // 在这里提前判会让「257 个 params + 未定义顶层字段」报 PXL002 而不是 PXL001。
                 // 所以把它交给 Validator 在正确阶段执行，并把**替换前**的 root 传进去——

@@ -54,7 +54,7 @@ final class Params {
             return declarations;
         }
         if (!params.isObject()) {
-            throw fail(Codes.PXL001, "\"params\" 必须是对象");
+            throw fail(Codes.PXL001, "params 必须是对象");
         }
         // 声明数上限属于 v1 §10.1 的**文档级数值域**（阶段表第 7 行），不能在这里判：
         // 否则与 encoding（第 5 行 PXL003）并存时会抢先报 PXL002（发布态复核 LP1/LA1）。
@@ -88,6 +88,69 @@ final class Params {
                 checkKind(name, type.text, fallback);
             }
             declarations.put(name, new Decl(name, type.text, fallback));
+        }
+        return declarations;
+    }
+
+    /**
+     * 阶段 P 前置条件：写了 {@code params} 却不是对象（null/数组/标量）一律 PXL001，
+     * 必须先于任何参引扫描（规范 §11.2 阶段表）。
+     */
+    static void requireParamsObject(Json.Value root) throws PxlFormatException {
+        Json.Value params = root.members.get("params");
+        if (params != null && !params.isObject()) {
+            throw fail(Codes.PXL001, "params 必须是对象");
+        }
+    }
+
+    /**
+     * 阶段 P1：对每个「声明是对象且 type 是五种已知类型之一」的 params 条目，
+     * 只要有 {@code default}，就先按既有强类型字面量规则校验。必须在阶段 4 的
+     * 参数名/成员集合检查之前扫完全部条目：非法参数名不能抢在后续默认值类型错之前。
+     */
+    static void validateDefaultTypes(Json.Value root) throws PxlFormatException {
+        Json.Value params = root.members.get("params");
+        if (params == null || !params.isObject()) {
+            return;
+        }
+        for (Map.Entry<String, Json.Value> entry : params.members.entrySet()) {
+            Json.Value value = entry.getValue();
+            if (!value.isObject()) {
+                continue;
+            }
+            Json.Value type = value.members.get("type");
+            if (type == null || !type.isString() || !isType(type.text)) {
+                continue;
+            }
+            Json.Value fallback = value.members.get("default");
+            if (fallback != null) {
+                checkKind(entry.getKey(), type.text, fallback);
+            }
+        }
+    }
+
+    /**
+     * 阶段 P 的**宽容声明表**：对象且 type 是五种已知类型之一的条目都收进来，
+     * 包括名字非法的（如 {@code B}）和带多余成员的——这样阶段 P 的默认值、符号、
+     * 绑定与替换检查可以完整跑完，再交给阶段 4 的严格 {@link #parse} 报 PXL001。
+     */
+    static Map<String, Decl> lenientDeclarations(Json.Value root) {
+        Map<String, Decl> declarations = new LinkedHashMap<String, Decl>();
+        Json.Value params = root.members.get("params");
+        if (params == null || !params.isObject()) {
+            return declarations;
+        }
+        for (Map.Entry<String, Json.Value> entry : params.members.entrySet()) {
+            Json.Value value = entry.getValue();
+            if (!value.isObject()) {
+                continue;
+            }
+            Json.Value type = value.members.get("type");
+            if (type == null || !type.isString() || !isType(type.text)) {
+                continue;
+            }
+            declarations.put(entry.getKey(),
+                    new Decl(entry.getKey(), type.text, value.members.get("default")));
         }
         return declarations;
     }

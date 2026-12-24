@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -408,12 +409,72 @@ std::set<std::string> declared_names(const JsonValue* group) {
   return out;
 }
 
+// 阶段 P 的宽声明视图：只要条目是对象、type 是五个合法值之一就收进来。
+// 参数名非法、成员集合多出字段都留到阶段 4 才报 PXL001——阶段 P 的默认值类型、
+// 符号默认值、参引与绑定检查必须先跑完，而且顺序不能受声明顺序影响。
+struct LenientParam {
+  std::string name;
+  ParamDecl decl;
+  const JsonValue* fallback = nullptr;
+  bool strict_shape = false;
+};
+
+const char* param_type_name(ParamType type) {
+  switch (type) {
+    case ParamType::kColor:
+      return "color";
+    case ParamType::kInteger:
+      return "integer";
+    case ParamType::kBoolean:
+      return "boolean";
+    case ParamType::kSprite:
+      return "sprite";
+    case ParamType::kAsset:
+      return "asset";
+  }
+  return "asset";
+}
+
+void collect_lenient_params(const JsonValue& root, std::vector<LenientParam>& out) {
+  const JsonValue* params = member_of(root, "params");
+  if (params == nullptr) return;
+  if (!params->is_object()) fail(codes::k001, "\"params\" 必须是对象");
+  for (const auto& entry : params->members) {
+    const std::string& name = entry.first;
+    const JsonValue& value = entry.second;
+    if (!value.is_object()) continue;
+    const JsonValue* type = member_of(value, "type");
+    if (type == nullptr || !type->is_string()) continue;
+    ParamDecl decl;
+    if (!parse_param_type(type->text, decl.type)) continue;
+    bool exact_members = true;
+    for (const auto& member : value.members) {
+      if (member.first != "type" && member.first != "default") exact_members = false;
+    }
+    const JsonValue* fallback = member_of(value, "default");
+    if (fallback != nullptr) {
+      decl.has_default = true;
+      check_param_default(name, decl.type, *fallback, decl);
+    }
+    // "必需"就是"没有 default"；只有完整合法的声明才在阶段 P 按必需参数要求绑定，
+    // 形状有问题的条目留给阶段 4 的 PXL001（保持既有声明语法诊断）。
+    const bool strict_shape = is_declared_name(name) && exact_members;
+    decl.required = strict_shape && !decl.has_default;
+    LenientParam param;
+    param.name = name;
+    param.decl = decl;
+    param.fallback = fallback;
+    param.strict_shape = strict_shape;
+    out.push_back(std::move(param));
+  }
+}
+
 // 默认值是声明的一部分：引用未声明的 asset / sprite 必须在阶段 P 就报 PXL012，
 // 不能等到用它的时候才发现（那时已经是 PXL005，码不同）。
-void check_symbol_defaults(const JsonValue& root, const std::vector<syntax::RawParam>& params) {
+void check_symbol_defaults(const JsonValue& root, const std::vector<LenientParam>& params) {
   const std::set<std::string> assets = declared_names(member_of(root, "assets"));
   const std::set<std::string> sprites = declared_names(member_of(root, "sprites"));
-  for (const syntax::RawParam& param : params) {
+  for (const LenientParam& param : params) {
     if (!param.decl.has_default) continue;
     if (param.decl.type == ParamType::kAsset && assets.count(param.decl.text_default) == 0) {
       fail(codes::k012, "参数 \"" + param.name + "\" 的 default 引用了未声明的 asset: "
@@ -426,53 +487,171 @@ void check_symbol_defaults(const JsonValue& root, const std::vector<syntax::RawP
   }
 }
 
-void phase_params(const JsonValue& root, syntax::Skeleton& doc) {
-  const JsonValue* params = member_of(root, "params");
-  if (params != nullptr && !params->is_object()) {
-    fail(codes::k001, "\"params\" 必须是对象");
+// 白名单位置期望的参数类型（Extension §6.2）。返回 false 表示该位置不在替换白名单内。
+bool reference_expected_type(const std::vector<std::string>& parts, const std::string& op_kind,
+                             ParamType* expected, bool* any_type) {
+  *any_type = false;
+  if (parts.size() == 2 && parts[0] == "palette" && is_array_index(parts[1])) {
+    *expected = ParamType::kColor;
+    return true;
   }
-  // 阶段 P（§11.2 行 3）先于阶段 4 的 params 名字/成员集合检查：白名单外的参引必须报
-  // PXL012，不能被参数名或未定义字段的 PXL001 抢走（与 Java/Python 对齐）。
-  std::string where;
-  std::vector<std::string> parts;
-  scan_references(root, where, parts, "");
-  if (params != nullptr) {
-    for (const auto& entry : params->members) {
-      const std::string& name = entry.first;
-      const JsonValue& value = entry.second;
-      if (!is_declared_name(name)) {
-        fail(codes::k001, "参数名不匹配 [a-z][a-z0-9_]{0,63}: \"" + name + "\"");
+  if (parts.size() == 4 && parts[0] == "assets" && parts[2] == "params"
+      && !is_array_index(parts[1]) && !is_array_index(parts[3])) {
+    *any_type = true;
+    return true;
+  }
+  if (parts.size() >= 4 && parts[0] == "layers" && parts[2] == "ops"
+      && is_array_index(parts[1]) && is_array_index(parts[3])) {
+    if (!is_known_op(op_kind)) return false;
+    if (parts.size() == 5) {
+      const std::string& member = parts[4];
+      if (op_kind == "stamp" && (member == "flipX" || member == "flipY")) {
+        *expected = ParamType::kBoolean;
+        return true;
       }
-      if (!value.is_object()) fail(codes::k001, "参数 \"" + name + "\" 的声明必须是对象");
-      for (const auto& member : value.members) {
-        if (member.first != "type" && member.first != "default") {
-          fail(codes::k001,
-               "参数 \"" + name + "\" 出现未定义字段: \"" + member.first + "\"");
-        }
+      if (op_kind == "stamp" && (member == "asset" || member == "sprite")) {
+        *expected = member == "asset" ? ParamType::kAsset : ParamType::kSprite;
+        return true;
       }
-      const JsonValue* type = member_of(value, "type");
-      if (type == nullptr) fail(codes::k001, "参数 \"" + name + "\" 缺少 \"type\"");
-      if (!type->is_string()) {
-        fail(codes::k001, "参数 \"" + name + "\" 的 \"type\" 必须是字符串");
+      if (allowed_integer_member(op_kind, member)) {
+        *expected = ParamType::kInteger;
+        return true;
       }
-      ParamDecl decl;
-      if (!parse_param_type(type->text, decl.type)) {
-        fail(codes::k001, "参数 \"" + name + "\" 的 type 取值非法: " + type->text);
-      }
-      const JsonValue* fallback = member_of(value, "default");
-      if (fallback != nullptr) {
-        decl.has_default = true;
-        check_param_default(name, decl.type, *fallback, decl);
-      }
-      // "必需"就是"没有 default"：Extension §6.1 的成员集合里没有 required 成员。
-      decl.required = !decl.has_default;
-      syntax::RawParam param;
-      param.name = name;
-      param.decl = decl;
-      doc.params.push_back(std::move(param));
+      return false;
+    }
+    if (op_kind == "mirror" && parts.size() == 6 && (parts[4] == "from" || parts[4] == "to")
+        && nested_member(parts[4], parts[5])) {
+      *expected = ParamType::kInteger;
+      return true;
     }
   }
-  check_symbol_defaults(root, doc.params);
+  return false;
+}
+
+// 阶段 P 的参引落地检查（无 bindings 路径）：每个白名单参引都必须命名一个宽声明，
+// 并且满足使用位置的类型。mirror.flipX/flipY 通过扫描表但不在替换表里，这里同样拒绝。
+void check_reference_bindings(const JsonValue& node, std::string& where,
+                              std::vector<std::string>& parts, const std::string& op_kind,
+                              const std::map<std::string, ParamType>& declared) {
+  if (node.is_string()) {
+    if (!is_reference_candidate(node.text)) return;
+    if (!is_reference_text(node.text)) fail(codes::k012, "参引不合法: " + node.text);
+    const std::string name = node.text.substr(1);
+    const auto found = declared.find(name);
+    if (found == declared.end()) {
+      fail(codes::k012, "引用了未声明的参数: \"" + name + "\"");
+    }
+    if (parts.size() == 5 && parts[0] == "layers" && parts[2] == "ops"
+        && is_array_index(parts[1]) && is_array_index(parts[3]) && op_kind == "mirror"
+        && (parts[4] == "flipX" || parts[4] == "flipY")) {
+      fail(codes::k012, "参引出现在白名单之外的字段: \"" + parts[4] + "\"");
+    }
+    ParamType expected = ParamType::kInteger;
+    bool any_type = false;
+    if (!reference_expected_type(parts, op_kind, &expected, &any_type)) {
+      fail(codes::k012, "参引 " + node.text + " 出现在不允许的位置: " + where);
+    }
+    if (any_type) return;
+    if (found->second != expected) {
+      fail(codes::k012, "参数 \"" + name + "\" 声明为 " + param_type_name(found->second)
+           + "，不能出现在需要 " + param_type_name(expected) + " 的位置");
+    }
+    return;
+  }
+  if (node.is_object()) {
+    const std::string* kind = &op_kind;
+    if (is_op_object(parts)) {
+      const JsonValue* op = member_of(node, "op");
+      if (op != nullptr && op->is_string()) kind = &op->text.get();
+    }
+    for (const auto& entry : node.members) {
+      const std::size_t mark = where.size();
+      where += '/';
+      where += escape_path_key(entry.first);
+      parts.push_back(escape_path_key(entry.first));
+      check_reference_bindings(entry.second, where, parts, *kind, declared);
+      parts.pop_back();
+      where.resize(mark);
+    }
+    return;
+  }
+  if (node.is_array()) {
+    for (std::size_t index = 0; index < node.items.size(); ++index) {
+      const std::size_t mark = where.size();
+      const std::string segment = "[" + number_text(static_cast<std::int64_t>(index)) + "]";
+      where += '/';
+      where += segment;
+      parts.push_back(segment);
+      check_reference_bindings(node.items[index], where, parts, op_kind, declared);
+      parts.pop_back();
+      where.resize(mark);
+    }
+  }
+}
+
+// 阶段 4 的严格 params 声明检查：只有阶段 P（P1..P4）全部通过之后才允许执行。
+void validate_params_strict(const JsonValue& root) {
+  const JsonValue* params = member_of(root, "params");
+  if (params == nullptr) return;
+  if (!params->is_object()) fail(codes::k001, "\"params\" 必须是对象");
+  for (const auto& entry : params->members) {
+    const std::string& name = entry.first;
+    const JsonValue& value = entry.second;
+    if (!is_declared_name(name)) {
+      fail(codes::k001, "参数名不匹配 [a-z][a-z0-9_]{0,63}: \"" + name + "\"");
+    }
+    if (!value.is_object()) fail(codes::k001, "参数 \"" + name + "\" 的声明必须是对象");
+    for (const auto& member : value.members) {
+      if (member.first != "type" && member.first != "default") {
+        fail(codes::k001, "参数 \"" + name + "\" 出现未定义字段: \"" + member.first + "\"");
+      }
+    }
+    const JsonValue* type = member_of(value, "type");
+    if (type == nullptr) fail(codes::k001, "参数 \"" + name + "\" 缺少 \"type\"");
+    if (!type->is_string()) {
+      fail(codes::k001, "参数 \"" + name + "\" 的 \"type\" 必须是字符串");
+    }
+    ParamDecl decl;
+    if (!parse_param_type(type->text, decl.type)) {
+      fail(codes::k001, "参数 \"" + name + "\" 的 type 取值非法: " + type->text);
+    }
+    const JsonValue* fallback = member_of(value, "default");
+    if (fallback != nullptr) {
+      decl.has_default = true;
+      check_param_default(name, decl.type, *fallback, decl);
+    }
+  }
+}
+
+// 无 bindings 的完整阶段 P：P1 默认值 -> P2 参引语法/白名单 -> P3 符号默认值 ->
+// P4 必需参数与参引类型。结构阶段（phase 4 PXL001）必须在它之后。
+void phase_params(const JsonValue& root, syntax::Skeleton& doc) {
+  std::vector<LenientParam> lenient;
+  collect_lenient_params(root, lenient);
+  {
+    std::string where;
+    std::vector<std::string> parts;
+    scan_references(root, where, parts, "");
+  }
+  check_symbol_defaults(root, lenient);
+  std::map<std::string, ParamType> declared;
+  for (const LenientParam& param : lenient) {
+    declared.emplace(param.name, param.decl.type);
+  }
+  for (const LenientParam& param : lenient) {
+    if (param.decl.required) fail(codes::k012, "缺少必需参数: \"" + param.name + "\"");
+  }
+  {
+    std::string where;
+    std::vector<std::string> parts;
+    check_reference_bindings(root, where, parts, "", declared);
+  }
+  for (const LenientParam& param : lenient) {
+    syntax::RawParam raw;
+    raw.name = param.name;
+    raw.decl = param.decl;
+    doc.params.push_back(std::move(raw));
+  }
 }
 
 // Extension §10.1 的每文档声明数上限。doc.h 只公开了它们未覆盖的那批硬上限，
@@ -1302,18 +1481,18 @@ Doc build(const syntax::Skeleton& doc) {
 
 ParamPhase validate_param_phase(const JsonValue& root) {
   if (!root.is_object()) fail(codes::k001, "顶层必须是 JSON 对象");
-  syntax::Skeleton doc;
-  doc.doc_bytes = 0;
-  phase_params(root, doc);
+  std::vector<LenientParam> lenient;
+  collect_lenient_params(root, lenient);
+  {
+    std::string where;
+    std::vector<std::string> parts;
+    scan_references(root, where, parts, "");
+  }
+  check_symbol_defaults(root, lenient);
   ParamPhase phase;
-  // phase_params keeps source order; the map keeps binding checks in ASCII order.
-  if (!doc.params.empty()) {
-    const auto& members = root.member("params")->members;
-    for (std::size_t i = 0; i < doc.params.size(); ++i) {
-      auto& param = doc.params[i];
-      phase.declarations.emplace(param.name, ParamPhase::Decl{
-          std::move(param.decl), members[i].second.member("default")});
-    }
+  // 宽声明保留源顺序；映射按 ASCII 序做绑定检查。
+  for (const LenientParam& param : lenient) {
+    phase.declarations.emplace(param.name, ParamPhase::Decl{param.decl, param.fallback});
   }
   return phase;
 }
@@ -1332,6 +1511,11 @@ Doc validate_document(std::size_t doc_bytes, const JsonValue& root,
   // 名报 PXL001。声明数统计仍走 declaration_source（替换前的原树）。
   if (options.declaration_source == nullptr) {
     phase_params(root, doc);
+    validate_params_strict(root);
+  } else {
+    // 绑定路径（bind.cpp）已经完成 P1..P4 与替换；这里补阶段 4 的严格声明检查，
+    // 仍然先于 assets/其他结构检查。
+    validate_params_strict(*options.declaration_source);
   }
 
   // ---------- 阶段 3：结构、成员集合、类型类别、字面量合法性 ----------
