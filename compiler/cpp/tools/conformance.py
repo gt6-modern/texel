@@ -1272,10 +1272,11 @@ class Report(object):
 
 BATCH_MANIFEST_COLUMNS = ("member", "input", "encoding", "colors")
 BATCH_MEMBER_NAME_PATTERN = _re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
-# Any 来源 label with optional markdown emphasis/backticks around the word, whitespace
-# before a full- or half-width colon, and the rest of that line as its declared value.
-SOURCE_DECLARATION_PATTERN = _re.compile(
-    r"[*_`]*\s*来源\s*[*_`]*\s*[:：]([^\n]*)")
+# Any 来源 label prefix with optional markdown emphasis/backticks around the word and
+# whitespace before a full- or half-width colon. The declaration's value is the token
+# that immediately follows this prefix, never the rest of the line: several declarations
+# may share a line, and each one must be validated.
+SOURCE_DECLARATION_PATTERN = _re.compile(r"[*_`]*\s*来源\s*[*_`]*\s*[:：]")
 SOURCE_WRAP_CHARS = "*_`'\"“”‘’ \t"
 
 
@@ -1283,18 +1284,32 @@ def _parse_source_declaration(rest):
     """The path token a 来源 declaration names, without markdown wrapping or sample:.
 
     Real member notes write e.g. - 来源:`block/x.png`(逐字节副本; see ...), so reading
-    stops at the closing backtick/wrapper instead of swallowing the parenthetical.
+    stops at the closing backtick/wrapper instead of swallowing the parenthetical. The
+    value is parsed from just after its own label prefix: a backticked token when one is
+    present, otherwise the first whitespace/;/；/,/，-delimited token, so a later
+    declaration or unrelated mention on the same line is never read as this value.
     """
     value = rest.strip()
-    while value and value[0] in SOURCE_WRAP_CHARS:
+    while value and value[0] in SOURCE_WRAP_CHARS and value[0] != "`":
         value = value[1:]
     if not value:
         return ""
-    token = value.split()[0].split("`", 1)[0]
-    token = token.strip(SOURCE_WRAP_CHARS).rstrip(",，;；.。")
+    if value.startswith("`") and "`" in value[1:]:
+        raw = value[1:value.index("`", 1)]
+    else:
+        if value.startswith("`"):
+            value = value[1:]
+        end = len(value)
+        for index, char in enumerate(value):
+            if char in " \t\r\n;；,，-`":
+                end = index
+                break
+        raw = value[:end]
+    token = raw.strip(SOURCE_WRAP_CHARS).rstrip(",，;；.。")
+    token = token.strip(SOURCE_WRAP_CHARS)
     if token.startswith("sample:"):
         token = token[len("sample:"):]
-    return token
+    return token.strip(SOURCE_WRAP_CHARS).rstrip(",，;；.。")
 
 
 AGGREGATE_HEADING_PATTERN = _re.compile(r"^##\s+aggregate\s*$")
@@ -1315,10 +1330,6 @@ TOTAL_CHAINED_COUNT_PATTERN = _re.compile(
 TOTAL_LEFTOVER_CONNECTOR_PATTERN = _re.compile(r"\s*(?:[=＝:：]|为|是)\s*")
 TRAILING_CONNECTOR_AGAIN_PATTERN = _re.compile(
     r"^(?:[=＝:：]|为|是)(?:\s|$|[=＝:：]|为|是)")
-CLAIM_BOUNDARY_PATTERN = _re.compile(
-    r"[;；。]+|(?:必须|也要|也|均|都)?\s*(?:"
-    + BYTE_IDENTITY_PATTERN.pattern + r")",
-    _re.IGNORECASE)
 CLAUSE_SPLIT_PATTERN = _re.compile(r"[,，;；]")
 LIST_ITEM_PATTERN = _re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 SPLIT_LABEL_TEMPLATE = r"%s(?:成员)?(?:数量|数|成员数)?"
@@ -1426,23 +1437,111 @@ def _logical_lines(section):
     return out
 
 
+def _code_span_ranges(text):
+    """(start, end) ranges of Markdown inline code spans (`...`) in text.
+
+    A run of N backticks opens a span closed by the next run of exactly N backticks; an
+    unmatched run is literal text. Backtick spans carry paths and code, where a word like
+    `identical` is a member name and punctuation is not a claim separator.
+    """
+    spans = []
+    index = 0
+    length = len(text)
+    while index < length:
+        if text[index] != "`":
+            index += 1
+            continue
+        open_end = index
+        while open_end < length and text[open_end] == "`":
+            open_end += 1
+        ticks = open_end - index
+        cursor = open_end
+        closed = -1
+        while cursor < length:
+            if text[cursor] != "`":
+                cursor += 1
+                continue
+            run_end = cursor
+            while run_end < length and text[run_end] == "`":
+                run_end += 1
+            if run_end - cursor == ticks:
+                closed = run_end
+                break
+            cursor = run_end
+        if closed < 0:
+            index = open_end
+        else:
+            spans.append((index, closed))
+            index = closed
+    return spans
+
+
+def _mask_code_spans(text):
+    """text with every inline code span blanked to spaces, preserving offsets."""
+    chars = list(text)
+    for start, end in _code_span_ranges(text):
+        for index in range(start, end):
+            chars[index] = " "
+    return "".join(chars)
+
+
+def _has_artifact_token(text):
+    """True when text carries a backticked expected.pxl / expected.pixels.sha256 path."""
+    for start, end in _code_span_ranges(text):
+        body = text[start:end]
+        ticks = 0
+        while ticks < len(body) and body[ticks] == "`":
+            ticks += 1
+        content = body[ticks:len(body) - ticks] if ticks else body
+        if "expected.pxl" in content or "expected.pixels.sha256" in content:
+            return True
+    return False
+
+
 def _claim_units(line):
     """One declaration plus its predicate per unit, in source order.
 
-    Punctuation ends a claim, and so does each byte-identity predicate: consecutive
-    prose lines are joined into one logical line, and one bullet can carry two claims
-    separated only by a comma.
+    Clauses split at ; / ； / 。 only outside backticked code spans, so a member named
+    `identical` or a path carrying punctuation never splits mid-token. Predicates are
+    matched only outside backticks too. A clause with zero or one predicate is one unit:
+    predicate-first claims (`byte-identical digests: A and B`) keep every artifact token,
+    and predicate-last claims keep their group with their predicate. With several
+    predicates, a unit closes only at a predicate that has an artifact token earlier in
+    the current unit and another predicate later in the remainder, so predicate-last
+    groups split independently while predicate-first multiple groups stay together.
     """
     units = []
+    spans = _code_span_ranges(line)
+    protected = [False] * len(line)
+    for start, end in spans:
+        for index in range(start, end):
+            protected[index] = True
     start = 0
-    for match in CLAIM_BOUNDARY_PATTERN.finditer(line):
-        unit = line[start:match.end()].strip()
-        if unit.strip(";；。 \t"):
-            units.append(unit)
-        start = match.end()
-    tail = line[start:].strip()
-    if tail.strip(";；。 \t"):
-        units.append(tail)
+    clauses = []
+    for index, char in enumerate(line):
+        if char in ";；。" and not protected[index]:
+            clauses.append(line[start:index])
+            start = index + 1
+    clauses.append(line[start:])
+    for clause in clauses:
+        clause = clause.strip()
+        if not clause:
+            continue
+        predicates = list(BYTE_IDENTITY_PATTERN.finditer(_mask_code_spans(clause)))
+        if len(predicates) <= 1:
+            units.append(clause)
+            continue
+        start = 0
+        for match in predicates[:-1]:
+            if not _has_artifact_token(clause[start:match.start()]):
+                continue
+            unit = clause[start:match.end()].strip()
+            if unit:
+                units.append(unit)
+            start = match.end()
+        tail = clause[start:].strip()
+        if tail:
+            units.append(tail)
     return units
 
 
@@ -1641,13 +1740,16 @@ def _batch_metadata_problems(case_dir, rows, listed):
                 problems.append("member " + member + " notes.md unreadable: " + str(error))
             else:
                 rel = value[len("sample:"):] if value.startswith("sample:") else ""
-                declared_sources = SOURCE_DECLARATION_PATTERN.findall(member_notes_text)
+                declared_sources = []
+                for notes_line in member_notes_text.splitlines():
+                    for match in SOURCE_DECLARATION_PATTERN.finditer(notes_line):
+                        declared_sources.append(
+                            _parse_source_declaration(notes_line[match.end():]))
                 if declared_sources:
                     # An explicit declaration is authoritative: validate every one and
                     # never let a later unrelated mention of the expected path rescue a
                     # wrong, malformed or empty declared value.
-                    for rest in declared_sources:
-                        got = _parse_source_declaration(rest)
+                    for got in declared_sources:
                         if got != rel:
                             problems.append("member " + member + " notes.md declares source `"
                                             + got + "` but manifest.tsv input is `"
@@ -1783,7 +1885,7 @@ def _batch_metadata_problems(case_dir, rows, listed):
     last_pxl_group = []
     validated_digest_groups = set()
     for unit in units:
-        identity = BYTE_IDENTITY_PATTERN.search(unit) is not None
+        identity = BYTE_IDENTITY_PATTERN.search(_mask_code_spans(unit)) is not None
         if identity and "expected.pxl" in unit:
             names = []
             for match in MEMBER_PXL_PATTERN.finditer(unit):
