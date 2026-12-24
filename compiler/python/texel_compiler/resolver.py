@@ -110,15 +110,23 @@ class FileSystemResolver(object):
 
     Windows 上从扩展长度（``\\?\``）绝对路径开始遍历：普通 Win32 路径规范化会把
     尾随点/空格吃掉，``C.PXL.`` 与 ``C.PXL`` 会被当成同一个名字（round-20 P2）。
+    相对 root（``--asset-root .`` / ``--asset-root root``）同样先解析成**词法**绝对路径
+    （``os.getcwd()`` + ``normpath``，不经过会剥掉尾随点的 ``abspath``/``GetFullPathName``）
+    再扩展到 ``\\?\``，否则普通 Win32 路径会绕开扩展前缀（round-21 P2-1）。
     ``self.root`` 保持调用方传入的原样；``self._container`` 是实际遍历与包含性
-    判断使用的根（Windows 绝对 root 存在时为扩展路径，否则退回原路径）。
+    判断使用的根（Windows root 存在时为扩展路径，否则退回原路径）。
     """
 
     def __init__(self, root):
         self.root = Path(root)
         self._container = self.root
-        if os.name == "nt" and os.path.isabs(str(self.root)):
-            extended = _extended(self.root)
+        if os.name == "nt":
+            text = str(self.root)
+            if os.path.isabs(text):
+                absolute = os.path.normpath(text)
+            else:
+                absolute = os.path.normpath(os.path.join(os.getcwd(), text))
+            extended = _extended(absolute)
             if os.path.isdir(extended):
                 self._container = Path(extended)
 
@@ -271,11 +279,21 @@ EXTENDED_PREFIX = chr(92) * 2 + chr(63) + chr(92)
 
 
 def _extended(path):
-    """Windows 扩展长度路径：保留尾随点/空格，不做 Win32 名字规范化。"""
+    """Windows 扩展长度路径：保留尾随点/空格，不做 Win32 名字规范化。
+
+    绝对路径只做词法 ``normpath``：``os.path.abspath`` 走 Win32 ``GetFullPathNameW``，
+    会把末段的尾随点/空格剥掉（``root.`` -> ``root``），root 自身含尾随点时同样会读到
+    错误的目录项。
+    """
     text = str(path)
     if text.startswith(EXTENDED_PREFIX):
         return text
-    absolute = os.path.abspath(text)
+    drive, _ = os.path.splitdrive(text)
+    if os.path.isabs(text) and (drive or text.startswith(chr(92) * 2)):
+        absolute = os.path.normpath(text)
+    else:
+        # 相对路径与「只有根分隔符」的盘符相对路径（``\foo``）都拼上 cwd 再词法规范化。
+        absolute = os.path.normpath(os.path.join(os.getcwd(), text))
     if absolute.startswith(EXTENDED_PREFIX):
         return absolute
     if absolute.startswith(chr(92) * 2):

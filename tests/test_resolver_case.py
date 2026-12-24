@@ -289,5 +289,40 @@ class TrailingDotVerbatimTest(unittest.TestCase):
         self.assertEqual((resolver.CASE_MISMATCH, None), resolver_.fetch("X.pxl."))
 
 
+class RelativeRootVerbatimTest(unittest.TestCase):
+    """Round-21 P2-1：普通 CLI 用法下的相对 asset root 也必须走 \\\\?\\ 扩展前缀。
+
+    只按绝对 root 判断时，相对 root 会退回普通 Win32 路径：``a.pxl.`` 被规范化成
+    ``a.pxl`` 读到错误文件，``b.pxl.`` / ``parts./leaf.pxl`` 变成 MISSING，
+    ``c.pxl.`` 丢掉 CASE_MISMATCH。
+    """
+
+    def test_relative_root_preserves_trailing_dot_names(self):
+        if os.name != "nt":
+            self.skipTest("尾随点逐字访问是 Windows NTFS 行为")
+        base = WORK / "relative_verbatim_root"
+        _remove_tree(base)
+        root = base / "root"
+        root.mkdir(parents=True)
+        self.addCleanup(_remove_tree, base)
+        _write_verbatim(root, "a.pxl", b"plain")
+        _write_verbatim(root, "a.pxl.", b"dot")
+        _write_verbatim(root, "b.pxl.", b"b")
+        _write_verbatim(root, "C.PXL.", b"c")
+        _write_verbatim(root, "parts./leaf.pxl", b"leaf")
+        previous = os.getcwd()
+        os.chdir(str(base))
+        try:
+            resolver_ = resolver.FileSystemResolver("root")
+            self.assertEqual("root", str(resolver_.root))
+            self.assertEqual((resolver.OK, b"dot"), resolver_.fetch("a.pxl."))
+            self.assertEqual((resolver.OK, b"plain"), resolver_.fetch("a.pxl"))
+            self.assertEqual((resolver.OK, b"b"), resolver_.fetch("b.pxl."))
+            self.assertEqual((resolver.CASE_MISMATCH, None), resolver_.fetch("c.pxl."))
+            self.assertEqual((resolver.OK, b"leaf"), resolver_.fetch("parts./leaf.pxl"))
+        finally:
+            os.chdir(previous)
+
+
 if __name__ == "__main__":
     unittest.main()
