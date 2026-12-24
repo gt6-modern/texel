@@ -83,6 +83,12 @@ def main():
                      else (Path(args.cpp).parent / "texel-diff-work")).resolve()
         work_root.mkdir(parents=True, exist_ok=True)
     mismatches = []
+    # Suite-level v1 index problems are reported regardless of --only and of whether any
+    # case directory was discovered; the remaining valid cases are still compared.
+    for problem in corpus.index_global_problems("v1"):
+        mismatches.append(("v1/CASES.tsv",
+                           (2, b"", problem.encode("utf-8")),
+                           (2, b"", b"invalid index")))
     compared = 0
     for suite, case_dir, mode in corpus.cases(["base", "v1"]):
         # 与 conformance.py 同一条判据（含祖先目录名）：批成员的目录名不含父批名，

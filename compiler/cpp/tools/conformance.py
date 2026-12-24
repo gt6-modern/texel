@@ -238,7 +238,7 @@ def _size_from_document(case_dir):
     try:
         text = (case_dir / document).read_text(encoding="utf-8-sig")
         parsed = json.loads(text, parse_float=Decimal)
-    except (OSError, ValueError, ArithmeticError):
+    except (OSError, ValueError, ArithmeticError, RecursionError):
         return None
     if not isinstance(parsed, dict):
         return None
@@ -644,6 +644,44 @@ def _v1_header_missing_columns():
         return list(V1_INDEX_COLUMNS)
     header = rows[0].split("\t")
     return [column for column in V1_INDEX_COLUMNS if column not in header]
+
+
+def index_global_problems(suite):
+    """Suite-level v1 index problems, independent of discovered case directories.
+
+    A missing CONF/v1/CASES.tsv is intentionally allowed (unindexed corpus). An existing
+    index is validated even when v1/cases is empty or --only selects nothing: a dropped
+    mandatory header column, an empty/header-only index, or a data row with no case cell
+    must not pass silently.
+    """
+    if suite != "v1":
+        return []
+    index = CONF / "v1" / "CASES.tsv"
+    if not index.exists():
+        return []
+    try:
+        text = index.read_text(encoding="utf-8-sig")
+    except OSError as error:
+        return ["v1 CASES.tsv unreadable: " + str(error)]
+    if not text.strip():
+        return ["v1 CASES.tsv is empty"]
+    rows = text.splitlines()
+    header = rows[0].split("\t")
+    problems = []
+    for column in V1_INDEX_COLUMNS:
+        if column not in header:
+            problems.append("v1 CASES.tsv is missing required column: " + column)
+    data_rows = [(number, row) for number, row in enumerate(rows[1:], 2) if row.strip()]
+    if "case" in header:
+        case_at = header.index("case")
+        for number, row in data_rows:
+            cells = row.split("\t")
+            if len(cells) <= case_at or cells[case_at].strip() == "":
+                problems.append("v1 CASES.tsv line " + str(number)
+                                + " has no case cell")
+    if not data_rows:
+        problems.append("v1 CASES.tsv has no data rows")
+    return problems
 
 
 def indexed_shape_problems(suite, case_dir):
@@ -1167,6 +1205,7 @@ class Report(object):
 
 BATCH_MANIFEST_COLUMNS = ("member", "input", "encoding", "colors")
 BATCH_MEMBER_NAME_PATTERN = _re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+SOURCE_DECLARATION_PATTERN = _re.compile(r"来源\s*[:：]\s*`([^`]+)`")
 
 
 AGGREGATE_HEADING_PATTERN = _re.compile(r"^##\s+aggregate\s*$")
@@ -1189,6 +1228,7 @@ SPLIT_CHAINED_COUNT_PATTERN = _re.compile(
     r"\s*(?:[=＝:：]|为|是)\s*(?:共|数量|数|合计)?\s*"
     r"\*{0,2}(\d+)\*{0,2}\s*个?")
 SPLIT_DECLARES_PATTERN = _re.compile(r"\s*(?:[=＝:：]|为|是|共|合计)")
+SPLIT_LEFTOVER_CONNECTOR_PATTERN = _re.compile(r"\s*(?:[=＝:：]|为|是)")
 
 
 def _fenced_lines(lines):
@@ -1332,6 +1372,10 @@ def _split_count_declarations(section, label):
                         break
                     values.append(int(chained.group(1)))
                     position = chained.end()
+                # A connector left over after the chain (a trailing `=`, or `= =` before
+                # another number) is a malformed declaration, not a valid count.
+                if SPLIT_LEFTOVER_CONNECTOR_PATTERN.match(clause, position) is not None:
+                    values.append(None)
     return values
 
 
@@ -1455,7 +1499,14 @@ def _batch_metadata_problems(case_dir, rows, listed):
                 problems.append("member " + member + " notes.md unreadable: " + str(error))
             else:
                 rel = value[len("sample:"):] if value.startswith("sample:") else ""
-                if not rel or ("`" + rel + "`") not in member_notes_text:
+                declared_sources = SOURCE_DECLARATION_PATTERN.findall(member_notes_text)
+                if declared_sources:
+                    for got in declared_sources:
+                        if got != rel:
+                            problems.append("member " + member + " notes.md declares source `"
+                                            + got + "` but manifest.tsv input is `"
+                                            + rel + "`")
+                elif not rel or ("`" + rel + "`") not in member_notes_text:
                     problems.append("member " + member + " notes.md must declare source `"
                                     + rel + "`")
         if (member_dir / "expected.error").exists():
@@ -1534,6 +1585,9 @@ def _batch_metadata_problems(case_dir, rows, listed):
                     except (UnicodeDecodeError, ValueError) as error:
                         problems.append("positive member " + member
                                         + " expected.pxl is not valid JSON: " + str(error))
+                    except RecursionError:
+                        problems.append("positive member " + member
+                                        + " expected.pxl is not valid JSON: nesting too deep")
                     else:
                         if not isinstance(parsed, dict):
                             problems.append("positive member " + member
@@ -1575,58 +1629,62 @@ def _batch_metadata_problems(case_dir, rows, listed):
     elif defect > 0 and not defect_declared:
         problems.append("## aggregate does not state 缺陷 count " + str(defect))
     # Core §13.7 dedupe group: only the LISTED member group has to be byte-identical, not
-    # any two positive members. The group comes from the aggregate claims themselves.
+    # any two positive members. Claims are processed in order with a single `last_pxl_group`:
+    # a digest claim that names no members inherits ONLY the PXL group declared on this line
+    # or the most recent PXL claim, never the union of every PXL group in the section.
     lines = _logical_lines(section) if section else []
-    claims = [line for line in lines if BYTE_IDENTITY_PATTERN.search(line)]
-    pxl_groups = []
-    for line in claims:
-        if "expected.pxl" not in line:
-            continue
-        names = []
-        for match in MEMBER_PXL_PATTERN.finditer(line):
-            if match.group(1) not in names:
-                names.append(match.group(1))
-        if len(names) < 2:
-            problems.append("## aggregate claims expected.pxl files are byte-identical but"
-                            " lists no group of at least 2 members")
-            continue
-        pxl_groups.append(names)
-        group_payloads = {}
-        complete = True
-        for member in names:
-            if member not in listed:
-                problems.append("## aggregate byte-identical expected.pxl group lists "
-                                + member + " which manifest.tsv does not list")
-                complete = False
-            elif member not in positive_members:
-                problems.append("## aggregate byte-identical expected.pxl group lists "
-                                + member + " which is not a positive member")
-                complete = False
-            elif member not in pxl_payloads:
-                problems.append("## aggregate byte-identical expected.pxl group member "
-                                + member + " has no readable expected.pxl")
-                complete = False
-            else:
-                group_payloads[member] = pxl_payloads[member]
-        if complete and len(set(group_payloads.values())) != 1:
-            problems.append("## aggregate claims expected.pxl files are byte-identical but "
-                            + ", ".join(names) + " differ byte for byte")
-    digest_claims = [line for line in claims if "expected.pixels.sha256" in line]
-    inherited_group = []
-    for names in pxl_groups:
-        for member in names:
-            if member not in inherited_group:
-                inherited_group.append(member)
+    last_pxl_group = []
     validated_digest_groups = set()
-    for line in digest_claims:
-        # Extension §13.7 dedupe claims: an explicit digest group names its own members and
-        # is validated independently of any PXL group; a claim that names fewer than 2
-        # digest paths inherits the PXL group. Every explicit digest group is validated.
-        names = []
+    for line in lines:
+        identity = BYTE_IDENTITY_PATTERN.search(line) is not None
+        if identity and "expected.pxl" in line:
+            names = []
+            for match in MEMBER_PXL_PATTERN.finditer(line):
+                if match.group(1) not in names:
+                    names.append(match.group(1))
+            if len(names) < 2:
+                problems.append("## aggregate claims expected.pxl files are byte-identical but"
+                                " lists no group of at least 2 members")
+            else:
+                group_payloads = {}
+                complete = True
+                for member in names:
+                    if member not in listed:
+                        problems.append("## aggregate byte-identical expected.pxl group lists "
+                                        + member + " which manifest.tsv does not list")
+                        complete = False
+                    elif member not in positive_members:
+                        problems.append("## aggregate byte-identical expected.pxl group lists "
+                                        + member + " which is not a positive member")
+                        complete = False
+                    elif member not in pxl_payloads:
+                        problems.append("## aggregate byte-identical expected.pxl group member "
+                                        + member + " has no readable expected.pxl")
+                        complete = False
+                    else:
+                        group_payloads[member] = pxl_payloads[member]
+                if complete and len(set(group_payloads.values())) != 1:
+                    problems.append("## aggregate claims expected.pxl files are byte-identical but "
+                                    + ", ".join(names) + " differ byte for byte")
+            last_pxl_group = names
+        if not (identity and "expected.pixels.sha256" in line):
+            continue
+        explicit = []
         for match in MEMBER_DIGEST_PATTERN.finditer(line):
-            if match.group(1) not in names:
-                names.append(match.group(1))
-        group = names if len(names) >= 2 else list(inherited_group)
+            if match.group(1) not in explicit:
+                explicit.append(match.group(1))
+        group = explicit if explicit else list(last_pxl_group)
+        if len(explicit) == 1:
+            # A claim naming one digest has no pair to compare: validate that member's
+            # existence/positivity only, never drop it in favor of an inherited group.
+            member = explicit[0]
+            if member not in listed:
+                problems.append("## aggregate byte-identical expected.pixels.sha256 group"
+                                " lists " + member + " which manifest.tsv does not list")
+            elif member not in positive_members:
+                problems.append("## aggregate byte-identical expected.pixels.sha256 group"
+                                " lists " + member + " which is not a positive member")
+            continue
         if len(group) < 2:
             problems.append("## aggregate claims expected.pixels.sha256 files are"
                             " byte-identical but lists no group of at least 2 members")
@@ -2086,6 +2144,12 @@ def main():
     probe = str(Path(args.binary).with_name("png_probe.exe" if os.name == "nt" else "png_probe"))
     report = Report()
     runnable = list(selected)
+    if "v1" in suites:
+        # The v1 index is validated suite-wide, independent of which case directories were
+        # discovered and regardless of --only: a broken index must not pass because the
+        # cases it would have indexed are missing or filtered out.
+        for problem in index_global_problems("v1"):
+            report.fail("v1/CASES.tsv", problem)
 
     # 输出目录不用 tempfile：Windows 上 mkdtemp 建出的目录带**受保护**的 DACL（不继承父目录），
     # 子进程写它就 EACCES——本仓库在 Windows 上实测过，CLI 会报 CLI003 而不是跑出结果。

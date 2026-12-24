@@ -154,7 +154,8 @@ def main():
     # --only 与 conformance.py 同一条判据：命中用例目录名，或命中套件 cases 目录之下的任一祖先。
     # 批用例的成员目录名不含父批名（real-chain-overlay-dedupe/members/copper-chain-overlay），
     # 只看目录名会选中批父目录（没有文档）而漏掉全部可运行成员，最后以 0 个目标退出。
-    selected = [(suite, case_dir, mode) for suite, case_dir, mode in corpus.cases(args.suite or ["base", "v1"])
+    suites = args.suite or ["base", "v1"]
+    selected = [(suite, case_dir, mode) for suite, case_dir, mode in corpus.cases(suites)
                 if args.only is None or corpus._matches_only(suite, case_dir, args.only)]
     tmpdir = Path(args.work_dir or (Path(args.binary).resolve().parent / "texel-determinism-work")).resolve()
     tmpdir.mkdir(parents=True, exist_ok=True)
@@ -165,6 +166,11 @@ def main():
     targets = 0
     skipped = 0
     failures = []
+    if "v1" in suites:
+        # Suite-level v1 index problems are reported even when no target is selected: an
+        # invalid index must not pass because its cases are missing or --only filtered them.
+        for problem in corpus.index_global_problems("v1"):
+            failures.append(("v1/CASES.tsv", problem, ""))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
         for compared, was_skipped, local in pool.map(one, selected):
             skipped += was_skipped
