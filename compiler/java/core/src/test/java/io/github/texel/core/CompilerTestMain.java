@@ -1311,6 +1311,25 @@ public final class CompilerTestMain {
                 expectParserAndCompiler(phaseDocument(
                         "{\"B\":{\"type\":\"integer\",\"default\":1}}", null, fill, null),
                         Codes.PXL001, "仅非法参数名 B");
+                // round-21 P2-2：只有严格形状的声明且无 default 才触发阶段 P 的缺必需参数
+                // PXL012；畸形声明（非法名字/多余成员）缺值留给阶段 4 的严格校验报 PXL001。
+                expectParserAndCompiler(phaseDocument(
+                        "{\"B\":{\"type\":\"integer\"}}", null, fill, null),
+                        Codes.PXL001, "非法参数名 B 无默认值 → PXL001");
+                expectParserAndCompiler(phaseDocument(
+                        "{\"n\":{\"type\":\"integer\",\"extra\":1}}", null, fill, null),
+                        Codes.PXL001, "多余声明成员 n 无默认值 → PXL001");
+                expectParserAndCompilerMessage(phaseDocument(
+                        "{\"a\":{\"type\":\"integer\",\"extra\":1,\"default\":1},"
+                                + "\"z\":{\"type\":\"integer\"}}", null, fill, null),
+                        Codes.PXL012, "缺少必需参数: \"z\"", "\"a\"",
+                        "多余成员带默认值 + 严格必填 z 缺绑定 → PXL012 指向 z");
+                expectParserAndCompiler(phaseDocument(
+                        "{\"a\":{\"type\":\"integer\",\"extra\":1,\"default\":1},"
+                                + "\"z\":{\"type\":\"integer\"},"
+                                + "\"n\":{\"type\":\"integer\",\"default\":0}}",
+                        null, fill, null).replace("\"width\":1", "\"width\":\"$n\""),
+                        Codes.PXL012, "多余成员带默认值 + 严格必填 z + width 禁止位置参引（阶段 P 参引优先）");
                 expectParserAndCompiler(phaseDocument(
                         "{\"n\":{\"type\":\"integer\",\"default\":1}}", null, fill, null)
                         .replace("\"width\":1", "\"width\":\"$n\""),
@@ -1905,6 +1924,29 @@ public final class CompilerTestMain {
         }
         expectCompile("entry.pxl", mapOf("entry.pxl", document), code,
                 what + "（PxlCompiler.compile）");
+    }
+
+    /** 同 expectParserAndCompiler，并校验失败消息包含 needle、不包含 forbidden。 */
+    private static void expectParserAndCompilerMessage(String document, String code,
+            String needle, String forbidden, String what) throws PxlFormatException {
+        try {
+            PxlParser.parse(document.getBytes(UTF8));
+            throw new AssertionError(what + "：PxlParser.parse 应当失败却没有");
+        } catch (PxlFormatException failure) {
+            equal(code, failure.code(), what + "（PxlParser.parse）：" + failure.getMessage());
+            contains(failure.getMessage(), needle, what + "（PxlParser.parse 消息）");
+            if (forbidden != null && failure.getMessage().indexOf(forbidden) >= 0) {
+                throw new AssertionError(what + "：消息不应包含 \"" + forbidden + "\"，实际: "
+                        + failure.getMessage());
+            }
+        }
+        PxlFormatException compiled = expectCompileFailure("entry.pxl",
+                mapOfBytes("entry.pxl", document), code, what + "（PxlCompiler.compile）");
+        contains(compiled.getMessage(), needle, what + "（PxlCompiler.compile 消息）");
+        if (forbidden != null && compiled.getMessage().indexOf(forbidden) >= 0) {
+            throw new AssertionError(what + "：消息不应包含 \"" + forbidden + "\"，实际: "
+                    + compiled.getMessage());
+        }
     }
 
     /** 构造 1×1 char 探针文档；params/assets 为 null 表示不写该成员。 */

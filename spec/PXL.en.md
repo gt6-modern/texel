@@ -101,6 +101,8 @@ Parameters have one of the normative types (`color`, `integer`, `boolean`, `spri
 
 Validation order is declaration syntax, reference syntax, binding presence/name/type, default symbol validation, substitution, then validation of the resulting concrete document. Substitution occurs only at the whitelist positions and cannot manufacture object member names or arbitrary JSON.
 
+Only declarations whose shape is valid — the parameter name matches the declared-name grammar, the member set is a subset of {type, default} containing type, and type is one of the five recognized types — participate in the missing-required-binding PXL012 check; a malformed declaration without a default does not itself trigger the missing-required-parameter error and is left to phase-4 structural validation (PXL001), unless another phase-P error occurs earlier, while a structurally valid declaration without a default still requires a binding (PXL012).
+
 ## Extension §7 Logical paths
 
 Logical paths are relative, slash-separated, lowercase portable paths. Empty segments, `.`/`..`, backslashes, absolute paths, drives, UNC forms, NUL, forbidden characters, overlong segments, and root escape are `PXL008`. A child path is resolved relative to the declaring PXL document's logical directory and normalized before resolver access.

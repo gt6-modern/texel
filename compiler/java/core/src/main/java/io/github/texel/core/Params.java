@@ -35,11 +35,22 @@ final class Params {
         final String name;
         final String type;
         final Json.Value fallback;
+        /**
+         * 是否属于**严格必需**参数：只有形状合法的声明（名字匹配 [a-z][a-z0-9_]{0,63}、
+         * 成员是 {"type","default"} 的子集且含 "type"）且没有 default 才是必需。
+         * 畸形声明（非法名字/多余成员）缺绑定时不报 PXL012，留给阶段 4 的严格 {@link Params#parse} 报 PXL001。
+         */
+        final boolean required;
 
         Decl(String name, String type, Json.Value fallback) {
+            this(name, type, fallback, fallback == null);
+        }
+
+        Decl(String name, String type, Json.Value fallback, boolean required) {
             this.name = name;
             this.type = type;
             this.fallback = fallback;
+            this.required = required;
         }
     }
 
@@ -149,8 +160,18 @@ final class Params {
             if (type == null || !type.isString() || !isType(type.text)) {
                 continue;
             }
-            declarations.put(entry.getKey(),
-                    new Decl(entry.getKey(), type.text, value.members.get("default")));
+            Json.Value fallback = value.members.get("default");
+            boolean strictShape = isName(entry.getKey());
+            if (strictShape) {
+                for (String member : value.members.keySet()) {
+                    if (!"type".equals(member) && !"default".equals(member)) {
+                        strictShape = false;
+                        break;
+                    }
+                }
+            }
+            declarations.put(entry.getKey(), new Decl(entry.getKey(), type.text, fallback,
+                    strictShape && fallback == null));
         }
         return declarations;
     }
@@ -174,10 +195,14 @@ final class Params {
             Decl declaration = declarations.get(name);
             String given = bindings.get(name);
             if (given == null) {
-                if (declaration.fallback == null) {
+                if (declaration.fallback != null) {
+                    canonical.put(name, declaration.fallback);
+                    continue;
+                }
+                if (declaration.required) {
                     throw fail(Codes.PXL012, "缺少必需参数: \"" + name + "\"");
                 }
-                canonical.put(name, declaration.fallback);
+                // 形状非法的声明缺值：不插入 canonical，留给阶段 4 的严格校验报 PXL001。
                 continue;
             }
             canonical.put(name, literal(declaration.name, declaration.type, given));
@@ -222,14 +247,18 @@ final class Params {
             Decl declaration = declarations.get(name);
             Json.Value value = given.get(name);
             if (value == null) {
-                if (declaration.fallback == null) {
+                if (declaration.fallback != null) {
+                    canonical.put(name, declaration.fallback);
+                    continue;
+                }
+                if (declaration.required) {
                     if (assetName != null) {
                         throw fail(Codes.PXL012,
                                 "缺少必需参数: assets." + assetName + ".params." + name);
                     }
                     throw fail(Codes.PXL012, "缺少必需参数: \"" + name + "\"");
                 }
-                canonical.put(name, declaration.fallback);
+                // 形状非法的声明缺值：不插入 canonical，留给阶段 4 的严格校验报 PXL001。
                 continue;
             }
             checkKind(name, declaration.type, value);

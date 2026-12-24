@@ -48,13 +48,19 @@ def name_is_valid(name):
 
 
 class ParamDecl(object):
-    __slots__ = ("name", "kind", "default", "has_default")
+    __slots__ = ("name", "kind", "default", "has_default", "strict_shape", "required")
 
-    def __init__(self, name, kind, default, has_default):
+    def __init__(self, name, kind, default, has_default, strict_shape=True):
         self.name = name
         self.kind = kind
         self.default = default
         self.has_default = has_default
+        #: 形状严格合法：参数名匹配 [a-z][a-z0-9_]{0,63}，且成员恰好是 {type, default?}。
+        self.strict_shape = strict_shape
+        #: 只有形状严格合法且没有 default 的声明才是「必需参数」（round-21 P2-2，对齐 C++
+        #: ``decl.required = strict_shape && !decl.has_default``）。形状非法的条目不在阶段 P
+        #: 按必需参数报 PXL012，留给阶段 4 的 parse_params 报 PXL001。
+        self.required = strict_shape and not has_default
 
 
 class AssetDecl(object):
@@ -126,13 +132,16 @@ def parse_lenient_params(node):
         if not _is_string(kind) or kind not in PARAM_TYPES:
             continue
         label = "参数 " + str(name) + " 的 default"
+        # 形状：名字合法且成员只含 type/default（type 的在场与取值已在上方确认）。
+        strict_shape = name_is_valid(name) and all(
+            member in ("type", "default") for member in entry)
         if "default" in entry:
             # P1：default 必须是声明类型的 JSON 字面量（不符即 PXL012）。
             _check_typed(kind, entry["default"], label)
             value = _canonical_value(kind, entry["default"], None, None, label)
-            result[name] = ParamDecl(name, kind, value, True)
+            result[name] = ParamDecl(name, kind, value, True, strict_shape)
         else:
-            result[name] = ParamDecl(name, kind, None, False)
+            result[name] = ParamDecl(name, kind, None, False, strict_shape)
     return result
 
 
@@ -395,6 +404,10 @@ def canonical_bindings(params, raw, sprites, assets, typed=False, source_kinds=N
         if decl.has_default:
             bound[name] = decl.default
             continue
+        if not decl.required:
+            # 形状非法的声明（非法名字或多余成员）不按必需参数在阶段 P 报 PXL012：
+            # 跳过、留空，由阶段 4 的 parse_params 报 PXL001（对齐 C++ bind_and_substitute）。
+            continue
         if missing_location is not None:
             raise PxlError("PXL012", "缺少必需参数: " + missing_location + name)
         raise PxlError("PXL012", "缺少必需参数: " + name)
@@ -457,6 +470,10 @@ def substitute(root, params, bound, sprites, assets, forwarded=None):
             if not name_is_valid(name):
                 raise PxlError("PXL012", "参引不合法: " + node)
             if name not in params:
+                raise PxlError("PXL012", "参引了未声明的参数: " + node)
+            if name not in bound:
+                # 形状非法且无 default 的声明在绑定阶段被跳过（留待阶段 4 的 PXL001）；
+                # 仍显式参引它时没有可替换的值，与 C++ require_reference 同为 PXL012。
                 raise PxlError("PXL012", "参引了未声明的参数: " + node)
             if params[name].kind not in allowed:
                 raise PxlError("PXL012", "参引 " + node + " 的类型 " + params[name].kind

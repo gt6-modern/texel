@@ -586,6 +586,49 @@ void test_param_phase_priority() {
   check(extra_out.code == "PXL012"
         && extra_out.detail.find("参引 $n 出现在不允许的位置") != std::string::npos,
         "param priority: stage P reference precedes unexpected param member");
+
+  // 只有形状合法的声明才参与缺失必需绑定的 PXL012 检查（§6.3）：形状非法的声明即使
+  // 没有 default 也不触发「缺少必需参数」，留给阶段 4 的 PXL001。
+  DocSpec malformed_name_no_default;
+  malformed_name_no_default.params = R"({"B":{"type":"integer"}})";
+  const Outcome malformed_name_out = run({{"entry.pxl", document(malformed_name_no_default)}});
+  check(malformed_name_out.code == "PXL001"
+        && malformed_name_out.detail.find("缺少必需参数") == std::string::npos,
+        "param priority: malformed name without default is PXL001, not missing-required PXL012");
+
+  DocSpec malformed_extra_no_default;
+  malformed_extra_no_default.params = R"({"n":{"type":"integer","extra":1}})";
+  const Outcome malformed_extra_out = run({{"entry.pxl", document(malformed_extra_no_default)}});
+  check(malformed_extra_out.code == "PXL001"
+        && malformed_extra_out.detail.find("缺少必需参数") == std::string::npos,
+        "param priority: extra member without default is PXL001, not missing-required PXL012");
+
+  // 多成员声明带 default 且被白名单位置的 slot "$n" 引用：阶段 P 正常绑定/替换，
+  // 阶段 4 再拒绝 unexpected member -> PXL001。
+  DocSpec extra_with_default_bound;
+  extra_with_default_bound.params = R"({"n":{"type":"integer","default":1,"extra":1}})";
+  extra_with_default_bound.ops = R"([{"op":"fill","slot":"$n"}])";
+  const Outcome extra_bound_out = run({{"entry.pxl", document(extra_with_default_bound)}});
+  check(extra_bound_out.code == "PXL001"
+        && extra_bound_out.detail.find("extra") != std::string::npos,
+        "param priority: bound extra-member declaration reaches phase 4 and is PXL001");
+
+  DocSpec extra_with_default_unused;
+  extra_with_default_unused.params = R"({"n":{"type":"integer","default":1,"extra":1}})";
+  const Outcome extra_unused_out = run({{"entry.pxl", document(extra_with_default_unused)}});
+  check(extra_unused_out.code == "PXL001",
+        "param priority: unused extra-member declaration with default is PXL001");
+
+  // 形状非法的 a 被跳过必需绑定检查；形状合法却无 default 且无绑定的 z 是真正的
+  // 缺必需参数，阶段 P 必须报 PXL012 并点名 z（先于阶段 4 对 a 的 PXL001）。
+  DocSpec missing_over_malformed;
+  missing_over_malformed.params = R"({"a":{"type":"integer","extra":1},"z":{"type":"integer"}})";
+  const Outcome missing_over_malformed_out =
+      run({{"entry.pxl", document(missing_over_malformed)}});
+  check(missing_over_malformed_out.code == "PXL012"
+        && missing_over_malformed_out.detail.find("缺少必需参数") != std::string::npos
+        && missing_over_malformed_out.detail.find("z") != std::string::npos,
+        "param priority: missing required z is PXL012 naming z despite malformed a");
 }
 
 std::string many_params_json(int count, const std::string& last_entry) {

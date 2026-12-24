@@ -170,6 +170,38 @@ class ParamPhasePriorityTest(unittest.TestCase):
             assets["a%d" % index] = {"kind": "png", "path": "a%d.png" % index}
         self._assert_code(_document(assets=assets), "PXL002")
 
+    # ---- round-21 P2-2：只有形状严格的声明才按必需参数报 PXL012 ----
+
+    def test_matrix_invalid_name_without_default_is_pxl001(self):
+        params = {"B": {"type": "integer"}}
+        self._assert_code(_document(params=params), "PXL001")
+
+    def test_matrix_extra_member_without_default_is_pxl001(self):
+        params = {"n": {"type": "integer", "extra": 1}}
+        self._assert_code(_document(params=params), "PXL001")
+
+    def test_matrix_extra_member_with_default_alone_is_pxl001(self):
+        params = {"n": {"type": "integer", "default": 1, "extra": 1}}
+        self._assert_code(_document(params=params), "PXL001")
+
+    def test_matrix_malformed_default_does_not_hide_required_param(self):
+        params = {"a": {"type": "integer", "default": 1, "extra": 1},
+                  "z": {"type": "integer"}}
+        with self.assertRaises(PxlError) as caught:
+            _run_document(_document(params=params))
+        self.assertEqual("PXL012", caught.exception.code)
+        self.assertIn("缺少必需参数", caught.exception.message)
+        self.assertIn("z", caught.exception.message)
+        self.assertNotIn("a", caught.exception.message)
+
+    def test_matrix_malformed_default_with_forbidden_reference_is_pxl012(self):
+        params = {"a": {"type": "integer", "default": 1, "extra": 1},
+                  "z": {"type": "integer"}}
+        with self.assertRaises(PxlError) as caught:
+            _run_document(_document(width="$n", params=params))
+        self.assertEqual("PXL012", caught.exception.code)
+        self.assertIn(FORBIDDEN, caught.exception.message)
+
 
 if __name__ == "__main__":
     unittest.main()

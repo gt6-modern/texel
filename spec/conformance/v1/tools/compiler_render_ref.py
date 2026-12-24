@@ -102,7 +102,8 @@ def dispatch(data):
 # --------------------------------------------------------------------------
 
 #: 当前这次渲染的 resolver 与基准目录(单线程 oracle,调用 render_entry 时设置)。
-_CURRENT = {"resolver": None, "base": None, "bindings": None, "raster": 0}
+_CURRENT = {"resolver": None, "base": None, "bindings": None, "raster": 0,
+            "nodes": set()}
 
 
 def _render_version_1(data, document):
@@ -234,6 +235,14 @@ def _canonical_text(value):
     return value
 
 
+def _identity_key(bound):
+    """规范 bindings 的稳定表示(渲染节点身份,§9.2)。"""
+    parts = []
+    for name in sorted(bound):
+        parts.append(name + "=" + _canonical_text(bound[name]))
+    return ";".join(parts)
+
+
 class _Forwarded(object):
     """父文档参引转发进子文档参数映射时保留来源声明类型(§6.3 转发类型一致)。"""
 
@@ -261,9 +270,12 @@ def _is_symbol_name(text):
 
 
 def _declared_names(document):
-    params = document.get("params")
-    if not isinstance(params, dict):
+    if "params" not in document:
         return {}
+    params = document["params"]
+    # 顶层 params 存在时必须先是对象:先于任何参引扫描/替换报 PXL001(显式 null 不是缺字段)。
+    if not isinstance(params, dict):
+        _fail("PXL001", "params 必须是对象(显式 null 不是缺字段)")
     return params
 
 
@@ -454,6 +466,10 @@ def _params_and_substitute(document, bindings):
         if not isinstance(decl, dict) or decl.get("type") not in _TYPE_NAMES:
             continue  # 声明语法错 -> 阶段 4 PXL001
         type_name = decl["type"]
+        # 只有名字合法、成员集合恰好是 {type, default?} 的声明才在阶段 P 按必需参数处理;
+        # 形状非法的条目(非法名字/多余成员)留给阶段 4 的 PXL001。
+        strict_shape = _is_name(name) and all(
+            member in ("type", "default") for member in decl)
         if "default" in decl:
             _check_default(name, type_name, decl["default"], document)
             values[name] = decl["default"]
@@ -480,10 +496,14 @@ def _params_and_substitute(document, bindings):
                 _fail("PXL012", "参数 %r 的绑定值类型非法" % (name,))
             values[name] = _literal(name, type_name, raw)
         elif "default" not in decl:
+            if not strict_shape:
+                continue  # 形状非法且无 default -> 阶段 4 PXL001
             _fail("PXL012", "缺少必需参数: %r" % name)
     out = {}
     for name, value in document.items():
         if name == "params":
+            # 参引白名单不覆盖参数声明:default 与未知成员里的 '$' 字符串一律阶段 P 报 PXL012。
+            _check_no_reference(value, "params")
             out[name] = value
         elif name == "palette" and isinstance(value, list):
             out[name] = [_sub_ref(values, params, declared_types, item,
@@ -497,7 +517,7 @@ def _params_and_substitute(document, bindings):
         else:
             _check_no_reference(value, name)
             out[name] = value
-    return out
+    return out, values
 
 
 def _literal(name, type_name, text):
@@ -757,6 +777,22 @@ def _validate_numeric(document):
                 op[member] = value
 
 
+def _validate_encoding_consistency(document):
+    """阶段 7:声明的 encoding 必须等于 palette 长度派生出的最小档位(§3 档位表)。"""
+    count = len(document.get("palette") or [])
+    if count >= 65536:
+        return  # 无档位可派生,留给容量阶段
+    if count <= 61:
+        derived = "char"
+    elif count <= 255:
+        derived = "index"
+    else:
+        derived = "index4"
+    if document["encoding"] != derived:
+        _fail("PXL003", "palette 长度 %d 应派生 %s,文档声明 %s"
+              % (count, derived, document["encoding"]))
+
+
 def _validate_op_names(document):
     """阶段 9:op 名是否在八条之内。"""
     for layer in document["layers"]:
@@ -807,6 +843,63 @@ def _slot_color(palette, slot):
     return base._tuple(palette[slot - 1])
 
 
+def _clip_area(width, height, x, y, w, h):
+    x0 = max(0, x)
+    y0 = max(0, y)
+    x1 = min(width, x + w)
+    y1 = min(height, y + h)
+    if x1 <= x0 or y1 <= y0:
+        return 0
+    return (x1 - x0) * (y1 - y0)
+
+
+def _token_width(encoding):
+    if encoding == "char":
+        return 1
+    if encoding == "index":
+        return 2
+    return 4
+
+
+def _internal_work(document, width, height):
+    """单个渲染节点的内部 op 光栅工作(§10.3):只按该节点自己的文档计一次。"""
+    token = _token_width(document["encoding"])
+    sprites = document.get("sprites")
+    if not isinstance(sprites, dict):
+        sprites = {}
+    total = 0
+    for layer in document["layers"]:
+        for op in layer["ops"]:
+            kind = op["op"]
+            if kind == "fill":
+                total += width * height
+            elif kind in ("rect", "erase"):
+                total += _clip_area(width, height, op["x"], op["y"], op["w"], op["h"])
+            elif kind == "pixel":
+                if 0 <= op["x"] < width and 0 <= op["y"] < height:
+                    total += 1
+            elif kind == "line":
+                total += max(abs(op["x0"] - op["x1"]),
+                             abs(op["y0"] - op["y1"])) + 1
+            elif kind == "grid":
+                rows = op["grid"]
+                columns = len(rows[0]) // token
+                total += _clip_area(width, height, op["x"], op["y"],
+                                    columns, len(rows))
+            elif kind == "mirror":
+                point = op["from"]
+                to = op["to"]
+                total += _clip_area(width, height, to["x"], to["y"],
+                                    point["w"], point["h"])
+            elif kind == "stamp" and "asset" not in op:
+                rows = sprites.get(op["sprite"])
+                if rows:
+                    columns = len(rows[0]) // token
+                    total += _clip_area(width, height, op["x"], op["y"],
+                                        columns, len(rows))
+    return total
+
+
 def _render_pxl(raw, resolver, logical, stack, bindings):
     # §10.4 第 3 条:深度守卫在进入更深一层之前判定,先于循环判定。
     if len(stack) >= 64:
@@ -816,11 +909,12 @@ def _render_pxl(raw, resolver, logical, stack, bindings):
     version, document = dispatch(raw)
     if version != 1:
         _fail("PXL007", "不支持的文档版本 %d: %s" % (version, logical))
-    concrete = _params_and_substitute(document, bindings)   # 阶段 P
+    concrete, values = _params_and_substitute(document, bindings)   # 阶段 P
     _validate_structure(concrete)                           # 阶段 4
     _validate_encoding(concrete)                            # 阶段 5
     _validate_tokens(concrete)                              # 阶段 6
     _validate_numeric(concrete)                             # 阶段 7
+    _validate_encoding_consistency(concrete)                # 阶段 7:派生档位
     _validate_op_names(concrete)                            # 阶段 9
     _validate_capacity(concrete)                            # 阶段 10
     _validate_asset_paths(concrete, logical)                # 阶段 R1
@@ -828,6 +922,16 @@ def _render_pxl(raw, resolver, logical, stack, bindings):
     width = concrete["width"]
     height = concrete["height"]
     palette = concrete.get("palette") or []
+    # §10.3:同一渲染节点(逻辑路径 + 规范 bindings)的内部工作只计一次;
+    # 每次 stamp 的裁剪目标写入面积仍由父节点按其出现次数计入。
+    node_key = (logical, _identity_key(values))
+    nodes = _CURRENT["nodes"]
+    if nodes is None:
+        nodes = set()
+        _CURRENT["nodes"] = nodes
+    if node_key not in nodes:
+        nodes.add(node_key)
+        _charge_raster(_internal_work(concrete, width, height))
     accumulator = bytearray(4 * width * height)
     for layer in concrete["layers"]:
         buffer = bytearray(4 * width * height)
@@ -882,7 +986,6 @@ def _apply_v1_op(buffer, width, height, op, palette, assets, resolver, logical, 
         pixel = bytes(_slot_color(palette, slot))
         for offset in range(0, len(buffer), 4):
             buffer[offset:offset + 4] = pixel
-        _charge_raster(width * height)
         return
     raise NotImplementedError(
         "v1 oracle 目前只实现 asset stamp 与 fill;遇到 op=%r 请用 compiler 侧判定" % (kind,))
@@ -911,6 +1014,7 @@ def render_entry(base_dir, entry="entry.pxl", bindings=None):
     _CURRENT["base"] = entry
     _CURRENT["bindings"] = bindings or {}
     _CURRENT["raster"] = 0
+    _CURRENT["nodes"] = set()
     try:
         raw = resolver.read(entry)
         return _render_pxl(raw, resolver, entry, [], bindings or {})
@@ -919,6 +1023,7 @@ def render_entry(base_dir, entry="entry.pxl", bindings=None):
         _CURRENT["base"] = None
         _CURRENT["bindings"] = {}
         _CURRENT["raster"] = 0
+        _CURRENT["nodes"] = set()
 
 
 #: 版本 -> 渲染入口。**加一个版本就在这里加一行**,不要写 if/elif 链:
