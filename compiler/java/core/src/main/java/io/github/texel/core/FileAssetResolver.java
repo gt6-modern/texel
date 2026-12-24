@@ -73,25 +73,166 @@ public final class FileAssetResolver implements AssetResolver {
      * 带记忆的入口：把失败（MISSING / ESCAPE）的子树搜索按「目录身份 + 剩余路径起点」记下，
      * 同一目录经不同大小写别名再次到达时直接复用，避免歧义分支沿别名指数级重复搜索
      * （契约 2）。成功分支直接返回，不缓存；包含/逃逸检查每次进入前照常执行。
+     *
+     * <p>用显式栈迭代 DFS（round-17 F1）：旧实现每级歧义段递归两次（精确分支 + 折叠兄弟），
+     * 4085 字节的合法逻辑路径在 -Xss1m 下即可 StackOverflowError。帧只在进入时取一次
+     * 记忆键；单候选推进不重新取键、不压新帧，因此记忆粒度与递归版本完全一致。
      */
-    private Result resolveFrom(Path current, String[] segments, int index, boolean foldedAny,
+    private Result resolveFrom(Path start, String[] segments, int startIndex, boolean foldedAny,
                                String expectedKind, java.util.Map<SearchKey, Status> memo) {
-        Object identity = index < segments.length ? directoryKey(current) : null;
-        SearchKey key = identity == null ? null : new SearchKey(identity, index);
-        if (key != null) {
-            Status remembered = memo.get(key);
-            if (remembered != null) {
-                return Result.of(remembered);
+        List<Frame> stack = new ArrayList<Frame>();
+        stack.add(new Frame(start, startIndex, foldedAny));
+        Result pending = null;
+        while (!stack.isEmpty()) {
+            Frame frame = stack.get(stack.size() - 1);
+
+            if (!frame.entered) {
+                frame.entered = true;
+                if (frame.index < segments.length) {
+                    Object identity = directoryKey(frame.current);
+                    if (identity != null) {
+                        frame.key = new SearchKey(identity, frame.index);
+                        Status remembered = memo.get(frame.key);
+                        if (remembered != null) {
+                            pending = Result.of(remembered);
+                            stack.remove(stack.size() - 1);
+                            continue;
+                        }
+                    }
+                } else {
+                    // 末段之后的叶子帧：不取目录身份、不进记忆表，直接读文件。
+                    pending = resolveLeaf(frame.current, frame.folded, expectedKind);
+                    stack.remove(stack.size() - 1);
+                    continue;
+                }
+            }
+
+            if (pending != null) {
+                Result child = pending;
+                pending = null;
+                Status status = child.status();
+                if (status == Status.OK || status == Status.CASE_MISMATCH
+                        || status == Status.TOO_LARGE) {
+                    // 成功/拼写不符/超限立刻终止整次搜索；祖先帧也不落记忆表。
+                    return child;
+                }
+                if (status == Status.ESCAPE) {
+                    frame.escaped = true;
+                }
+                // MISSING 或 ESCAPE：继续试下一个候选。
+            }
+
+            while (true) {
+                if (frame.index >= segments.length) {
+                    pending = resolveLeaf(frame.current, frame.folded, expectedKind);
+                    remember(frame, pending, memo);
+                    stack.remove(stack.size() - 1);
+                    break;
+                }
+                if (frame.candidates == null) {
+                    String segment = segments[frame.index];
+                    if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment)) {
+                        pending = Result.of(Status.ESCAPE);
+                        remember(frame, pending, memo);
+                        stack.remove(stack.size() - 1);
+                        break;
+                    }
+                    // 每段只列一次目录：精确项（若有）排第一且不折叠；随后是**全部**仅大小写折叠
+                    // 命中的兄弟项（按 list() 的排序）。精确分支在后续段走不通时，仍要继续试折叠
+                    // 兄弟项——否则 root/parts/（空目录）与 root/Parts/blade.pxl 并存时会把
+                    // CASE_MISMATCH 误报成 MISSING（与 C++ resolver 对齐）。
+                    List<String> children = list(frame.current);
+                    boolean hasExact = false;
+                    for (String child : children) {
+                        if (child.equals(segment)) {
+                            hasExact = true;
+                            break;
+                        }
+                    }
+                    List<String> candidates = new ArrayList<String>();
+                    if (hasExact) {
+                        candidates.add(segment);
+                    }
+                    for (String child : children) {
+                        if (!child.equals(segment) && AsciiFold.equalsIgnoreCase(child, segment)) {
+                            candidates.add(child);
+                        }
+                    }
+                    if (candidates.isEmpty()) {
+                        pending = Result.of(Status.MISSING);
+                        remember(frame, pending, memo);
+                        stack.remove(stack.size() - 1);
+                        break;
+                    }
+                    if (candidates.size() == 1) {
+                        boolean isFolded = !hasExact;
+                        Path next = frame.current.resolve(candidates.get(0));
+                        if (escapesRoot(next)) {
+                            pending = Result.of(Status.ESCAPE);
+                            remember(frame, pending, memo);
+                            stack.remove(stack.size() - 1);
+                            break;
+                        }
+                        frame.current = next;
+                        frame.folded = frame.folded || isFolded;
+                        frame.index++;
+                        continue;
+                    }
+                    frame.candidates = candidates;
+                    frame.hasExact = hasExact;
+                    frame.pos = 0;
+                    frame.escaped = false;
+                }
+
+                if (frame.pos < frame.candidates.size()) {
+                    int candidateIndex = frame.pos++;
+                    String candidate = frame.candidates.get(candidateIndex);
+                    boolean candidateIsFolded = !frame.hasExact || candidateIndex > 0;
+                    Path next = frame.current.resolve(candidate);
+                    if (escapesRoot(next)) {
+                        frame.escaped = true;
+                        continue;
+                    }
+                    stack.add(new Frame(next, frame.index + 1, frame.folded || candidateIsFolded));
+                    break;
+                }
+                pending = Result.of(frame.escaped ? Status.ESCAPE : Status.MISSING);
+                remember(frame, pending, memo);
+                stack.remove(stack.size() - 1);
+                break;
             }
         }
-        Result result = resolveFromUncached(current, segments, index, foldedAny, expectedKind, memo);
-        if (key != null) {
-            Status status = result.status();
-            if (status == Status.MISSING || status == Status.ESCAPE) {
-                memo.put(key, status);
-            }
+        return pending;
+    }
+
+    /** 只记忆失败（MISSING / ESCAPE）；OK / CASE_MISMATCH / TOO_LARGE 从不在表里。 */
+    private static void remember(Frame frame, Result result, java.util.Map<SearchKey, Status> memo) {
+        if (frame.key == null) {
+            return;
         }
-        return result;
+        Status status = result.status();
+        if (status == Status.MISSING || status == Status.ESCAPE) {
+            memo.put(frame.key, status);
+        }
+    }
+
+    /** 显式 DFS 的一帧：当前目录、剩余路径起点、折叠标记、记忆键与多候选迭代状态。 */
+    private static final class Frame {
+        Path current;
+        int index;
+        boolean folded;
+        boolean entered;
+        SearchKey key;
+        List<String> candidates;
+        boolean hasExact;
+        int pos;
+        boolean escaped;
+
+        Frame(Path current, int index, boolean folded) {
+            this.current = current;
+            this.index = index;
+            this.folded = folded;
+        }
     }
 
     /** 目录身份（fileKey）；不可得时返回 null，此时不记忆、行为与未优化一致。 */
@@ -137,77 +278,6 @@ public final class FileAssetResolver implements AssetResolver {
         }
     }
 
-    /**
-     * 逐段解析。每段先试逐字节相同的名字（若有）；它缺失或在后续段走不通时，再把
-     * **所有**仅大小写折叠命中的兄弟项按固定（排序后）顺序试一遍：任一支能走到完整
-     * 常规文件即算命中，一支都不行才是 MISSING。精确分支的整条路径优先于折叠分支。
-     * 结果因此与目录枚举顺序无关（契约 2），也不会在一支缺失时漏掉另一支里的完整折叠路径。
-     */
-    private Result resolveFromUncached(Path current, String[] segments, int index, boolean foldedAny,
-                                       String expectedKind, java.util.Map<SearchKey, Status> memo) {
-        boolean folded = foldedAny;
-        for (; index < segments.length; ++index) {
-            String segment = segments[index];
-            if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment)) {
-                return Result.of(Status.ESCAPE);
-            }
-            // 每段只列一次目录：精确项（若有）排第一且不折叠；随后是**全部**仅大小写折叠
-            // 命中的兄弟项（按 list() 的排序）。精确分支在后续段走不通时，仍要继续试折叠
-            // 兄弟项——否则 root/parts/（空目录）与 root/Parts/blade.pxl 并存时会把
-            // CASE_MISMATCH 误报成 MISSING（与 C++ resolver 对齐）。
-            List<String> children = list(current);
-            boolean hasExact = false;
-            for (String child : children) {
-                if (child.equals(segment)) {
-                    hasExact = true;
-                    break;
-                }
-            }
-            List<String> candidates = new ArrayList<String>();
-            if (hasExact) {
-                candidates.add(segment);
-            }
-            for (String child : children) {
-                if (!child.equals(segment) && AsciiFold.equalsIgnoreCase(child, segment)) {
-                    candidates.add(child);
-                }
-            }
-            if (candidates.isEmpty()) {
-                return Result.of(Status.MISSING);
-            }
-            if (candidates.size() == 1) {
-                boolean isFolded = !hasExact;
-                Path next = current.resolve(candidates.get(0));
-                if (escapesRoot(next)) {
-                    return Result.of(Status.ESCAPE);
-                }
-                current = next;
-                folded = folded || isFolded;
-                continue;
-            }
-            boolean escaped = false;
-            for (int candidateIndex = 0; candidateIndex < candidates.size(); ++candidateIndex) {
-                String candidate = candidates.get(candidateIndex);
-                boolean candidateIsFolded = !hasExact || candidateIndex > 0;
-                Path next = current.resolve(candidate);
-                if (escapesRoot(next)) {
-                    escaped = true;
-                    continue;
-                }
-                Result result = resolveFrom(next, segments, index + 1, folded || candidateIsFolded,
-                        expectedKind, memo);
-                if (result.status() == Status.OK || result.status() == Status.CASE_MISMATCH
-                        || result.status() == Status.TOO_LARGE) {
-                    return result;
-                }
-                if (result.status() == Status.ESCAPE) {
-                    escaped = true;
-                }
-            }
-            return Result.of(escaped ? Status.ESCAPE : Status.MISSING);
-        }
-        return resolveLeaf(current, folded, expectedKind);
-    }
 
     private Result resolveLeaf(Path current, boolean foldedAny, String expectedKind) {
         // 跟随最后一级链接，但不能用会把权限错误吞成 false 的存在性检查。

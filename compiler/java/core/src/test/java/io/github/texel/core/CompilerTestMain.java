@@ -40,6 +40,7 @@ public final class CompilerTestMain {
     public static void main(String[] args) {
         logicalPath();
         resolver();
+        deepAmbiguousResolver();
         assetStamp();
         manifestAndCycle();
         versionGateAndGaps();
@@ -168,6 +169,113 @@ public final class CompilerTestMain {
                         "中间段的精确空目录 DEEP/ 不得遮蔽折叠兄弟 deep/inner/blade.pxl");
             }
         });
+    }
+
+    // ------------------------------------------------------------ 第17轮：resolver 显式栈（P2）
+
+    /**
+     * 深度歧义目录链不得耗尽线程栈。
+     *
+     * <p>每一级同时存在精确子目录 {@code a/} 与折叠兄弟 {@code A/}；旧实现每级递归两次
+     * （精确分支 + 折叠兄弟），4085 字节的合法逻辑路径在 512 KiB 线程栈上用 JDK 21 直接
+     * StackOverflowError。树由 {@code ZipOutputStream} 预先生成再以只读 ZipFS 打开：
+     * 既避免在宿主大小写不敏感 / 路径长度受限的文件系统上造 2040 层目录，也不依赖
+     * 可写 ZipFS（本机 Files.isWritable 返回 false）。
+     */
+    private static void deepAmbiguousResolver() {
+        run("v1.resolver-deep-ambiguous-chain-does-not-overflow-stack", new Body() {
+            public void run() throws Exception {
+                final int levels = 2040;
+                java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("resolver-deep-case");
+                java.nio.file.Path zip = dir.resolve("deep.zip");
+                java.nio.file.FileSystem fs = null;
+                try {
+                    java.util.zip.ZipOutputStream out = new java.util.zip.ZipOutputStream(
+                            java.nio.file.Files.newOutputStream(zip));
+                    try {
+                        StringBuilder prefix = new StringBuilder();
+                        for (int level = 0; level < levels; level++) {
+                            zipDirectory(out, prefix.toString() + "A/");
+                            prefix.append("a/");
+                            zipDirectory(out, prefix.toString());
+                        }
+                        out.putNextEntry(new java.util.zip.ZipEntry(prefix.toString() + "e.pxl"));
+                        out.write("x".getBytes(UTF8));
+                        out.closeEntry();
+                    } finally {
+                        out.close();
+                    }
+                    fs = java.nio.file.FileSystems.newFileSystem(
+                            java.net.URI.create("jar:" + zip.toUri()),
+                            java.util.Collections.<String, Object>emptyMap());
+                    FileAssetResolver resolver = FileAssetResolver.rootedAt(fs.getPath("/"));
+                    StringBuilder path = new StringBuilder();
+                    for (int level = 0; level < levels; level++) {
+                        path.append("a/");
+                    }
+                    String prefix = path.toString();
+                    String logical = prefix + "e.pxl";
+                    equal(4085, logical.length(), "夹具逻辑路径长度");
+
+                    AssetResolver.Result hit = resolveDeep(resolver, logical);
+                    equal(AssetResolver.Status.OK, hit.status(), "2040 层精确链路 → OK");
+                    equal("x", new String(hit.content(), UTF8), "命中的内容");
+
+                    equal(AssetResolver.Status.CASE_MISMATCH,
+                            resolveDeep(resolver, "A/" + logical.substring(2)).status(),
+                            "首段走折叠兄弟 a/ 的整条链路 → CASE_MISMATCH");
+                    equal(AssetResolver.Status.MISSING,
+                            resolveDeep(resolver, prefix + "absent.pxl").status(),
+                            "底层末段缺失 → 歧义树全部走完后 MISSING");
+                } finally {
+                    if (fs != null) {
+                        try {
+                            fs.close();
+                        } catch (java.io.IOException ignored) {
+                            // 关闭失败不影响判定。
+                        }
+                    }
+                    try {
+                        java.nio.file.Files.deleteIfExists(zip);
+                        java.nio.file.Files.deleteIfExists(dir);
+                    } catch (java.io.IOException ignored) {
+                        // 临时目录清不掉不影响判定。
+                    }
+                }
+            }
+        });
+    }
+
+    private static void zipDirectory(java.util.zip.ZipOutputStream out, String name) throws java.io.IOException {
+        out.putNextEntry(new java.util.zip.ZipEntry(name));
+        out.closeEntry();
+    }
+
+    /** 在 512 KiB 线程栈上解析：旧递归实现会在这里以 StackOverflowError 失败。 */
+    private static AssetResolver.Result resolveDeep(final FileAssetResolver resolver, final String logical)
+            throws Exception {
+        final Object[] outcome = new Object[1];
+        Thread worker = new Thread(null, new Runnable() {
+            public void run() {
+                try {
+                    outcome[0] = resolver.resolve(logical);
+                } catch (Throwable failure) {
+                    outcome[0] = failure;
+                }
+            }
+        }, "resolver-deep", 512L * 1024L);
+        worker.start();
+        worker.join(60000L);
+        if (worker.isAlive()) {
+            worker.interrupt();
+            throw new AssertionError("解析 " + logical.length() + " 字节逻辑路径超时");
+        }
+        Object result = outcome[0];
+        if (result instanceof Throwable) {
+            throw new AssertionError("解析 " + logical.length() + " 字节逻辑路径抛出 "
+                    + result.getClass().getName());
+        }
+        return (AssetResolver.Result) result;
     }
 
     // ------------------------------------------------------------ asset stamp（§5.3）
@@ -1517,7 +1625,7 @@ public final class CompilerTestMain {
      * exit 0；CI 里 grep "COMPILER_UNITS=68" 会把「66 跑 + 2 跳过」和「68 全跑」混为一谈。
      * 断言 executed + SKIPPED == 总数，并限定跳过名单，才让这个数字可信。
      */
-    private static final int EXPECTED_TOTAL = 80;
+    private static final int EXPECTED_TOTAL = 81;
 
     private static final java.util.Set<String> ALLOWED_SKIPS =
             new java.util.HashSet<String>(java.util.Arrays.asList(
