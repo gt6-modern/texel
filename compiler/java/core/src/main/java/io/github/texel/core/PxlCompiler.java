@@ -460,25 +460,26 @@ public final class PxlCompiler {
             }
 
             Json.Value root = Json.parse(raw);
-        if (!root.isObject()) {
-            // 顶层不是对象：此前会在这里 ClassCastException / NPE（发布态复核旧账 D）。
-            throw fail(Codes.PXL001, "顶层必须是 JSON 对象");
-        }
-        Json.Value formatValue = root.members.get("format");
-        if (formatValue == null || !formatValue.isString() || !"PXL".equals(formatValue.text)) {
-            // §11.2：format 先于 version 判定。此前 format 错 + 版本不支持时先报 PXL007，
-            // 而 Python 一直是 PXL001（发布态复核 F06 残余）。
-            throw fail(Codes.PXL001, "format 必须是字符串 PXL");
-        }
+            if (!root.isObject()) {
+                // 顶层不是对象：此前会在这里 ClassCastException / NPE（发布态复核旧账 D）。
+                throw fail(Codes.PXL001, "顶层必须是 JSON 对象");
+            }
+            Json.Value formatValue = root.members.get("format");
+            if (formatValue == null || !formatValue.isString() || !"PXL".equals(formatValue.text)) {
+                // §11.2：format 先于 version 判定。此前 format 错 + 版本不支持时先报 PXL007，
+                // 而 Python 一直是 PXL001（发布态复核 F06 残余）。
+                throw fail(Codes.PXL001, "format 必须是字符串 PXL");
+            }
             int version = versionOf(root);
             Doc doc;
             Map<String, Json.Value> canonical = Collections.<String, Json.Value>emptyMap();
             if (version == 1) {
                 // 阶段 P：声明 → bindings → 替换。替换后的**具体文档**才进入 v0 阶段 3 起的校验。
+                // 规范 §11.2 行 3（参引禁令 PXL012）先于行 4（params 成员/名字语法 PXL001）。
+                Params.scanReferences(root);
                 Map<String, Params.Decl> declarations = Params.parse(root);
-        Params.scanReferences(root);
-        Params.validateSymbolDefaults(declarations, root.members.get("assets"),
-                root.members.get("sprites"));
+                Params.validateSymbolDefaults(declarations, root.members.get("assets"),
+                        root.members.get("sprites"));
                 canonical = typedBindings != null
                     ? Params.bindTyped(declarations, typedBindings, sourceKinds, assetName)
                     : Params.bind(declarations, bindings);

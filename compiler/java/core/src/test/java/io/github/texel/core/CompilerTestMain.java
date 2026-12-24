@@ -1131,6 +1131,77 @@ public final class CompilerTestMain {
                 }
             }
         });
+        run("v1.parser-phase-p-priority", new Body() {
+            public void run() throws Exception {
+                StringBuilder params = new StringBuilder();
+                for (int index = 0; index < 257; index++) {
+                    if (index > 0) {
+                        params.append(',');
+                    }
+                    params.append("\"p").append(index)
+                            .append("\":{\"type\":\"integer\",\"default\":1}");
+                }
+                String palette = "\"palette\":[\"FFFFFFFF\"],";
+                String fill = "\"layers\":[{\"name\":\"base\",\"blend\":\"normal\","
+                        + "\"ops\":[{\"op\":\"fill\",\"slot\":1}]}]}";
+                String head = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                        + "\"encoding\":\"char\",\"params\":{" + params + "},";
+                // R19-1：公开 PxlParser.parse 必须走完整的阶段 P（声明/PXL012 先于阶段 6 的
+                // 声明数 PXL002 与阶段 5 的网格 token 检查），与 PxlCompiler.compile 一致。
+                expectParserAndCompiler(head + "\"palette\":[\"$foo\"]," + fill,
+                        Codes.PXL012, "257 params + palette 引用未声明参数");
+                expectParserAndCompiler(head + "\"palette\":[\"$p0\"]," + fill,
+                        Codes.PXL012, "257 params + palette 引用整数参数");
+                expectParserAndCompiler(head + palette
+                        + "\"assets\":{\"a\":{\"kind\":\"pxl\",\"path\":\"a.pxl\","
+                        + "\"params\":{\"tint\":\"$foo\"}}}," + fill,
+                        Codes.PXL012, "257 params + asset 参数映射引用未声明参数");
+                expectParserAndCompiler(head + "\"palette\":[\"$foo\"],"
+                        + "\"layers\":[{\"name\":\"base\",\"blend\":\"normal\","
+                        + "\"ops\":[{\"op\":\"grid\",\"x\":0,\"y\":0,"
+                        + "\"grid\":[\"ZZZZ\",\"ZZZZ\",\"ZZZZ\",\"ZZZZ\"]}]}]}",
+                        Codes.PXL012, "257 params + 未声明参引 + 非法 grid token");
+                // R19-2：参引禁令（阶段 P，§11.2 行 3）先于 params 成员/名字语法（行 4）。
+                String declarations = "\"params\":{\"n\":{\"type\":\"integer\",\"default\":1}},";
+                String valid = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                        + "\"encoding\":\"char\"," + declarations + palette + fill;
+                expectParserAndCompiler(valid, null, "合法控制组");
+                expectParserAndCompiler("{\"format\":\"PXL\",\"version\":1,\"width\":1,"
+                        + "\"height\":1,\"encoding\":\"char\",\"params\":{"
+                        + "\"B\":{\"type\":\"integer\",\"default\":1}}," + palette + fill,
+                        Codes.PXL001, "仅非法参数名");
+                expectParserAndCompiler("{\"format\":\"PXL\",\"version\":1,\"width\":\"$n\","
+                        + "\"height\":1,\"encoding\":\"char\"," + declarations + palette + fill,
+                        Codes.PXL012, "仅禁止位置的 width 参引");
+                expectParserAndCompiler("{\"format\":\"PXL\",\"version\":1,\"width\":\"$n\","
+                        + "\"height\":1,\"encoding\":\"char\",\"params\":{"
+                        + "\"n\":{\"type\":\"integer\",\"default\":1},"
+                        + "\"B\":{\"type\":\"integer\",\"default\":1}},"
+                        + palette + fill, Codes.PXL012, "非法参数名 + width 参引并存");
+                expectParserAndCompiler("{\"format\":\"PXL\",\"version\":1,\"width\":\"$n\","
+                        + "\"height\":1,\"encoding\":\"char\",\"params\":{"
+                        + "\"n\":{\"type\":\"integer\",\"default\":1,\"extra\":true}},"
+                        + palette + fill, Codes.PXL012, "多余声明成员 + width 参引并存");
+                // 默认值补全后可替换、可渲染；带必填参数的文档在无 bindings 的公开入口报 PXL012。
+                String colorRef = "{\"format\":\"PXL\",\"version\":1,\"width\":1,"
+                        + "\"height\":1,\"encoding\":\"char\",\"params\":{"
+                        + "\"c\":{\"type\":\"color\",\"default\":\"FFFFFFFF\"}},"
+                        + "\"palette\":[\"$c\"]," + fill;
+                byte[] parsedPixels = PxlParser.parse(colorRef.getBytes(UTF8)).renderRgba();
+                equal(4, parsedPixels.length, "默认参数 + 合法参引的渲染长度");
+                for (int index = 0; index < 4; index++) {
+                    equal(0xFF, parsedPixels[index] & 0xFF, "默认参数 + 合法参引的渲染像素");
+                }
+                PxlCompiler.Compiled compiled = PxlCompiler.compile("entry.pxl",
+                        MemoryAssetResolver.of(mapOfBytes("entry.pxl", colorRef)));
+                equal(true, java.util.Arrays.equals(parsedPixels, compiled.renderRgba()),
+                        "PxlParser.parse 与 PxlCompiler.compile 渲染一致");
+                expectParserAndCompiler("{\"format\":\"PXL\",\"version\":1,\"width\":1,"
+                        + "\"height\":1,\"encoding\":\"char\",\"params\":{"
+                        + "\"n\":{\"type\":\"integer\"}}," + palette + fill,
+                        Codes.PXL012, "必填参数在公开入口无 bindings");
+            }
+        });
     }
 
     // ------------------------------------------------------------ 分派与阶段缺口
@@ -1617,6 +1688,24 @@ public final class CompilerTestMain {
         }
     }
 
+    /** 同一份文档在公开 PxlParser.parse 与 PxlCompiler.compile 上必须给出同一个码。 */
+    private static void expectParserAndCompiler(String document, String code, String what)
+            throws PxlFormatException {
+        if (code == null) {
+            PxlParser.parse(document.getBytes(UTF8));
+            PxlCompiler.compile("entry.pxl", MemoryAssetResolver.of(mapOfBytes("entry.pxl", document)));
+            return;
+        }
+        try {
+            PxlParser.parse(document.getBytes(UTF8));
+            throw new AssertionError(what + "：PxlParser.parse 应当失败却没有");
+        } catch (PxlFormatException failure) {
+            equal(code, failure.code(), what + "（PxlParser.parse）：" + failure.getMessage());
+        }
+        expectCompile("entry.pxl", mapOf("entry.pxl", document), code,
+                what + "（PxlCompiler.compile）");
+    }
+
     private static void assertPixel(byte[] rgba, int width, int x, int y,
             int r, int g, int b, int a) {
         int offset = (y * width + x) * 4;
@@ -1664,7 +1753,7 @@ public final class CompilerTestMain {
      * exit 0；CI 里 grep "COMPILER_UNITS=68" 会把「66 跑 + 2 跳过」和「68 全跑」混为一谈。
      * 断言 executed + SKIPPED == 总数，并限定跳过名单，才让这个数字可信。
      */
-    private static final int EXPECTED_TOTAL = 81;
+    private static final int EXPECTED_TOTAL = 82;
 
     private static final java.util.Set<String> ALLOWED_SKIPS =
             new java.util.HashSet<String>(java.util.Arrays.asList(

@@ -1,5 +1,7 @@
 package io.github.texel.core;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
@@ -42,14 +44,21 @@ public final class PxlParser {
         requireFormat(root);
         long version = versionOf(root);
         if (version == 1L) {
-            // 声明阶段（§6.3 / §11.2 行 3）先于结构/数值阶段：与 PxlCompiler.loadNode
-            // 同序执行不依赖 bindings 的声明校验，否则 257 个参数 + 末项缺 type 会
-            // 在阶段 6 先报 PXL002，而不是声明阶段的 PXL001/PXL012。
-            Map<String, Params.Decl> declarations = Params.parse(root);
+            // 与 PxlCompiler.loadNode 的 v1 阶段 P 完全同序（§11.2 行 3 → 行 4 → 绑定/替换），
+            // 只是公开入口没有 bindings API，按空绑定补默认值：否则带参引的具体文档
+            // 从未替换就进 Validator，阶段 6 的声明数/结构错误会盖掉更早的 PXL012。
             Params.scanReferences(root);
+            Map<String, Params.Decl> declarations = Params.parse(root);
             Params.validateSymbolDefaults(declarations, root.members.get("assets"),
                     root.members.get("sprites"));
-            Doc doc = Validator.validate(document, root, true);
+            Map<String, Json.Value> canonical = Params.bind(declarations,
+                    Collections.<String, String>emptyMap());
+            Params.validateSymbolValues(canonical, declarations, root.members.get("assets"),
+                    root.members.get("sprites"));
+            Json.Value concrete = Params.substitute(root, canonical, declarations,
+                    new LinkedHashMap<String, Map<String, String>>());
+            // 原文档作为声明来源：替换后的具体文档已经没有 params/assets，数不出声明数。
+            Doc doc = Validator.validate(document, concrete, true, "", root);
             return new Renderer(doc);
         }
         if (version >= 0L && version <= 65535L) {
