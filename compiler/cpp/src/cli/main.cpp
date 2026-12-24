@@ -625,6 +625,123 @@ NativeKey comparable(const std::filesystem::path& path) {
   return comparable_spelling(realish(path));
 }
 
+#ifdef _WIN32
+// 剥掉 \\?\ / \\?\UNC\ 前缀，返回普通拼写；verbatim 记录输入是否带扩展前缀。
+NativeString strip_verbatim_prefix(const NativeString& native, bool* verbatim) {
+  NativeString text = native;
+  bool flag = false;
+  if (text.size() >= 8 && text.compare(0, 8, LR"(\\?\UNC\)") == 0) {
+    text = LR"(\\)" + text.substr(8);
+    flag = true;
+  } else if (text.size() >= 4 && text.compare(0, 4, LR"(\\?\)") == 0) {
+    text = text.substr(4);
+    flag = true;
+  }
+  if (verbatim != nullptr) *verbatim = flag;
+  return text;
+}
+
+// 通过已打开句柄解析真实路径：junction/symlink 被展开，盘上大小写被规范化。
+NativeString real_path_of_existing(const std::filesystem::path& path) {
+  const HANDLE handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return NativeString();
+  NativeString buffer(32768, L'\0');
+  DWORD size = GetFinalPathNameByHandleW(handle, &buffer[0],
+                                         static_cast<DWORD>(buffer.size()),
+                                         FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  if (size == 0 || size >= buffer.size()) {
+    size = GetFinalPathNameByHandleW(handle, &buffer[0],
+                                     static_cast<DWORD>(buffer.size()),
+                                     FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
+  }
+  CloseHandle(handle);
+  if (size == 0 || size >= buffer.size()) return NativeString();
+  buffer.resize(size);
+  return buffer;
+}
+#endif
+
+// 输出目标的规范比较键：把最深的存在祖先（目标本身若存在就是它）经文件系统真实路径解析，
+// 再把尚不存在的后缀分量按词法接回。普通拼写与 \\?\ 拼写因此得到同一个键；尾点/空格
+// 仍按 comparable_spelling 的规则处理（verbatim 保留，普通拼写去掉）。
+NativeKey target_key(const std::filesystem::path& target) {
+#ifdef _WIN32
+  bool verbatim = false;
+  const NativeString plain = strip_verbatim_prefix(target.native(), &verbatim);
+  std::error_code code;
+  std::filesystem::path probe;
+  if (verbatim) {
+    probe = target;  // 保留扩展前缀：尾点/空格对文件系统查询仍是字面量
+  } else {
+    probe = std::filesystem::absolute(std::filesystem::path(plain), code);
+    if (code) probe = std::filesystem::path(plain);
+    probe = probe.lexically_normal();
+  }
+
+  std::filesystem::path existing = probe;
+  bool found = false;
+  for (;;) {
+    const auto status = std::filesystem::status(existing, code);
+    if (!code && std::filesystem::exists(status)) {
+      found = true;
+      break;
+    }
+    const std::filesystem::path parent = existing.parent_path();
+    if (parent.empty() || parent == existing) break;
+    existing = parent;
+  }
+  if (found) {
+    const NativeString resolved = real_path_of_existing(existing);
+    if (!resolved.empty()) {
+      bool ignored = false;
+      NativeString composed = strip_verbatim_prefix(resolved, &ignored);
+      if (existing != probe) {
+        const std::filesystem::path rel = probe.lexically_relative(existing);
+        if (!rel.empty() && rel.native() != L".") {
+          if (!composed.empty() && composed.back() != L'\\' && composed.back() != L'/') {
+            composed.push_back(L'\\');
+          }
+          composed += rel.native();
+        }
+      }
+      return comparable_spelling(std::filesystem::path(composed), verbatim);
+    }
+  }
+  const NativeString fallback = verbatim ? plain : probe.native();
+  return comparable_spelling(std::filesystem::path(fallback), verbatim);
+#else
+  std::error_code code;
+  std::filesystem::path probe = std::filesystem::absolute(target, code);
+  if (code) probe = target;
+  probe = probe.lexically_normal();
+  std::filesystem::path existing = probe;
+  bool found = false;
+  for (;;) {
+    const auto status = std::filesystem::status(existing, code);
+    if (!code && std::filesystem::exists(status)) {
+      found = true;
+      break;
+    }
+    const std::filesystem::path parent = existing.parent_path();
+    if (parent.empty() || parent == existing) break;
+    existing = parent;
+  }
+  if (found) {
+    std::filesystem::path resolved = std::filesystem::canonical(existing, code);
+    if (code) resolved = existing;
+    if (existing != probe) {
+      const std::filesystem::path rel = probe.lexically_relative(existing);
+      if (!rel.empty() && rel.native() != ".") resolved /= rel;
+    }
+    return resolved.native();
+  }
+  return probe.native();
+#endif
+}
+
 // 锁文件名必须是确定的原生短名（ASCII）：从比较键的原生字节取 SHA-256。
 // Windows 上取 UTF-16 码元的小端字节序列（含未配对代理项，无损、确定）；
 // POSIX 上取原始字节串。哈希结果只取决于比较键，与平台文本编码无关。
@@ -658,19 +775,33 @@ std::filesystem::path lock_path(const std::filesystem::path& target) {
 
 bool same_target(const std::filesystem::path& first, const std::filesystem::path& second) {
   std::error_code code;
-  return comparable(first) == comparable(second)
+  return target_key(first) == target_key(second)
       || std::filesystem::equivalent(first, second, code);
 }
 
 bool strict_ancestor(const std::filesystem::path& first, const std::filesystem::path& second) {
-  // Compare canonical parent components using the same host spelling rules as same_target.
-  const NativeKey ancestor = comparable(first);
-  const auto directory = second.parent_path();
-  for (auto parent = realish(directory.empty() ? "." : directory); !parent.empty();) {
-    if (comparable_spelling(parent) == ancestor) return true;
-    auto next = parent.parent_path();
-    if (next == parent) break;
-    parent = std::move(next);
+  // Compare canonical parent components using the same real-ancestor key as same_target.
+  const NativeKey ancestor = target_key(first);
+  std::error_code code;
+  std::filesystem::path probe = second;
+#ifdef _WIN32
+  bool verbatim = false;
+  const NativeString plain = strip_verbatim_prefix(second.native(), &verbatim);
+  if (!verbatim) {
+    probe = std::filesystem::absolute(std::filesystem::path(plain), code);
+    if (code) probe = second;
+    probe = probe.lexically_normal();
+  }
+#else
+  probe = std::filesystem::absolute(second, code);
+  if (code) probe = second;
+  probe = probe.lexically_normal();
+#endif
+  for (auto directory = probe.parent_path(); !directory.empty();) {
+    if (target_key(directory) == ancestor) return true;
+    auto next = directory.parent_path();
+    if (next == directory) break;
+    directory = std::move(next);
   }
   return false;
 }
@@ -679,9 +810,9 @@ bool strict_ancestor(const std::filesystem::path& first, const std::filesystem::
 // 只解析发布目标；源路径是在读取时从已打开的句柄取得的。
 std::string conflicting_source(const std::filesystem::path& target,
                                const texel::FileResolver::ReadSources& sources) {
-  const NativeKey wanted = comparable(target);
+  const NativeKey wanted = target_key(target);
   for (const auto& [logical, physical] : sources) {
-    if (comparable_spelling(physical) == wanted) {
+    if (target_key(physical) == wanted) {
       return logical;
     }
   }
@@ -698,10 +829,10 @@ bool is_symlink_loop(const std::error_code& code) {
 
 int check_pinned_source(const std::filesystem::path& target, const std::string& requested,
                         const char* label, const texel::FileResolver::ReadSources& sources) {
-  const NativeKey wanted = comparable(target);
+  const NativeKey wanted = target_key(target);
   for (const auto& [logical, physical] : sources) {
     std::error_code code;
-    if (comparable_spelling(physical) == wanted
+    if (target_key(physical) == wanted
         || std::filesystem::equivalent(target, physical, code)) {
       return usage(std::string("CLI002: ") + label + "与源文件相同: " + requested + "（" + logical + "）");
     }
@@ -1318,12 +1449,6 @@ int run_main(const std::vector<NativeString>& args) {
           || strict_ancestor(deps_path, out_path))) {
     return io_failure("CLI003", "输出与清单路径不能互相嵌套");
   }
-  if (options.mode != "check") {
-    if (const int result = check_output_target(out_path, "输出路径"); result != 0) return result;
-  }
-  if (writes_manifest) {
-    if (const int result = check_output_target(deps_path, "--deps 路径"); result != 0) return result;
-  }
   if (writes_manifest) {
     const std::string clash =
         conflicting_source(deps_path, sources);
@@ -1345,9 +1470,15 @@ int run_main(const std::vector<NativeString>& args) {
     //              共享模式禁止这种替换，rename 必然失败；
     //   POSIX   —— rename 会**替换 inode**，我们持有的 fd 指向旧 inode，之后另一个进程
     //              加锁落在新 inode 上，互斥从那一刻起真的失效。
-    if (writes_manifest && comparable(deps_path) == comparable(lock_path(out_path))) {
+    if (writes_manifest && target_key(deps_path) == target_key(lock_path(out_path))) {
       return usage("CLI002: 清单路径与内部锁文件相同: " + path_text(options.deps));
     }
+  }
+  if (options.mode != "check") {
+    if (const int result = check_output_target(out_path, "输出路径"); result != 0) return result;
+  }
+  if (writes_manifest) {
+    if (const int result = check_output_target(deps_path, "--deps 路径"); result != 0) return result;
   }
   if (options.mode != "check") {
     if (const int result = ensure_output_parent(out_path); result != 0) return result;
@@ -1373,6 +1504,12 @@ int run_main(const std::vector<NativeString>& args) {
   std::filesystem::path second_lock_path;
   if (writes_manifest) {
     second_lock_path = lock_path(deps_target);
+    // Defensive: both spellings may pin to the same physical directory/file; never
+    // attempt to acquire the same lock twice or publish two targets that are one file.
+    if (target_key(out_target) == target_key(deps_target)
+        || target_key(first_lock_path) == target_key(second_lock_path)) {
+      return usage("CLI002: 输出与清单指向同一路径: " + path_text(options.out));
+    }
     // Ordering by lock identity also handles invocations that swap the targets.
     if (comparable(second_lock_path) < comparable(first_lock_path)) {
       std::swap(first_lock_path, second_lock_path);

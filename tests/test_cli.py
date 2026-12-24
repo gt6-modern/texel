@@ -808,5 +808,88 @@ class CppCliTerminatorTest(unittest.TestCase):
         self.assertIn("  --                 其后", stdout)
 
 
+class CppCliJunctionAliasConflictTest(unittest.TestCase):
+    r"""P2：输出/清单经 junction 别名（含 \\?\ 扩展拼写）指向同一物理目标时必须 CLI002，
+    并且拒绝发生在建目录/写盘之前。"""
+
+    ENTRY = (
+        '{"format":"PXL","version":1,"encoding":"char","width":1,"height":1,'
+        '"palette":["FF0000FF"],"layers":[{"name":"base","blend":"normal",'
+        '"ops":[{"op":"fill","slot":1}]}]}\n'
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cli = find_cpp_cli()
+        if cls.cli is None:
+            raise unittest.SkipTest("texel-compiler-cpp 未构建,跳过 C++ CLI 回归")
+
+    def setUp(self):
+        self.sandbox = ROOT / "tests" / "_sandbox" / (
+            "cpp-cli-junction-%d-%s" % (os.getpid(), self._testMethodName))
+        shutil.rmtree(str(self.sandbox), ignore_errors=True)
+        self.root = self.sandbox / "root"
+        self.root.mkdir(parents=True)
+        (self.root / "entry.pxl").write_text(self.ENTRY, encoding="utf-8")
+        self.real = self.sandbox / "pubreal"
+        self.real.mkdir()
+        self.alias = self.sandbox / "pubalias"
+        self.addCleanup(shutil.rmtree, str(self.sandbox), True)
+        if not make_junction(self.alias, self.real):
+            self.skipTest("本机无法创建 junction/目录符号链接")
+
+    def run_cpp_cli(self, *args):
+        return subprocess.run(
+            [str(self.cli)] + [str(arg) for arg in args],
+            cwd=str(self.sandbox), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+
+    def verbatim(self, path):
+        return "\\\\?\\" + os.path.abspath(str(path))
+
+    def test_verbatim_alias_same_leaf_is_cli002_and_writes_nothing(self):
+        output = self.verbatim(self.alias / "verbatim-r20.png")
+        deps = os.path.abspath(str(self.real / "verbatim-r20.png"))
+        completed = self.run_cpp_cli(
+            "compile", "--asset-root", self.root, "-o", output, "--deps", deps, "entry.pxl")
+        stderr = completed.stderr.decode("utf-8", "replace")
+        self.assertEqual(2, completed.returncode, stderr)
+        self.assertIn("CLI002", stderr)
+        self.assertFalse((self.real / "verbatim-r20.png").exists())
+        self.assertFalse((self.alias / "verbatim-r20.png").exists())
+        self.assertEqual([], sorted(item.name for item in self.real.iterdir()))
+
+    def test_nested_verbatim_alias_rejected_before_creating_subdir(self):
+        output = self.verbatim(self.alias / "sub" / "out.png")
+        deps = os.path.abspath(str(self.real / "sub" / "out.png"))
+        completed = self.run_cpp_cli(
+            "compile", "--asset-root", self.root, "-o", output, "--deps", deps, "entry.pxl")
+        stderr = completed.stderr.decode("utf-8", "replace")
+        self.assertEqual(2, completed.returncode, stderr)
+        self.assertIn("CLI002", stderr)
+        self.assertFalse((self.real / "sub").exists(), "拒绝前不得创建 sub 目录")
+        self.assertFalse((self.alias / "sub").exists())
+
+    def test_non_verbatim_alias_is_cli002(self):
+        output = os.path.abspath(str(self.alias / "plain-alias.png"))
+        deps = os.path.abspath(str(self.real / "plain-alias.png"))
+        completed = self.run_cpp_cli(
+            "compile", "--asset-root", self.root, "-o", output, "--deps", deps, "entry.pxl")
+        stderr = completed.stderr.decode("utf-8", "replace")
+        self.assertEqual(2, completed.returncode, stderr)
+        self.assertIn("CLI002", stderr)
+        self.assertFalse((self.real / "plain-alias.png").exists())
+
+    def test_distinct_outputs_through_alias_control_succeeds(self):
+        output = os.path.abspath(str(self.alias / "distinct.png"))
+        deps = os.path.abspath(str(self.real / "distinct.tsv"))
+        completed = self.run_cpp_cli(
+            "compile", "--asset-root", self.root, "-o", output, "--deps", deps, "entry.pxl")
+        stderr = completed.stderr.decode("utf-8", "replace")
+        self.assertEqual(0, completed.returncode, stderr)
+        self.assertTrue((self.real / "distinct.png").is_file())
+        self.assertTrue((self.real / "distinct.tsv").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()
