@@ -5962,5 +5962,485 @@ class RoundNineteenConformanceTest(unittest.TestCase):
         self.assertIn("member alpha notes.md must declare source `" + self.SAMPLE_REL + "`",
                       problems)
 
+class RoundTwentyConformanceTest(unittest.TestCase):
+    """Round-20 findings: canonical index paths, per-claim dedupe units, malformed UTF-8
+    indexes, total-count trailing connectors, and explicit provenance declarations."""
+
+    V1_HEADER = "case\tform\tdefect\texpected\tnotes\tcovers"
+    SAMPLE = "sample:item/material_family/copper/chain_overlay.png"
+    SAMPLE_REL = "item/material_family/copper/chain_overlay.png"
+    PXL = ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
+           '"palette":["00000000"]}')
+    PXL_ALT = ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
+               '"palette":["FF0000FF"]}')
+    BT = chr(96)
+
+    def setUp(self):
+        self.conformance = load("conformance")
+        shutil.rmtree(str(WORK), ignore_errors=True)
+        self.tmp = WORK / "round20" / str(os.getpid())
+        (self.tmp / "cases").mkdir(parents=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True)
+        self.conformance.CONF = self.tmp
+
+    def tearDown(self):
+        shutil.rmtree(str(self.tmp), ignore_errors=True)
+        shutil.rmtree(str(WORK), ignore_errors=True)
+
+    def write_index(self, suite, header, rows):
+        target = (self.tmp / "CASES.tsv" if suite == "base"
+                  else self.tmp / "v1" / "CASES.tsv")
+        target.write_text(header + "\n" + "".join(row + "\n" for row in rows),
+                          encoding="utf-8")
+
+    def write_case(self, suite, name, files):
+        base = (self.tmp / "cases" if suite == "base"
+                else self.tmp / "v1" / "cases") / name
+        base.mkdir(parents=True, exist_ok=True)
+        for fname, data in files.items():
+            path = base / fname
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(data, bytes):
+                path.write_bytes(data)
+            else:
+                path.write_bytes(data.encode("utf-8"))
+        return base
+
+    def v1_row(self, name, form, expected="-", notes="-", defect="-", covers="-"):
+        return "\t".join([name, form, defect, expected, notes, covers])
+
+    def q(self, text):
+        return self.BT + text + self.BT
+
+    def run_main(self, *extra):
+        argv = sys.argv
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            sys.argv = ["conformance.py", "--conformance-dir", str(self.tmp),
+                        "--work-dir", str(self.tmp / "work")] + list(extra)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = self.conformance.main()
+        finally:
+            sys.argv = argv
+        return code, out.getvalue(), err.getvalue()
+
+    def run_determinism(self, *extra):
+        determinism = load("determinism")
+        old_conf = determinism.corpus.CONF
+        old_run = determinism.run
+        out, err = io.StringIO(), io.StringIO()
+        argv = sys.argv
+        png = minimal_png(4, 4, bytes(4 * 4 * 4))
+
+        def fake(binary, args, cwd, extra_env=None):
+            if args and args[0] == "compile":
+                Path(args[args.index("-o") + 1]).write_bytes(png)
+            return 0, b"", b""
+
+        try:
+            determinism.corpus.CONF = self.tmp
+            determinism.run = fake
+            sys.argv = ["determinism.py", "--binary", "stub",
+                        "--conformance-dir", str(self.tmp),
+                        "--work-dir", str(self.tmp / "detwork")] + list(extra)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = determinism.main()
+        finally:
+            sys.argv = argv
+            determinism.corpus.CONF = old_conf
+            determinism.run = old_run
+        return code, out.getvalue(), err.getvalue()
+
+    def run_differential(self, *extra):
+        differential = load("differential")
+        old_conf = differential.corpus.CONF
+        old_run = differential.run
+        calls = []
+        out, err = io.StringIO(), io.StringIO()
+        argv = sys.argv
+
+        def fake(command, args, cwd):
+            calls.append(list(args))
+            return 0, b"", b""
+
+        try:
+            differential.corpus.CONF = self.tmp
+            differential.run = fake
+            sys.argv = ["differential.py", "--cpp", "fake-cpp", "--java", "fake-java",
+                        "--conformance-dir", str(self.tmp)] + list(extra)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = differential.main()
+        finally:
+            sys.argv = argv
+            differential.corpus.CONF = old_conf
+            differential.run = old_run
+        return code, out.getvalue(), err.getvalue(), calls
+
+    def install_compile_run(self, rgba_by_dir=None):
+        default = bytes(4 * 4 * 4)
+        calls = []
+
+        def fake(binary, argv, workdir):
+            calls.append(list(argv))
+            name = Path(workdir).name
+            rgba = (rgba_by_dir or {}).get(name, default)
+            digest = hashlib.sha256(rgba).hexdigest()
+            if argv and argv[0] == "decode":
+                return 0, "4 4\n" + digest + "\n", ""
+            if argv and argv[0] == "compile":
+                Path(argv[argv.index("-o") + 1]).write_bytes(minimal_png(4, 4, rgba))
+                if "--deps" in argv:
+                    deps_src = Path(workdir) / "expected.dependencies.tsv"
+                    if deps_src.is_file():
+                        Path(argv[argv.index("--deps") + 1]).write_bytes(
+                            deps_src.read_bytes())
+                return 0, "", ""
+            return 0, "", ""
+
+        self.conformance.run = fake
+        return calls
+
+    def write_batch(self, name, notes, members):
+        lines = ["member\tinput\tencoding\tcolors"]
+        for member, spec in members.items():
+            lines.append(member + "\t" + self.SAMPLE + "\t"
+                         + spec.get("encoding", "char") + "\t" + spec.get("colors", "1"))
+        files = {"notes.md": notes, "manifest.tsv": "\n".join(lines) + "\n"}
+        batch = self.write_case("base", name, files)
+        default_rgba = bytes(4 * 4 * 4)
+        for member, spec in members.items():
+            directory = batch / "members" / member
+            directory.mkdir(parents=True, exist_ok=True)
+            rgba = spec.get("rgba", default_rgba)
+            if spec.get("defect"):
+                (directory / "input.png").write_bytes(minimal_png(4, 4, rgba))
+                (directory / "expected.error").write_bytes(
+                    spec.get("error", "PXL006\n").encode("utf-8"))
+            else:
+                pxl = spec.get("pxl", self.PXL)
+                (directory / "expected.pxl").write_bytes(
+                    pxl.encode("utf-8") if isinstance(pxl, str) else pxl)
+                (directory / "input.png").write_bytes(minimal_png(4, 4, rgba))
+                digest = spec.get("digest", hashlib.sha256(rgba).hexdigest() + "\n")
+                (directory / "expected.pixels.sha256").write_bytes(digest.encode("utf-8"))
+            (directory / "notes.md").write_bytes(
+                spec.get("notes", "- 来源:" + self.q(self.SAMPLE_REL) + "\n").encode("utf-8"))
+        self.write_index("base", "case\tform", [name + "\tbatch"])
+        return batch
+
+    def batch_rows(self, batch):
+        lines = (batch / "manifest.tsv").read_text(encoding="utf-8").splitlines()
+        header = lines[0].split("\t")
+        return [dict(zip(header, line.split("\t"))) for line in lines[1:] if line]
+
+    def batch_problems(self, batch):
+        rows = self.batch_rows(batch)
+        return self.conformance._batch_metadata_problems(
+            batch, rows, [row["member"] for row in rows])
+
+    def write_single_v1(self, name):
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
+        self.write_case("v1", name, {
+            "entry.pxl": '{"width": 4, "height": 4}',
+            "notes.md": "notes\n",
+            "expected.pixels.sha256": digest,
+        })
+
+    # R20-3: canonical index case paths and lexical reconciliation.
+    def test_noncanonical_index_case_cells_are_rejected(self):
+        index = self.tmp / "v1" / "CASES.tsv"
+        for cell in ("./x", "x/", "a//b", "a\\b", "x/../y"):
+            index.write_text(
+                self.V1_HEADER + "\n"
+                + self.v1_row(cell, "single", expected="entry.pxl") + "\n",
+                encoding="utf-8")
+            problems = self.conformance.index_global_problems("v1")
+            self.assertIn("v1 CASES.tsv line 2 case path is not canonical: " + cell,
+                          problems)
+        # All offenders are reported, not only the first.
+        index.write_text(
+            self.V1_HEADER + "\n"
+            + self.v1_row("./x", "single", expected="entry.pxl") + "\n"
+            + self.v1_row("y/", "single", expected="entry.pxl") + "\n",
+            encoding="utf-8")
+        problems = self.conformance.index_global_problems("v1")
+        self.assertIn("v1 CASES.tsv line 2 case path is not canonical: ./x", problems)
+        self.assertIn("v1 CASES.tsv line 3 case path is not canonical: y/", problems)
+        # The base suite shares the canonical check.
+        (self.tmp / "CASES.tsv").write_text(
+            "case\tform\n./x\tsingle\n", encoding="utf-8")
+        self.assertIn("base CASES.tsv line 2 case path is not canonical: ./x",
+                      self.conformance.index_global_problems("base"))
+
+    def test_case_variant_index_cell_fails_missing_directory_all_runners(self):
+        self.write_single_v1("single-fill-4x4")
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("SINGLE-FILL-4X4", "single", expected="entry.pxl,pixels")])
+        rgba = bytes(4 * 4 * 4)
+        self.install_compile_run(rgba_by_dir={"single-fill-4x4": rgba})
+        code, out, err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out + err)
+        self.assertIn("FAIL v1/SINGLE-FILL-4X4: indexed case directory not found:"
+                      " v1/SINGLE-FILL-4X4", out)
+        self.assertNotIn("Traceback", out + err)
+
+        det_code, det_out, det_err = self.run_determinism()
+        self.assertEqual(1, det_code, det_out + det_err)
+        self.assertIn("v1/SINGLE-FILL-4X4", det_out)
+        self.assertIn("indexed case directory not found", det_out)
+        self.assertIn("nondeterministic 1", det_out)
+        self.assertNotIn("Traceback", det_out + det_err)
+
+        diff_code, diff_out, diff_err, _calls = self.run_differential()
+        self.assertEqual(1, diff_code, diff_out + diff_err)
+        self.assertIn("MISMATCH v1/SINGLE-FILL-4X4", diff_out)
+        self.assertIn("indexed case directory not found", diff_out)
+        self.assertIn("mismatches 1", diff_out)
+        self.assertNotIn("Traceback", diff_out + diff_err)
+
+    def test_canonical_case_index_passes_all_runners(self):
+        self.write_single_v1("single-fill-4x4")
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("single-fill-4x4", "single", expected="entry.pxl,pixels")])
+        self.assertEqual([], self.conformance.index_global_problems("v1"))
+        rgba = bytes(4 * 4 * 4)
+        self.install_compile_run(rgba_by_dir={"single-fill-4x4": rgba})
+        code, out, err = self.run_main("--binary", "stub")
+        self.assertEqual(0, code, out + err)
+        self.assertIn("passed 1, skipped 0, failed 0", out)
+
+        det_code, det_out, det_err = self.run_determinism()
+        self.assertEqual(0, det_code, det_out + det_err)
+        self.assertIn("targets 1, skipped 0, nondeterministic 0", det_out)
+
+        diff_code, diff_out, diff_err, _calls = self.run_differential()
+        self.assertEqual(0, diff_code, diff_out + diff_err)
+        self.assertIn("compared 1, mismatches 0", diff_out)
+
+    # R20-4: dedupe claims are per individual claim, not per logical line.
+    def test_two_digest_claims_in_one_bullet_are_independent_pairs(self):
+        rgba1 = bytes(4 * 4 * 4)
+        rgba2 = bytes([7]) * (4 * 4 * 4)
+        header = ("## aggregate\n\n"
+                  "- 行数 = 成员目录数 = **4**\n"
+                  "- 正例成员数 = **4**\n"
+                  "- 缺陷成员数 = **0**\n")
+        notes = header + ("- " + self.q("members/alpha/expected.pixels.sha256") + " 与 "
+                          + self.q("members/beta/expected.pixels.sha256") + " 必须逐字节相同；"
+                          + self.q("members/gamma/expected.pixels.sha256") + " 与 "
+                          + self.q("members/delta/expected.pixels.sha256")
+                          + " 必须逐字节相同。\n")
+        batch = self.write_batch("batch-r20-two-digest-claims", notes, {
+            "alpha": {"pxl": self.PXL, "rgba": rgba1},
+            "beta": {"pxl": self.PXL, "rgba": rgba1},
+            "gamma": {"pxl": self.PXL_ALT, "rgba": rgba2},
+            "delta": {"pxl": self.PXL_ALT, "rgba": rgba2},
+        })
+        self.assertEqual([], self.batch_problems(batch))
+
+    def test_two_pxl_claims_in_consecutive_prose_lines_are_independent_pairs(self):
+        header = ("## aggregate\n\n"
+                  "- 行数 = 成员目录数 = **4**\n"
+                  "- 正例成员数 = **4**\n"
+                  "- 缺陷成员数 = **0**\n")
+        notes = header + (self.q("members/alpha/expected.pxl") + " 与 "
+                          + self.q("members/beta/expected.pxl") + " 必须逐字节相同\n"
+                          + self.q("members/gamma/expected.pxl") + " 与 "
+                          + self.q("members/delta/expected.pxl") + " 期望像素摘要相同\n")
+        batch = self.write_batch("batch-r20-two-pxl-prose", notes, {
+            "alpha": {"pxl": self.PXL},
+            "beta": {"pxl": self.PXL},
+            "gamma": {"pxl": self.PXL_ALT},
+            "delta": {"pxl": self.PXL_ALT},
+        })
+        self.assertEqual([], self.batch_problems(batch))
+
+    def test_dedupe_explicit_ghost_and_wrong_group_fail(self):
+        rgba1 = bytes(4 * 4 * 4)
+        rgba2 = bytes([7]) * (4 * 4 * 4)
+        header = ("## aggregate\n\n"
+                  "- 行数 = 成员目录数 = **4**\n"
+                  "- 正例成员数 = **4**\n"
+                  "- 缺陷成员数 = **0**\n")
+        pxl_claim = ("- " + self.q("members/alpha/expected.pxl") + " 与 "
+                     + self.q("members/beta/expected.pxl") + " 必须逐字节相同\n")
+        batch = self.write_batch("batch-r20-dedupe-negative", header, {
+            "alpha": {"pxl": self.PXL, "rgba": rgba1},
+            "beta": {"pxl": self.PXL, "rgba": rgba1},
+            "gamma": {"pxl": self.PXL_ALT, "rgba": rgba2},
+            "delta": {"pxl": self.PXL_ALT, "rgba": rgba2},
+        })
+        notes_path = batch / "notes.md"
+
+        ghost = header + pxl_claim + ("- "
+                                      + self.q("members/ghost/expected.pixels.sha256")
+                                      + " 也必须逐字节相同\n")
+        notes_path.write_text(ghost, encoding="utf-8")
+        problems = self.batch_problems(batch)
+        self.assertTrue(any("ghost" in p and "does not list" in p for p in problems),
+                        problems)
+
+        wrong = header + pxl_claim + ("- "
+                                      + self.q("members/alpha/expected.pixels.sha256")
+                                      + " 与 "
+                                      + self.q("members/gamma/expected.pixels.sha256")
+                                      + " 也必须逐字节相同\n")
+        notes_path.write_text(wrong, encoding="utf-8")
+        problems = self.batch_problems(batch)
+        self.assertTrue(any("alpha, gamma differ" in p for p in problems), problems)
+
+    def test_same_line_pxl_and_inherited_digest_passes(self):
+        base_hex = hashlib.sha256(bytes(4 * 4 * 4)).hexdigest()
+        header = ("## aggregate\n\n"
+                  "- 行数 = 成员目录数 = **2**\n"
+                  "- 正例成员数 = **2**\n"
+                  "- 缺陷成员数 = **0**\n")
+        notes = header + ("- " + self.q("members/alpha/expected.pxl") + " 与 "
+                          + self.q("members/beta/expected.pxl") + " 必须逐字节相同，两份 "
+                          + self.q("expected.pixels.sha256") + " 也必须逐字节相同\n")
+        batch = self.write_batch("batch-r20-inherited-digest", notes, {
+            "alpha": {"pxl": self.PXL, "digest": base_hex + "\n"},
+            "beta": {"pxl": self.PXL, "digest": base_hex + "\n"},
+        })
+        self.assertEqual([], self.batch_problems(batch))
+
+    # R20-9: malformed UTF-8 indexes fail with a summary, never a traceback.
+    def test_malformed_utf8_index_fails_all_runners_without_traceback(self):
+        index = self.tmp / "v1" / "CASES.tsv"
+        index.write_bytes(b"case\tform\tdefect\texpected\tnotes\tcovers\n"
+                          b"\xffrow\tsingle\t-\tentry.pxl\t-\t-\n")
+        self.assertEqual(["v1 CASES.tsv is not valid UTF-8"],
+                         self.conformance.index_global_problems("v1"))
+        code, out, err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out + err)
+        self.assertIn("FAIL v1/CASES.tsv: v1 CASES.tsv is not valid UTF-8", out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+        self.assertNotIn("Traceback", out + err)
+
+        det_code, det_out, det_err = self.run_determinism()
+        self.assertEqual(1, det_code, det_out + det_err)
+        self.assertIn("v1/CASES.tsv", det_out)
+        self.assertIn("v1 CASES.tsv is not valid UTF-8", det_out)
+        self.assertIn("targets 0, skipped 0, nondeterministic 1", det_out)
+        self.assertNotIn("Traceback", det_out + det_err)
+
+        diff_code, diff_out, diff_err, calls = self.run_differential()
+        self.assertEqual(1, diff_code, diff_out + diff_err)
+        self.assertIn("MISMATCH v1/CASES.tsv", diff_out)
+        self.assertIn("v1 CASES.tsv is not valid UTF-8", diff_out)
+        self.assertIn("compared 0, mismatches 1", diff_out)
+        self.assertEqual([], calls)
+        self.assertNotIn("Traceback", diff_out + diff_err)
+        index.unlink()
+
+        base_index = self.tmp / "CASES.tsv"
+        base_index.write_bytes(b"case\tform\n\xffrow\tsingle\n")
+        self.assertEqual(["base CASES.tsv is not valid UTF-8"],
+                         self.conformance.index_global_problems("base"))
+        code, out, err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out + err)
+        self.assertIn("FAIL CASES.tsv: base CASES.tsv is not valid UTF-8", out)
+        self.assertIn("passed 0, skipped 0, failed 1", out)
+        self.assertNotIn("Traceback", out + err)
+
+        det_code, det_out, det_err = self.run_determinism()
+        self.assertEqual(1, det_code, det_out + det_err)
+        self.assertIn("CASES.tsv", det_out)
+        self.assertIn("base CASES.tsv is not valid UTF-8", det_out)
+        self.assertIn("targets 0, skipped 0, nondeterministic 1", det_out)
+        self.assertNotIn("Traceback", det_out + det_err)
+
+        diff_code, diff_out, diff_err, calls = self.run_differential()
+        self.assertEqual(1, diff_code, diff_out + diff_err)
+        self.assertIn("MISMATCH CASES.tsv", diff_out)
+        self.assertIn("base CASES.tsv is not valid UTF-8", diff_out)
+        self.assertIn("compared 0, mismatches 1", diff_out)
+        self.assertEqual([], calls)
+        self.assertNotIn("Traceback", diff_out + diff_err)
+
+    # R20-10: total member count rejects a trailing connector like split counts do.
+    def test_total_count_trailing_connector_is_malformed(self):
+        section = "## aggregate\n\n- 行数 = 成员目录数 = **4** =\n"
+        self.assertEqual([4, None], self.conformance._member_count_declarations(section))
+        self.assertFalse(self.conformance._states_member_count(section, 4))
+        section = "## aggregate\n\n- 行数 = 成员目录数 = **4** = = **4**\n"
+        self.assertIn(None, self.conformance._member_count_declarations(section))
+        self.assertFalse(self.conformance._states_member_count(section, 4))
+        self.assertEqual([4], self.conformance._member_count_declarations(
+            "## aggregate\n\n- 行数 = 成员目录数 = **4**\n"))
+        self.assertEqual([4, 4], self.conformance._member_count_declarations(
+            "## aggregate\n\n- 行数 = 成员目录数 = **4** = **4**\n"))
+        self.assertEqual([4], self.conformance._member_count_declarations(
+            "## aggregate\n\n- 行数 = 成员目录数\n  = **4**\n"))
+        # The real corpus writes an equality phrase after the count; that stays valid.
+        self.assertEqual([400], self.conformance._member_count_declarations(
+            "## aggregate\n\n1. " + self.q("manifest.tsv")
+            + " 行数 = 成员目录数 = **400** = " + self.q("## aggregate")
+            + " 里写死的成员数;\n"))
+        notes = ("## aggregate\n\n"
+                 "- 行数 = 成员目录数 = **2** =\n"
+                 "- 正例成员数 = **2**\n"
+                 "- 缺陷成员数 = **0**\n")
+        batch = self.write_batch("batch-r20-trailing-connector", notes, {
+            "alpha": {"pxl": self.PXL},
+            "beta": {"pxl": self.PXL},
+        })
+        problems = self.batch_problems(batch)
+        self.assertTrue(any("does not state member count 2" in p for p in problems),
+                        problems)
+
+    # R20-6: explicit provenance declarations in plain, bold and wrapped forms.
+    def test_provenance_plain_bold_and_wrapped_source_declarations(self):
+        other = "item/material_family/wood/chain_overlay.png"
+        header = ("## aggregate\n\n"
+                  "- 行数 = 成员目录数 = **2**\n"
+                  "- 正例成员数 = **2**\n"
+                  "- 缺陷成员数 = **0**\n")
+        batch = self.write_batch("batch-r20-provenance", header, {
+            "alpha": {"pxl": self.PXL},
+            "beta": {"pxl": self.PXL},
+        })
+        member_notes = batch / "members" / "alpha" / "notes.md"
+
+        def problems_for(text):
+            member_notes.write_text(text, encoding="utf-8")
+            return self.batch_problems(batch)
+
+        expected_problem = ("member alpha notes.md declares source " + self.q(other)
+                            + " but manifest.tsv input is " + self.q(self.SAMPLE_REL))
+        # Plain wrong path plus a later mention of the expected path: the wrong
+        # explicit declaration must still fail and must not be rescued.
+        problems = problems_for("- 来源： " + other + "\n- 另见 "
+                                + self.q(self.SAMPLE_REL) + "\n")
+        self.assertIn(expected_problem, problems)
+        # Bold label with a wrong backticked value.
+        problems = problems_for("**来源**：" + self.q(other) + "\n- 另见 "
+                                + self.q(self.SAMPLE_REL) + "\n")
+        self.assertIn(expected_problem, problems)
+        # Correct wrapped forms, including closing bold after the colon and sample:.
+        self.assertEqual([], problems_for("**来源**：" + self.q(self.SAMPLE_REL) + "\n"))
+        self.assertEqual([], problems_for("**来源：** " + self.q(self.SAMPLE_REL) + "\n"))
+        self.assertEqual([], problems_for("_来源_：" + self.q(self.SAMPLE_REL) + "\n"))
+        self.assertEqual([], problems_for(self.q("来源") + "：" + self.q(self.SAMPLE_REL)
+                                          + "\n"))
+        self.assertEqual([], problems_for("**来源**："
+                                          + self.q("sample:" + self.SAMPLE_REL) + "\n"))
+        # Empty declared value is malformed even when the expected path appears later.
+        problems = problems_for("- 来源：\n- 见 " + self.q(self.SAMPLE_REL) + "\n")
+        self.assertTrue(any("member alpha notes.md declares source " + self.q("")
+                            in p for p in problems), problems)
+        # Contradictory explicit declarations: the wrong one still fails.
+        problems = problems_for("- 来源：" + self.q(self.SAMPLE_REL) + "\n"
+                                + "- 来源：" + other + "\n")
+        self.assertIn(expected_problem, problems)
+        # With no 来源 label at all, the old backticked-path fallback applies.
+        self.assertEqual([], problems_for("- 见 " + self.q(self.SAMPLE_REL) + "\n"))
+        problems = problems_for("- 见 " + other + "\n")
+        self.assertIn("member alpha notes.md must declare source "
+                      + self.q(self.SAMPLE_REL), problems)
+
+
+
 if __name__ == "__main__":
     unittest.main()

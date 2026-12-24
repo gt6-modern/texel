@@ -166,11 +166,12 @@ def main():
     targets = 0
     skipped = 0
     failures = []
-    if "v1" in suites:
-        # Suite-level v1 index problems are reported even when no target is selected: an
+    for suite in suites:
+        # Suite-level index problems are reported even when no target is selected: an
         # invalid index must not pass because its cases are missing or --only filtered them.
-        for problem in corpus.index_global_problems("v1"):
-            failures.append(("v1/CASES.tsv", problem, ""))
+        label = "v1/CASES.tsv" if suite == "v1" else "CASES.tsv"
+        for problem in corpus.index_global_problems(suite):
+            failures.append((label, problem, ""))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
         for compared, was_skipped, local in pool.map(one, selected):
             skipped += was_skipped

@@ -213,11 +213,8 @@ def expected_size_of(case_dir):
     # Spec Extension §13.3.5: the v1 index's authoritative columns are only
     # case/form/defect/expected/notes. Any extra column there (including a descriptive
     # `size`) is not binding and must never override the entry document's dimensions.
-    try:
-        case_dir.resolve().relative_to((CONF / "v1" / "cases").resolve())
-        in_v1 = True
-    except ValueError:
-        in_v1 = False
+    suite, _relative = _lexical_suite_relative(case_dir)
+    in_v1 = suite == "v1"
     if not in_v1:
         row = _case_index_row(case_dir)
         if row is not None:
@@ -271,6 +268,59 @@ def _integral_dimension(value):
     return None
 
 
+def _lexical_suite_relative(case_dir):
+    """(suite, lexical POSIX relative path) below a suite's cases root, or (None, None).
+
+    Both sides stay lexical: Path.resolve() restores on-disk casing on Windows, so an
+    index cell like SINGLE-FILL-4X4 would compare equal to the discovered
+    single-fill-4x4 directory and bypass indexed validation.
+    """
+    case_dir = Path(case_dir)
+    candidates = [case_dir]
+    if not case_dir.is_absolute():
+        candidates.append(Path(os.path.abspath(str(case_dir))))
+    for candidate in candidates:
+        for suite, root in (("base", CONF / "cases"), ("v1", CONF / "v1" / "cases")):
+            try:
+                relative = candidate.relative_to(root)
+            except ValueError:
+                continue
+            return suite, relative.as_posix()
+    return None, None
+
+
+def _lexical_directory_exists(base, relative):
+    """True when every segment of `relative` names a real directory under `base`.
+
+    Entry names are compared literally, so on a case-insensitive filesystem a row cell
+    with different casing does not match the on-disk directory.
+    """
+    current = Path(base)
+    for segment in relative.split("/"):
+        try:
+            entries = list(current.iterdir())
+        except OSError:
+            return False
+        found = None
+        for entry in entries:
+            if entry.name == segment and entry.is_dir() and not entry.is_symlink():
+                found = entry
+                break
+        if found is None:
+            return False
+        current = found
+    return True
+
+
+def _canonical_index_case_cell(cell):
+    """True for a canonical suite-relative POSIX index path such as a/b."""
+    if not cell or cell != cell.strip():
+        return False
+    if "\\" in cell or cell.startswith("/") or cell.endswith("/") or "//" in cell:
+        return False
+    return all(segment not in (".", "..") for segment in cell.split("/"))
+
+
 def _case_index_row(case_dir):
     """The corpus index row for this case directory as header -> cell, or None when unindexed.
 
@@ -279,33 +329,30 @@ def _case_index_row(case_dir):
     missing `case` column is not an enforcement error; it just means no row is known.
     """
     case_dir = Path(case_dir)
-    for cases_root, index in ((CONF / "cases", CONF / "CASES.tsv"),
-                              (CONF / "v1" / "cases", CONF / "v1" / "CASES.tsv")):
-        try:
-            relative = case_dir.resolve().relative_to(cases_root.resolve()).as_posix()
-        except ValueError:
-            continue
-        try:
-            rows = index.read_text(encoding="utf-8-sig").splitlines()
-        except OSError:
-            return None
-        if not rows:
-            return None
-        header = rows[0].split("	")
-        if "case" not in header:
-            return None
-        case_at = header.index("case")
-        for row in rows[1:]:
-            cells = row.split("	")
-            if len(cells) <= case_at:
-                continue
-            if cells[case_at] == relative:
-                # Keep every header column: a short row yields None for each missing cell
-                # so indexed_shape_problems can report the truncation instead of silently
-                # dropping a required column (expected/notes/defect/form) from the row.
-                return {name: (cells[at] if at < len(cells) else None)
-                        for at, name in enumerate(header)}
+    suite, relative = _lexical_suite_relative(case_dir)
+    if suite is None:
         return None
+    index = CONF / "v1" / "CASES.tsv" if suite == "v1" else CONF / "CASES.tsv"
+    try:
+        rows = index.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not rows:
+        return None
+    header = rows[0].split("	")
+    if "case" not in header:
+        return None
+    case_at = header.index("case")
+    for row in rows[1:]:
+        cells = row.split("	")
+        if len(cells) <= case_at:
+            continue
+        if cells[case_at] == relative:
+            # Keep every header column: a short row yields None for each missing cell
+            # so indexed_shape_problems can report the truncation instead of silently
+            # dropping a required column (expected/notes/defect/form) from the row.
+            return {name: (cells[at] if at < len(cells) else None)
+                    for at, name in enumerate(header)}
     return None
 
 
@@ -314,7 +361,7 @@ def _index_rows(suite):
     index = CONF / "CASES.tsv" if suite == "base" else CONF / "v1" / "CASES.tsv"
     try:
         rows = index.read_text(encoding="utf-8-sig").splitlines()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return []
     if not rows:
         return []
@@ -638,7 +685,7 @@ def _v1_header_missing_columns():
     """
     try:
         rows = (CONF / "v1" / "CASES.tsv").read_text(encoding="utf-8-sig").splitlines()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return []
     if not rows:
         return list(V1_INDEX_COLUMNS)
@@ -647,39 +694,49 @@ def _v1_header_missing_columns():
 
 
 def index_global_problems(suite):
-    """Suite-level v1 index problems, independent of discovered case directories.
+    """Suite-level index problems, independent of discovered case directories.
 
-    A missing CONF/v1/CASES.tsv is intentionally allowed (unindexed corpus). An existing
-    index is validated even when v1/cases is empty or --only selects nothing: a dropped
-    mandatory header column, an empty/header-only index, or a data row with no case cell
-    must not pass silently.
+    A missing CASES.tsv is intentionally allowed (unindexed corpus). An existing index
+    is validated even when its cases directory is empty or --only selects nothing: a
+    dropped v1 mandatory header column, an empty/header-only v1 index, a data row with
+    no case cell, or a non-canonical case path must not pass silently. Both suites'
+    rows must use canonical lexical POSIX paths: discovery reconciles rows by exact
+    lexical relative path, so ./x, x/, a//b, a\\b, x/../y or a Windows case variant
+    can never reach the directory it names.
     """
-    if suite != "v1":
-        return []
-    index = CONF / "v1" / "CASES.tsv"
+    index = CONF / "CASES.tsv" if suite == "base" else CONF / "v1" / "CASES.tsv"
     if not index.exists():
         return []
+    label = suite + " CASES.tsv"
     try:
         text = index.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        return [label + " is not valid UTF-8"]
     except OSError as error:
-        return ["v1 CASES.tsv unreadable: " + str(error)]
-    if not text.strip():
+        return [label + " unreadable: " + str(error)]
+    if suite == "v1" and not text.strip():
         return ["v1 CASES.tsv is empty"]
     rows = text.splitlines()
+    if not rows:
+        return []
     header = rows[0].split("\t")
     problems = []
-    for column in V1_INDEX_COLUMNS:
-        if column not in header:
-            problems.append("v1 CASES.tsv is missing required column: " + column)
+    if suite == "v1":
+        for column in V1_INDEX_COLUMNS:
+            if column not in header:
+                problems.append(label + " is missing required column: " + column)
     data_rows = [(number, row) for number, row in enumerate(rows[1:], 2) if row.strip()]
     if "case" in header:
         case_at = header.index("case")
         for number, row in data_rows:
             cells = row.split("\t")
-            if len(cells) <= case_at or cells[case_at].strip() == "":
-                problems.append("v1 CASES.tsv line " + str(number)
-                                + " has no case cell")
-    if not data_rows:
+            cell = cells[case_at] if len(cells) > case_at else ""
+            if cell.strip() == "":
+                problems.append(label + " line " + str(number) + " has no case cell")
+            elif not _canonical_index_case_cell(cell):
+                problems.append(label + " line " + str(number)
+                                + " case path is not canonical: " + cell)
+    if suite == "v1" and not data_rows:
         problems.append("v1 CASES.tsv has no data rows")
     return problems
 
@@ -1120,6 +1177,13 @@ def cases(suites):
         # 放在用例目录之下，递归下降会把它们误当成独立用例（§13.3.1 没有保留这些名字）。
         artifact_names = (set(DOCUMENT_NAMES) | {"input.png", "expected.error",
                                                 "bindings.json", "expected.dependencies.tsv"})
+        # Reconciliation below compares lexical suite-relative POSIX paths built from the
+        # real directory entry names. Never resolve() here: Windows restores on-disk case,
+        # which would make an index cell with a different case look like a match.
+        seen_dirs = set()
+
+        def relative_of(directory):
+            return Path(directory).relative_to(base).as_posix()
 
         def visit_batch(case_dir):
             out.append((suite, case_dir, "batch"))
@@ -1131,9 +1195,11 @@ def cases(suites):
                         # manifest/batch branch on it and never recurse into its own
                         # subdirectories (they are assets, not cases). Nested batch metadata
                         # is rejected by _batch_member_problem.
+                        seen_dirs.add(relative_of(member))
                         out.append((suite, member, classify(member)))
 
         def visit(case_dir):
+            seen_dirs.add(relative_of(case_dir))
             names = {path.name for path in case_dir.iterdir() if path.is_file()}
             row = _case_index_row(case_dir)
             # §13.3.3: index row EXISTENCE, not the form cell's value, decides that the
@@ -1162,20 +1228,21 @@ def cases(suites):
             if child.is_dir() and not child.is_symlink():
                 visit(child)
         # Index rows are reconciled against what the walk discovered: an indexed case whose
-        # directory is entirely missing must still be reported (and fail), not vanish.
-        discovered = {entry_dir.resolve() for entry_suite, entry_dir, _mode in out
-                      if entry_suite == suite}
+        # directory is entirely missing must still be reported (and fail), not vanish. A
+        # row cell is matched only against an actual entry name walked under base; a
+        # case-variant cell on Windows matches nothing and is reported missing.
+        emitted = {relative_of(directory) for entry_suite, directory, _mode in out
+                   if entry_suite == suite}
         for rel in _index_case_paths(suite):
-            target = (base / rel).resolve()
-            if target in discovered:
+            if rel in emitted:
                 continue
             # A duplicated index row must not re-enumerate the same directory (or double a
             # missing entry); indexed_shape_problems reports the duplicate row itself.
-            discovered.add(target)
-            if target.is_dir():
+            if rel in seen_dirs or _lexical_directory_exists(base, rel):
                 out.append((suite, base / rel, classify(base / rel)))
             else:
                 out.append((suite, base / rel, "missing"))
+            emitted.add(rel)
     return out
 
 
@@ -1205,12 +1272,36 @@ class Report(object):
 
 BATCH_MANIFEST_COLUMNS = ("member", "input", "encoding", "colors")
 BATCH_MEMBER_NAME_PATTERN = _re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
-SOURCE_DECLARATION_PATTERN = _re.compile(r"来源\s*[:：]\s*`([^`]+)`")
+# Any 来源 label with optional markdown emphasis/backticks around the word, whitespace
+# before a full- or half-width colon, and the rest of that line as its declared value.
+SOURCE_DECLARATION_PATTERN = _re.compile(
+    r"[*_`]*\s*来源\s*[*_`]*\s*[:：]([^\n]*)")
+SOURCE_WRAP_CHARS = "*_`'\"“”‘’ \t"
+
+
+def _parse_source_declaration(rest):
+    """The path token a 来源 declaration names, without markdown wrapping or sample:.
+
+    Real member notes write e.g. - 来源:`block/x.png`(逐字节副本; see ...), so reading
+    stops at the closing backtick/wrapper instead of swallowing the parenthetical.
+    """
+    value = rest.strip()
+    while value and value[0] in SOURCE_WRAP_CHARS:
+        value = value[1:]
+    if not value:
+        return ""
+    token = value.split()[0].split("`", 1)[0]
+    token = token.strip(SOURCE_WRAP_CHARS).rstrip(",，;；.。")
+    if token.startswith("sample:"):
+        token = token[len("sample:"):]
+    return token
 
 
 AGGREGATE_HEADING_PATTERN = _re.compile(r"^##\s+aggregate\s*$")
-BYTE_IDENTITY_PATTERN = _re.compile(r"逐字节相同|byte[-\s]?identical|identical",
-                                    _re.IGNORECASE)
+BYTE_IDENTITY_PATTERN = _re.compile(
+    r"逐字节相同|byte[-\s]?identical|identical"
+    r"|(?:期望的?)?像素(?:摘要)?(?:必须|应|也要|也|均|都)?相同",
+    _re.IGNORECASE)
 MEMBER_PXL_PATTERN = _re.compile(r"members/([^/\s`]+)/expected\.pxl(?![A-Za-z0-9._-])")
 MEMBER_DIGEST_PATTERN = _re.compile(
     r"members/([^/\s`]+)/expected\.pixels\.sha256(?![A-Za-z0-9._-])")
@@ -1218,6 +1309,16 @@ TOTAL_COUNT_KEYWORD_PATTERN = _re.compile(
     r"行数|成员目录数|(?<!正例)(?<!缺陷)(?:总成员|成员总数|成员数)")
 ATTACHED_COUNT_PATTERN = _re.compile(
     r"(?:[=＝:：]|为|是)\s*\*{0,2}(\d+)\*{0,2}\s*个?")
+TOTAL_CHAINED_COUNT_PATTERN = _re.compile(
+    r"\s*(?:[=＝:：]|为|是)\s*(?:共|数量|数|合计)?\s*"
+    r"\*{0,2}(\d+)\*{0,2}\s*个?")
+TOTAL_LEFTOVER_CONNECTOR_PATTERN = _re.compile(r"\s*(?:[=＝:：]|为|是)\s*")
+TRAILING_CONNECTOR_AGAIN_PATTERN = _re.compile(
+    r"^(?:[=＝:：]|为|是)(?:\s|$|[=＝:：]|为|是)")
+CLAIM_BOUNDARY_PATTERN = _re.compile(
+    r"[;；。]+|(?:必须|也要|也|均|都)?\s*(?:"
+    + BYTE_IDENTITY_PATTERN.pattern + r")",
+    _re.IGNORECASE)
 CLAUSE_SPLIT_PATTERN = _re.compile(r"[,，;；]")
 LIST_ITEM_PATTERN = _re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 SPLIT_LABEL_TEMPLATE = r"%s(?:成员)?(?:数量|数|成员数)?"
@@ -1325,6 +1426,26 @@ def _logical_lines(section):
     return out
 
 
+def _claim_units(line):
+    """One declaration plus its predicate per unit, in source order.
+
+    Punctuation ends a claim, and so does each byte-identity predicate: consecutive
+    prose lines are joined into one logical line, and one bullet can carry two claims
+    separated only by a comma.
+    """
+    units = []
+    start = 0
+    for match in CLAIM_BOUNDARY_PATTERN.finditer(line):
+        unit = line[start:match.end()].strip()
+        if unit.strip(";；。 \t"):
+            units.append(unit)
+        start = match.end()
+    tail = line[start:].strip()
+    if tail.strip(";；。 \t"):
+        units.append(tail)
+    return units
+
+
 def _member_count_declarations(section):
     """Every total member-count number the aggregate declares, clause by clause.
 
@@ -1337,8 +1458,29 @@ def _member_count_declarations(section):
         for clause in CLAUSE_SPLIT_PATTERN.split(line):
             if TOTAL_COUNT_KEYWORD_PATTERN.search(clause) is None:
                 continue
-            values.extend(int(match.group(1))
-                          for match in ATTACHED_COUNT_PATTERN.finditer(clause))
+            consumed = 0
+            for match in ATTACHED_COUNT_PATTERN.finditer(clause):
+                if match.start() < consumed:
+                    continue
+                values.append(int(match.group(1)))
+                position = match.end()
+                while True:
+                    chained = TOTAL_CHAINED_COUNT_PATTERN.match(clause, position)
+                    if chained is None:
+                        break
+                    values.append(int(chained.group(1)))
+                    position = chained.end()
+                consumed = position
+                # Same trailing-connector rule as the split counts: a connector with no
+                # following number is malformed. The one accepted shape is a connector
+                # directly introducing a backticked descriptive target, which the real
+                # corpus uses for its equality phrase naming the aggregate section.
+                leftover = TOTAL_LEFTOVER_CONNECTOR_PATTERN.match(clause, position)
+                if leftover is not None:
+                    rest = clause[leftover.end():].strip()
+                    if (not rest or not rest.startswith("`")
+                            or TRAILING_CONNECTOR_AGAIN_PATTERN.match(rest) is not None):
+                        values.append(None)
     return values
 
 
@@ -1501,7 +1643,11 @@ def _batch_metadata_problems(case_dir, rows, listed):
                 rel = value[len("sample:"):] if value.startswith("sample:") else ""
                 declared_sources = SOURCE_DECLARATION_PATTERN.findall(member_notes_text)
                 if declared_sources:
-                    for got in declared_sources:
+                    # An explicit declaration is authoritative: validate every one and
+                    # never let a later unrelated mention of the expected path rescue a
+                    # wrong, malformed or empty declared value.
+                    for rest in declared_sources:
+                        got = _parse_source_declaration(rest)
                         if got != rel:
                             problems.append("member " + member + " notes.md declares source `"
                                             + got + "` but manifest.tsv input is `"
@@ -1633,13 +1779,14 @@ def _batch_metadata_problems(case_dir, rows, listed):
     # a digest claim that names no members inherits ONLY the PXL group declared on this line
     # or the most recent PXL claim, never the union of every PXL group in the section.
     lines = _logical_lines(section) if section else []
+    units = [unit for line in lines for unit in _claim_units(line)]
     last_pxl_group = []
     validated_digest_groups = set()
-    for line in lines:
-        identity = BYTE_IDENTITY_PATTERN.search(line) is not None
-        if identity and "expected.pxl" in line:
+    for unit in units:
+        identity = BYTE_IDENTITY_PATTERN.search(unit) is not None
+        if identity and "expected.pxl" in unit:
             names = []
-            for match in MEMBER_PXL_PATTERN.finditer(line):
+            for match in MEMBER_PXL_PATTERN.finditer(unit):
                 if match.group(1) not in names:
                     names.append(match.group(1))
             if len(names) < 2:
@@ -1667,10 +1814,10 @@ def _batch_metadata_problems(case_dir, rows, listed):
                     problems.append("## aggregate claims expected.pxl files are byte-identical but "
                                     + ", ".join(names) + " differ byte for byte")
             last_pxl_group = names
-        if not (identity and "expected.pixels.sha256" in line):
+        if not (identity and "expected.pixels.sha256" in unit):
             continue
         explicit = []
-        for match in MEMBER_DIGEST_PATTERN.finditer(line):
+        for match in MEMBER_DIGEST_PATTERN.finditer(unit):
             if match.group(1) not in explicit:
                 explicit.append(match.group(1))
         group = explicit if explicit else list(last_pxl_group)
@@ -1684,6 +1831,10 @@ def _batch_metadata_problems(case_dir, rows, listed):
             elif member not in positive_members:
                 problems.append("## aggregate byte-identical expected.pixels.sha256 group"
                                 " lists " + member + " which is not a positive member")
+            elif member not in digest_payloads:
+                problems.append("## aggregate byte-identical expected.pixels.sha256 group"
+                                " member " + member + " has no readable"
+                                " expected.pixels.sha256")
             continue
         if len(group) < 2:
             problems.append("## aggregate claims expected.pixels.sha256 files are"
@@ -2144,12 +2295,13 @@ def main():
     probe = str(Path(args.binary).with_name("png_probe.exe" if os.name == "nt" else "png_probe"))
     report = Report()
     runnable = list(selected)
-    if "v1" in suites:
-        # The v1 index is validated suite-wide, independent of which case directories were
-        # discovered and regardless of --only: a broken index must not pass because the
-        # cases it would have indexed are missing or filtered out.
-        for problem in index_global_problems("v1"):
-            report.fail("v1/CASES.tsv", problem)
+    for suite in suites:
+        # Each suite index is validated suite-wide, independent of which case directories
+        # were discovered and regardless of --only: a broken index must not pass because
+        # the cases it would have indexed are missing or filtered out.
+        label = "v1/CASES.tsv" if suite == "v1" else "CASES.tsv"
+        for problem in index_global_problems(suite):
+            report.fail(label, problem)
 
     # 输出目录不用 tempfile：Windows 上 mkdtemp 建出的目录带**受保护**的 DACL（不继承父目录），
     # 子进程写它就 EACCES——本仓库在 Windows 上实测过，CLI 会报 CLI003 而不是跑出结果。
@@ -2166,10 +2318,8 @@ def main():
             name = suite + "/" + case_dir.name
             try:
                 if mode == "missing":
-                    base = CONF / "cases" if suite == "base" else CONF / "v1" / "cases"
-                    try:
-                        rel = Path(case_dir).resolve().relative_to(base.resolve()).as_posix()
-                    except ValueError:
+                    _entry_suite, rel = _lexical_suite_relative(case_dir)
+                    if rel is None:
                         rel = Path(case_dir).name
                     local.fail(name, "indexed case directory not found: " + suite + "/" + rel)
                     return local
