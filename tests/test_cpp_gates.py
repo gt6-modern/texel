@@ -174,7 +174,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
     def test_batch_member_missing_oracle_is_failure(self):
         corpus = self.make_corpus()
         batch = self.make_batch("batch-no-oracle", ["alpha"])
-        (batch / "members" / "alpha" / "entry.pxl").write_text("{}", encoding="utf-8")
+        (batch / "members" / "alpha" / "expected.pxl").write_text("{}", encoding="utf-8")
         code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
         self.assertEqual(1, code)
         self.assertIn("expected.pixels.sha256", out)
@@ -183,7 +183,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         corpus = self.make_corpus()
         batch = self.make_batch("batch-named-target", ["alpha"])
         member = batch / "members" / "alpha"
-        (member / "entry.pxl").write_text("{}", encoding="utf-8")
+        (member / "expected.pxl").write_text("{}", encoding="utf-8")
         (member / "bindings.json").write_text(
             '{"targets": [{"name": "overlay", "bindings": {}}]}', encoding="utf-8")
         (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
@@ -550,6 +550,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         case = corpus / "v1" / "cases" / "bindings-flat"
         case.mkdir(parents=True)
         (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "notes.md").write_text("notes\n", encoding="utf-8")
         (case / "bindings.json").write_text('{"base_color": "B87333FF"}', encoding="utf-8")
         # form=bindings may carry only named target oracles: a default expected.pixels.sha256
         # is itself a shape violation and would fail before targets_of reports the flat object.
@@ -609,6 +610,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         case = corpus / "v1" / "cases" / "bindings-err"
         case.mkdir(parents=True)
         (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "notes.md").write_text("notes\n", encoding="utf-8")
         (case / "expected.error").write_text("PXL012\n", encoding="utf-8")
         (case / "bindings.json").write_text(json.dumps({"targets": [
             {"name": "copper", "bindings": {}},
@@ -633,6 +635,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         case.mkdir(parents=True)
         rgba = bytes(4 * 4 * 4)
         (case / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        (case / "notes.md").write_text("notes\n", encoding="utf-8")
         (case / "expected.error").write_text("PXL012\n", encoding="utf-8")
         digest = hashlib.sha256(rgba).hexdigest()
         for target in ("copper", "iron"):
@@ -1009,16 +1012,20 @@ class ConformanceGateGuardTest(unittest.TestCase):
         case = corpus / "v1" / "cases" / "bad-binding-value"
         case.mkdir(parents=True)
         (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "notes.md").write_text("notes\n", encoding="utf-8")
         (case / "bindings.json").write_text(json.dumps({"targets": [
             {"name": "a", "bindings": {"x": []}}]}), encoding="utf-8")
         (case / "expected.a.pixels.sha256").write_text("0" * 64, encoding="utf-8")
         old = self.conformance.CONF
         try:
             self.conformance.CONF = corpus
-            targets = self.conformance.targets_of(case)
-            self.assertEqual([("a", {"x": []})], targets)
+            # Round-16 finding 9: targets_of validates convertibility itself, so an
+            # unsupported binding value is rejected before the case is ever compiled.
+            with self.assertRaises(ValueError) as caught:
+                self.conformance.targets_of(case)
+            self.assertIn("unsupported binding value", str(caught.exception))
             with self.assertRaises(ValueError):
-                self.conformance.bind_args(targets[0][1])
+                self.conformance.bind_args({"x": []})
         finally:
             self.conformance.CONF = old
         code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
@@ -1281,7 +1288,7 @@ class DeterminismGateGuardTest(unittest.TestCase):
                 "stub", "v1", bad_value, "compile", self.tmp / "work")
             self.assertEqual((0, False), (compared, was_skipped))
             self.assertEqual(1, len(failures), failures)
-            self.assertEqual("v1/bad-value#a", failures[0][0])
+            self.assertEqual("v1/bad-value", failures[0][0])
             self.assertIn("invalid bindings", failures[0][1])
             self.assertIn("unsupported binding value", failures[0][1])
             self.assertEqual([], calls)
@@ -1408,7 +1415,7 @@ class DeterminismOnlyFilterTest(unittest.TestCase):
         batch = self.tmp / "cases" / "batch-parent"
         member = batch / "members" / "alpha"
         member.mkdir(parents=True)
-        (member / "entry.pxl").write_text("{}", encoding="utf-8")
+        (member / "expected.pxl").write_text("{}", encoding="utf-8")
         (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
         (batch / "manifest.tsv").write_text("member\tinput\tencoding\tcolors\nalpha\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n",
                                              encoding="utf-8")
@@ -1476,7 +1483,7 @@ class DifferentialOnlyFilterTest(unittest.TestCase):
         batch = self.tmp / "cases" / "batch-parent"
         member = batch / "members" / "alpha"
         member.mkdir(parents=True)
-        (member / "entry.pxl").write_text("{}", encoding="utf-8")
+        (member / "expected.pxl").write_text("{}", encoding="utf-8")
         (batch / "manifest.tsv").write_text("member\tinput\tencoding\tcolors\nalpha\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n",
                                              encoding="utf-8")
         self.corpus.CONF = self.tmp
@@ -1501,7 +1508,7 @@ class DifferentialOnlyFilterTest(unittest.TestCase):
         (self.tmp / "v1" / "cases").mkdir(parents=True)
         case = self.tmp / "cases" / "diff-case"
         case.mkdir(parents=True)
-        (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        (case / "expected.pxl").write_text("{}", encoding="utf-8")
         self.corpus.CONF = self.tmp
         calls = []
         png = minimal_png(1, 1, bytes([0, 0, 0, 0]))
@@ -1653,7 +1660,7 @@ class DifferentialOnlyFilterTest(unittest.TestCase):
         self.assertEqual(1, code, out.getvalue())
         self.assertIn("MISMATCH v1/aaa-bad-json", out.getvalue())
         self.assertIn("bindings.json is not an object", out.getvalue())
-        self.assertIn("MISMATCH v1/aab-bad-value#a", out.getvalue())
+        self.assertIn("MISMATCH v1/aab-bad-value", out.getvalue())
         self.assertIn("unsupported binding value", out.getvalue())
         self.assertIn("compared 1, mismatches 2", out.getvalue())
         self.assertEqual(2, len(calls), calls)
@@ -1739,6 +1746,7 @@ class RoundTwelveConformanceTest(unittest.TestCase):
         case = self.tmp / "v1" / "cases" / name
         case.mkdir(parents=True, exist_ok=True)
         (case / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        (case / "notes.md").write_text("notes\n", encoding="utf-8")
         (case / "expected.pixels.sha256").write_text(
             hashlib.sha256(rgba).hexdigest(), encoding="utf-8")
         return case
@@ -1762,7 +1770,7 @@ class RoundTwelveConformanceTest(unittest.TestCase):
         batch = self.tmp / "cases" / "batch-gone"
         member = batch / "members" / "alpha"
         member.mkdir(parents=True)
-        (member / "entry.pxl").write_text("{}", encoding="utf-8")
+        (member / "expected.pxl").write_text("{}", encoding="utf-8")
         (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
         old = self.conformance.CONF
         try:
@@ -1861,6 +1869,7 @@ class RoundTwelveConformanceTest(unittest.TestCase):
         case.mkdir(parents=True)
         rgba = bytes(4 * 4 * 4)
         digest = hashlib.sha256(rgba).hexdigest()
+        (case / "notes.md").write_text("notes\n", encoding="utf-8")
         (case / "bindings.json").write_text(json.dumps({"targets": [
             {"name": "copper", "bindings": {}},
             {"name": "iron", "bindings": {}}]}), encoding="utf-8")
@@ -2014,7 +2023,10 @@ class RoundTwelveDeterminismTest(unittest.TestCase):
         self.assertIn("targets 1, skipped 1, nondeterministic 0", out)
         self.assertEqual(2, len(calls), calls)
 
-    def test_invalid_target_keeps_earlier_and_later_targets(self):
+    def test_invalid_binding_value_fails_whole_case_before_compare(self):
+        # Round-16 finding 9: targets_of now validates binding convertibility, so one
+        # unsupported value invalidates the whole carrier up front (case-level failure,
+        # no target compiled).
         self.make_corpus()
         case = self.tmp / "v1" / "cases" / "three-targets"
         case.mkdir(parents=True)
@@ -2029,19 +2041,17 @@ class RoundTwelveDeterminismTest(unittest.TestCase):
         self.stub_png_run(minimal_png(4, 4, bytes(4 * 4 * 4)), calls)
         compared, was_skipped, failures = self.determinism.check_case(
             "stub", "v1", case, "compile", work)
-        self.assertEqual(2, compared)
+        self.assertEqual(0, compared)
         self.assertFalse(was_skipped)
         self.assertEqual(1, len(failures), failures)
-        self.assertEqual("v1/three-targets#b-bad", failures[0][0])
+        self.assertEqual("v1/three-targets", failures[0][0])
         self.assertIn("invalid bindings", failures[0][1])
         self.assertIn("unsupported binding value", failures[0][1])
-        bound = [args[args.index("--bind") + 1] for args in calls]
-        self.assertEqual(["t=one", "t=one", "t=three", "t=three"], bound,
-                         "targets 1 and 3 alone must be run")
+        self.assertEqual([], calls, "an invalid carrier must be rejected before any run")
         code, out = self.run_main()
         self.assertEqual(1, code, out)
-        self.assertIn("targets 2, skipped 0, nondeterministic 1", out)
-        self.assertIn("v1/three-targets#b-bad", out)
+        self.assertIn("targets 0, skipped 0, nondeterministic 1", out)
+        self.assertIn("v1/three-targets", out)
 
     def test_nul_binding_is_reported_and_later_case_compared(self):
         self.make_corpus()
@@ -2189,8 +2199,8 @@ class RoundThirteenConformanceTest(unittest.TestCase):
         target.write_text(header + "\n" + "".join(row + "\n" for row in rows),
                           encoding="utf-8")
 
-    def v1_row(self, name, form, expected="-", notes="-"):
-        return "\t".join([name, form, "-", expected, notes, "-"])
+    def v1_row(self, name, form, expected="-", notes="-", defect="-"):
+        return "\t".join([name, form, defect, expected, notes, "-"])
 
     def write_case(self, suite, name, files):
         base = (self.tmp / "cases" if suite == "base"
@@ -2309,23 +2319,29 @@ class RoundThirteenConformanceTest(unittest.TestCase):
         self.make_corpus()
         self.write_index("v1", self.V1_HEADER, [
             self.v1_row("single-extra", "single", "entry.pxl,pixels"),
-            self.v1_row("neg-missing", "negative", "entry.pxl,error"),
+            self.v1_row("neg-missing", "negative", "entry.pxl,error",
+                        defect="structure"),
             self.v1_row("graph-nodeps", "graph", "entry.pxl,pixels,dependencies"),
             self.v1_row("single-gone", "single", "entry.pxl,pixels"),
             self.v1_row("single-detail", "single", "entry.pxl,pixels"),
         ])
         self.write_case("v1", "single-extra", {
             "entry.pxl": "{}",
+            "notes.md": "notes\n",
             "expected.pixels.sha256": "0" * 64,
             "expected.error": "PXL012\n",
         })
-        self.write_case("v1", "neg-missing", {"entry.pxl": "{}"})
+        self.write_case("v1", "neg-missing", {
+            "entry.pxl": "{}", "notes.md": "notes\n",
+        })
         self.write_case("v1", "graph-nodeps", {
-            "entry.pxl": "{}", "expected.pixels.sha256": "0" * 64,
+            "entry.pxl": "{}", "notes.md": "notes\n",
+            "expected.pixels.sha256": "0" * 64,
         })
         self.write_case("v1", "single-gone", {"notes.md": "gone\n"})
         self.write_case("v1", "single-detail", {
             "entry.pxl": "{}",
+            "notes.md": "notes\n",
             "expected.pixels.sha256": "0" * 64,
             "expected.error_detail": "bad\n",
         })
@@ -2361,26 +2377,30 @@ class RoundThirteenConformanceTest(unittest.TestCase):
         self.write_index("v1", self.V1_HEADER, [
             self.v1_row("single-ok", "single", "entry.pxl,pixels"),
             self.v1_row("graph-ok", "graph", "entry.pxl,pixels,dependencies"),
-            self.v1_row("neg-ok", "negative", "entry.pxl,error"),
+            self.v1_row("neg-ok", "negative", "entry.pxl,error", defect="structure"),
             self.v1_row("bind-ok", "bindings", "entry.pxl"),
         ])
         dep_text = "entry\tpxl\tentry.pxl\t" + "0" * 64 + "\n"
         files_by_case = {
             "single-ok": {
                 "entry.pxl": '{"width": 4, "height": 4}',
+                "notes.md": "notes\n",
                 "expected.pixels.sha256": digest,
             },
             "graph-ok": {
                 "entry.pxl": '{"width": 4, "height": 4}',
+                "notes.md": "notes\n",
                 "expected.pixels.sha256": digest,
                 "expected.dependencies.tsv": dep_text,
             },
             "neg-ok": {
                 "entry.pxl": '{"width": 4, "height": 4}',
+                "notes.md": "notes\n",
                 "expected.error": "PXL006\n",
             },
             "bind-ok": {
                 "entry.pxl": '{"width": 4, "height": 4}',
+                "notes.md": "notes\n",
                 "bindings.json": json.dumps({"targets": [
                     {"name": "copper", "bindings": {}},
                     {"name": "iron", "bindings": {}}]}),
@@ -2430,6 +2450,7 @@ class RoundThirteenConformanceTest(unittest.TestCase):
         })
         self.write_case("v1", "zz-valid", {
             "entry.pxl": '{"width": 4, "height": 4}',
+            "notes.md": "notes\n",
             "expected.pixels.sha256": digest,
         })
         self.assertEqual("pending", self.conformance.classify(pending_one))
@@ -2466,7 +2487,7 @@ class RoundThirteenConformanceTest(unittest.TestCase):
             encoding="utf-8")
         alpha = batch / "members" / "alpha"
         alpha.mkdir(parents=True)
-        (alpha / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
+        (alpha / "expected.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
         (alpha / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
         (alpha / "manifest.tsv").write_text(
             "member\tinput\tencoding\tcolors\ninner\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n",
@@ -2512,7 +2533,9 @@ class RoundThirteenConformanceTest(unittest.TestCase):
         self.assertNotIn("metadata checks passed", out)
         self.assertEqual(1, len(calls))
 
-    def test_v1_graph_member_asset_declared_in_dependencies_is_allowed(self):
+    def test_v1_graph_member_asset_declared_in_pxl_document_is_allowed(self):
+        # Round-16 finding 3: members/ is legitimate only when a PXL document declares an
+        # asset under it (Extension §13.3.1 resolves asset paths per declaring document).
         self.make_corpus()
         rgba = bytes(4 * 4 * 4)
         digest = hashlib.sha256(rgba).hexdigest()
@@ -2522,8 +2545,11 @@ class RoundThirteenConformanceTest(unittest.TestCase):
         ])
         deps_with = ("entry\tpxl\tentry.pxl\t" + "0" * 64 + "\n"
                      + "dependency\tpxl\tmembers/blade.pxl\t" + "1" * 64 + "\n")
+        entry_with = ('{"width": 4, "height": 4,'
+                      ' "assets": {"blade": {"kind": "pxl", "path": "members/blade.pxl"}}}')
         case = self.write_case("v1", "graph-members", {
-            "entry.pxl": '{"width": 4, "height": 4}',
+            "entry.pxl": entry_with,
+            "notes.md": "notes\n",
             "expected.pixels.sha256": digest,
             "expected.dependencies.tsv": deps_with,
             "members/blade.pxl": "{}",
@@ -2544,8 +2570,9 @@ class RoundThirteenConformanceTest(unittest.TestCase):
         self.assertEqual(0, code, out)
         self.assertIn("passed 1, skipped 0, failed 0", out)
         self.assertEqual(1, len(calls))
-        # Without a dependency whose logical path is under members/, the stray members/
-        # directory is rejected again.
+        # A members/ mention that exists only in expected.dependencies.tsv (or nowhere) is
+        # not a declaration: the stray members/ directory is rejected again.
+        (case / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
         (case / "expected.dependencies.tsv").write_text(
             "entry\tpxl\tentry.pxl\t" + "0" * 64 + "\n", encoding="utf-8")
         problems = self.conformance.indexed_shape_problems("v1", case)
@@ -2621,6 +2648,7 @@ class RoundThirteenConformanceTest(unittest.TestCase):
         ])
         self.write_case("v1", "bad-out", {
             "entry.pxl": '{"width": 4, "height": 4}',
+            "notes.md": "notes\n",
             "expected.pixels.sha256": digest,
         })
 
@@ -2741,6 +2769,7 @@ class RoundFourteenConformanceTest(unittest.TestCase):
         ])
         asset_case = self.write_case("v1", "v1-input-asset", {
             "entry.pxl": '{"width": 4, "height": 4}',
+            "notes.md": "notes\n",
             "input.png": minimal_png(16, 16, bytes(16 * 16 * 4)),
             "expected.pixels.sha256": digest,
             "expected.dependencies.tsv": deps_text,
@@ -2811,6 +2840,7 @@ class RoundFourteenConformanceTest(unittest.TestCase):
         self.write_index("v1", "case\tform", ["abbrev\tsingle"])
         self.write_case("v1", "abbrev", {
             "entry.pxl": '{"width": 4, "height": 4}',
+            "notes.md": "notes\n",
             "expected.pixels.sha256": digest,
         })
         calls[:] = []
@@ -2867,6 +2897,7 @@ class RoundFourteenConformanceTest(unittest.TestCase):
         })
         self.write_case("v1", "zz-valid", {
             "entry.pxl": '{"width": 4, "height": 4}',
+            "notes.md": "notes\n",
             "expected.pixels.sha256": digest,
         })
         self.assertEqual("pending", self.conformance.classify(pending))
@@ -2888,17 +2919,19 @@ class RoundFourteenConformanceTest(unittest.TestCase):
     def test_v1_negative_members_asset_allowed_but_single_stray_members_fails(self):
         self.make_corpus()
         self.write_index("v1", self.V1_HEADER, [
-            "neg-members\tnegative\t-\tentry.pxl,error\t-",
+            "neg-members\tnegative\tpng\tentry.pxl,error\t-",
             "single-stray\tsingle\t-\tentry.pxl,pixels\t-",
         ])
         neg = self.write_case("v1", "neg-members", {
             "entry.pxl": '{"assets":{"bad":{"kind":"png","path":"members/bad.png"}}}',
+            "notes.md": "notes\n",
             "expected.error": "PXL006\n",
             "members/bad.png": b"not a png",
         })
         self.assertEqual([], self.conformance.indexed_shape_problems("v1", neg))
         single = self.write_case("v1", "single-stray", {
             "entry.pxl": '{"width": 4, "height": 4}',
+            "notes.md": "notes\n",
             "expected.pixels.sha256": "0" * 64,
             "members/bad.png": b"not a png",
         })
@@ -2977,28 +3010,32 @@ class RoundFourteenConformanceTest(unittest.TestCase):
         self.assertIn("input must be sample:<path relative to samples/>", out)
         self.assertIn("FAIL base/batch-prov: invalid batch manifest:", out)
         self.assertIn("input sample path is not registered in samples/MANIFEST.tsv", out)
-        self.assertIn("FAIL base/batch-notes: invalid batch manifest:", out)
-        self.assertIn("does not agree with members/alpha/notes.md", out)
+        self.assertIn("FAIL base/batch-notes:", out)
+        self.assertIn("member alpha notes.md must declare source `"
+                      "item/material_family/copper/chain_overlay.png`", out)
         self.assertNotIn("metadata checks passed", out)
 
     def test_negative_oracle_format_gaps_fail(self):
         self.make_corpus()
         self.write_index("v1", self.V1_HEADER, [
-            "bad-error\tnegative\t-\tentry.pxl,error\t-",
-            "bad-detail\tnegative\t-\tentry.pxl,error\t-",
-            "bad-deps\tnegative\t-\tentry.pxl,error,dependencies\t-",
+            "bad-error\tnegative\tstructure\tentry.pxl,error\t-",
+            "bad-detail\tnegative\tstructure\tentry.pxl,error\t-",
+            "bad-deps\tnegative\tstructure\tentry.pxl,error,dependencies\t-",
         ])
         self.write_case("v1", "bad-error", {
             "entry.pxl": "{}",
+            "notes.md": "notes\n",
             "expected.error": "PXL006\nPXL012\n",
         })
         self.write_case("v1", "bad-detail", {
             "entry.pxl": "{}",
+            "notes.md": "notes\n",
             "expected.error": "PXL006\n",
             "expected.error_detail": "  \n\n",
         })
         self.write_case("v1", "bad-deps", {
             "entry.pxl": "{}",
+            "notes.md": "notes\n",
             "expected.error": "PXL006\n",
             "expected.dependencies.tsv": "not a dependency manifest\n",
         })
@@ -3299,6 +3336,7 @@ class RoundFifteenConformanceTest(unittest.TestCase):
                 + "dependency\tpng\tinput.png\t" + "1" * 64 + "\n")
         case = self.write_case("v1", "graph-input", {
             "entry.pxl": entry,
+            "notes.md": "notes\n",
             "input.png": minimal_png(4, 4, bytes([10, 20, 30, 255]) * 16),
             "expected.pixels.sha256": digest,
             "expected.dependencies.tsv": deps,
@@ -3340,6 +3378,7 @@ class RoundFifteenConformanceTest(unittest.TestCase):
                 + "dependency\tpng\tinput.png\t" + "1" * 64 + "\n")
         self.write_case("v1", "single-corrupt-asset", {
             "entry.pxl": entry,
+            "notes.md": "notes\n",
             "input.png": bytes(corrupt),
             "expected.pixels.sha256": digest,
             "expected.dependencies.tsv": deps,
@@ -3386,7 +3425,8 @@ class RoundFifteenConformanceTest(unittest.TestCase):
         pxl = '{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char","palette":["00000000"]}'
         batch = self.write_case("base", name, {
             "notes.md": ("## aggregate\n\n- `manifest.tsv` 行数 = 成员目录数 = **2**;\n"
-                         "- `expected.pxl` 逐字节相同\n"),
+                         "- `members/alpha/expected.pxl` 与 `members/beta/expected.pxl`"
+                         " 必须逐字节相同\n"),
             "manifest.tsv": ("member\tinput\tencoding\tcolors\n"
                              "alpha\t" + self.SAMPLE + "\tchar\t1\n"
                              "beta\t" + self.SAMPLE + "\tchar\t1\n"),
@@ -3497,7 +3537,7 @@ class RoundFifteenConformanceTest(unittest.TestCase):
     def test_differential_only_filters_missing_dirs_before_reporting(self):
         differential = load("differential")
         (self.tmp / "cases" / "control").mkdir(parents=True)
-        (self.tmp / "cases" / "control" / "entry.pxl").write_text("{}", encoding="utf-8")
+        (self.tmp / "cases" / "control" / "expected.pxl").write_text("{}", encoding="utf-8")
         (self.tmp / "CASES.tsv").write_text(
             "case\tform\ncontrol\tsingle\nbgone\tsingle\n", encoding="utf-8")
         (self.tmp / "v1" / "CASES.tsv").write_text(
@@ -3553,12 +3593,14 @@ class RoundFifteenConformanceTest(unittest.TestCase):
         rows = []
         for index, spelling in enumerate(spellings):
             name = "neg-asset-" + str(index)
-            rows.append(self.v1_row(name, "negative", "entry.pxl,error"))
+            rows.append(self.v1_row(name, "negative", "entry.pxl,error",
+                                    defect="png"))
             entry = ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
                      '"palette":["00000000"],"assets":{"bad":{"kind":"png","path":"'
                      + spelling + '"}},"layers":[]}')
             case = self.write_case("v1", name, {
                 "entry.pxl": entry,
+                "notes.md": "notes\n",
                 "expected.error": "PXL006\n",
                 "members/bad.png": b"not a png",
             })
@@ -3589,6 +3631,7 @@ class RoundFifteenConformanceTest(unittest.TestCase):
                  '"layers":[]}')
         case = self.write_case("v1", "bind-members-ok", {
             "entry.pxl": entry,
+            "notes.md": "notes\n",
             "bindings.json": json.dumps({"targets": [
                 {"name": "copper", "bindings": {}},
                 {"name": "iron", "bindings": {}}]}),
@@ -3705,6 +3748,7 @@ class RoundFifteenConformanceTest(unittest.TestCase):
         digest = hashlib.sha256(rgba).hexdigest()
         self.write_case("v1", "zz-valid", {
             "entry.pxl": '{"width": 4, "height": 4}',
+            "notes.md": "notes\n",
             "expected.pixels.sha256": digest,
         })
         calls, _digest, _png = self.install_compile_run(rgba=rgba)
@@ -3717,6 +3761,694 @@ class RoundFifteenConformanceTest(unittest.TestCase):
         self.assertIn("SKIP v1/pending-ok: pending case (not counted as pass)", out)
         self.assertIn("passed 1, skipped 1, failed 5", out)
         self.assertEqual(1, len(calls), calls)
+
+
+class RoundSixteenConformanceTest(unittest.TestCase):
+    """Round-16 findings: document selection is suite-aware (never a stray base entry.pxl),
+    dedupe identity covers only the listed group, members/ and manifest.tsv declarations are
+    read from every PXL document, base negatives enforce side/code before any skip, aggregate
+    counts are heading/strict/wrap-aware, v1 metadata (duplicate rows, defect, notes.md) is
+    enforced, bindings carriers are validated up front, and pixel digests are strictly one
+    lowercase hex line."""
+
+    V1_HEADER = "case\tform\tdefect\texpected\tnotes\tcovers"
+    BASE_HEADER = "case\tsource\tform\tsize\tcolors\tencoding\tcovers\tinput"
+    SAMPLE = "sample:item/material_family/copper/chain_overlay.png"
+    SAMPLE_REL = "item/material_family/copper/chain_overlay.png"
+    PXL = ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
+           '"palette":["00000000"]}')
+
+    def setUp(self):
+        self.conformance = load("conformance")
+        shutil.rmtree(str(WORK), ignore_errors=True)
+        self.tmp = WORK / "round16" / str(os.getpid())
+        (self.tmp / "cases").mkdir(parents=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True)
+        self.conformance.CONF = self.tmp
+
+    def tearDown(self):
+        shutil.rmtree(str(self.tmp), ignore_errors=True)
+        shutil.rmtree(str(WORK), ignore_errors=True)
+
+    def write_index(self, suite, header, rows):
+        target = (self.tmp / "CASES.tsv" if suite == "base"
+                  else self.tmp / "v1" / "CASES.tsv")
+        target.write_text(header + "\n" + "".join(row + "\n" for row in rows),
+                          encoding="utf-8")
+
+    def write_case(self, suite, name, files):
+        base = (self.tmp / "cases" if suite == "base"
+                else self.tmp / "v1" / "cases") / name
+        base.mkdir(parents=True, exist_ok=True)
+        for fname, data in files.items():
+            path = base / fname
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(data, bytes):
+                path.write_bytes(data)
+            else:
+                path.write_text(data, encoding="utf-8")
+        return base
+
+    def v1_row(self, name, form, expected="-", notes="-", defect="-", covers="-"):
+        return "\t".join([name, form, defect, expected, notes, covers])
+
+    def run_main(self, *extra):
+        argv = sys.argv
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            sys.argv = ["conformance.py", "--conformance-dir", str(self.tmp),
+                        "--work-dir", str(self.tmp / "work")] + list(extra)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = self.conformance.main()
+        finally:
+            sys.argv = argv
+        return code, out.getvalue(), err.getvalue()
+
+    def install_compile_run(self, width=4, height=4, rgba=None):
+        rgba = bytes(width * height * 4) if rgba is None else rgba
+        digest = hashlib.sha256(rgba).hexdigest()
+        png = minimal_png(width, height, rgba)
+        calls = []
+
+        def fake(binary, argv, workdir):
+            calls.append(list(argv))
+            if argv and argv[0] == "decode":
+                return 0, str(width) + " " + str(height) + "\n" + digest + "\n", ""
+            if argv and argv[0] == "compile":
+                Path(argv[argv.index("-o") + 1]).write_bytes(png)
+                if "--deps" in argv:
+                    deps_src = Path(workdir) / "expected.dependencies.tsv"
+                    if deps_src.is_file():
+                        Path(argv[argv.index("--deps") + 1]).write_bytes(
+                            deps_src.read_bytes())
+                return 0, "", ""
+            return 0, "", ""
+
+        self.conformance.run = fake
+        return calls, digest, png
+
+    def write_batch(self, name, notes, members):
+        lines = ["member\tinput\tencoding\tcolors"]
+        for member, spec in members.items():
+            lines.append(member + "\t" + self.SAMPLE + "\t"
+                         + spec.get("encoding", "char") + "\t" + spec.get("colors", "1"))
+        files = {"notes.md": notes, "manifest.tsv": "\n".join(lines) + "\n"}
+        batch = self.write_case("base", name, files)
+        rgba = bytes(4 * 4 * 4)
+        for member, spec in members.items():
+            directory = batch / "members" / member
+            directory.mkdir(parents=True, exist_ok=True)
+            if spec.get("defect"):
+                (directory / "input.png").write_bytes(
+                    minimal_png(4, 4, rgba))
+                (directory / "expected.error").write_text("PXL006\n", encoding="utf-8")
+            else:
+                (directory / "expected.pxl").write_bytes(spec.get("pxl", self.PXL.encode("utf-8")))
+                (directory / "input.png").write_bytes(minimal_png(4, 4, rgba))
+                digest = spec.get("digest", hashlib.sha256(rgba).hexdigest() + "\n")
+                (directory / "expected.pixels.sha256").write_bytes(digest.encode("utf-8"))
+            (directory / "notes.md").write_text(
+                spec.get("notes", "- 来源:`" + self.SAMPLE_REL + "`\n"), encoding="utf-8")
+        self.write_index("base", "case\tform", [name + "\tbatch"])
+        return batch
+
+    def batch_rows(self, batch):
+        lines = (batch / "manifest.tsv").read_text(encoding="utf-8").splitlines()
+        header = lines[0].split("\t")
+        return [dict(zip(header, line.split("\t"))) for line in lines[1:] if line]
+
+    def batch_problems(self, batch):
+        rows = self.batch_rows(batch)
+        return self.conformance._batch_metadata_problems(
+            batch, rows, [row["member"] for row in rows])
+
+    # 1. Indexed base document selection ignores a stray entry.pxl.
+    def test_base_documents_ignore_stray_entry_pxl(self):
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        png = minimal_png(4, 4, rgba)
+        self.write_index("base", self.BASE_HEADER, [
+            "syn-rt\tsynthetic\tsingle\t4x4\t1\tchar\tcovers\tcommitted",
+            "syn-render\tsynthetic\tsingle\t4x4\t1\tchar\tcovers\tcommitted",
+            "negative/neg-render\tsynthetic\tsingle\t4x4\t1\tchar\tPXL001(渲染侧): bad\tcommitted",
+        ])
+        round_trip = self.write_case("base", "syn-rt", {
+            "expected.pxl": self.PXL,
+            "input.png": png,
+            "expected.pixels.sha256": digest,
+            "notes.md": "round-trip\n",
+            "entry.pxl": '{"width":1,"height":1}',
+        })
+        render = self.write_case("base", "syn-render", {
+            "input.pxl": self.PXL,
+            "expected.pixels.sha256": digest,
+            "notes.md": "render-only\n",
+            "entry.pxl": '{"width":1,"height":1}',
+        })
+        negative = self.write_case("base", "negative/neg-render", {
+            "input.pxl": "not PXL",
+            "expected.error": "PXL001\n",
+            "notes.md": "render negative\n",
+            "entry.pxl": '{"width":1,"height":1}',
+        })
+        self.assertEqual("expected.pxl", self.conformance.document_of(round_trip))
+        self.assertEqual("input.pxl", self.conformance.document_of(render))
+        self.assertEqual("input.pxl", self.conformance.document_of(negative))
+        self.assertEqual((4, 4), self.conformance._size_from_document(render))
+        self.assertEqual("compile", self.conformance.classify(render))
+        self.assertEqual("negative", self.conformance.classify(negative))
+        seen = []
+
+        def fake(binary, argv, workdir):
+            seen.append((Path(workdir).name, list(argv)))
+            if argv and argv[0] == "decode":
+                return 0, "4 4\n" + digest + "\n", ""
+            if "neg-render" in Path(workdir).name:
+                return 3, "", "PXL001: not PXL\n"
+            if argv and argv[0] == "compile":
+                Path(argv[argv.index("-o") + 1]).write_bytes(png)
+            return 0, "", ""
+
+        self.conformance.run = fake
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(0, code, out)
+        self.assertIn("passed 3, skipped 0, failed 0", out)
+        documents = {argv[1] for _wd, argv in seen if argv and argv[0] != "decode"}
+        self.assertEqual({"expected.pxl", "input.pxl"}, documents)
+        for _wd, argv in seen:
+            self.assertNotEqual("entry.pxl", argv[1], argv)
+        png_neg = self.write_case("base", "negative/neg-png", {
+            "input.png": png, "expected.error": "PXL006\n", "notes.md": "png\n"})
+        overflow_neg = self.write_case("base", "negative/neg-overflow", {
+            "input.png": png, "expected.error": "PXL005\n", "notes.md": "overflow\n"})
+        self.assertIsNone(self.conformance.document_of(png_neg))
+        self.assertEqual("png", self.conformance.classify(png_neg))
+        self.assertIsNone(self.conformance.document_of(overflow_neg))
+        self.assertEqual("importer", self.conformance.classify(overflow_neg))
+
+    # 2. Dedupe identity is limited to the listed group; contradictory notes fail.
+    def test_batch_dedupe_identity_applies_only_to_the_listed_group(self):
+        base_hex = hashlib.sha256(bytes(4 * 4 * 4)).hexdigest()
+        shared = self.PXL.encode("utf-8")
+        notes = ("## aggregate\n\n- `manifest.tsv` 行数 = 成员目录数 = **3**;\n"
+                 "- `members/alpha/expected.pxl` 与 `members/gamma/expected.pxl` 必须逐字节相同\n")
+        batch = self.write_batch("batch-dedupe", notes, {
+            "alpha": {"pxl": shared, "digest": base_hex + "\n"},
+            "beta": {"pxl": shared + b"\n", "digest": base_hex + "\n"},
+            "gamma": {"pxl": shared, "digest": base_hex + "\n"},
+        })
+        self.assertEqual([], self.batch_problems(batch))
+        self.install_compile_run()
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(0, code, out)
+        self.assertIn("metadata checks passed 1", out)
+        # Listed group now contains beta (differs by one trailing newline) while the
+        # unrelated gamma still equals alpha: the listed-group claim must fail.
+        (batch / "notes.md").write_text(
+            "## aggregate\n\n- `manifest.tsv` 行数 = 成员目录数 = **3**;\n"
+            "- `members/alpha/expected.pxl` 与 `members/beta/expected.pxl` 必须逐字节相同\n",
+            encoding="utf-8")
+        problems = self.batch_problems(batch)
+        self.assertTrue(any("byte-identical" in p and "differ" in p for p in problems),
+                        problems)
+        self.install_compile_run()
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("byte-identical", out)
+        self.assertNotIn("metadata checks passed", out)
+
+    def test_batch_dedupe_group_and_digest_claims_are_checked(self):
+        base_hex = hashlib.sha256(bytes(4 * 4 * 4)).hexdigest()
+        shared = self.PXL.encode("utf-8")
+        batch = self.write_batch("batch-nogroup",
+                                 "## aggregate\n\n- `manifest.tsv` 行数 = 成员目录数 = **2**;\n"
+                                 "- `expected.pxl` 逐字节相同\n", {
+                                     "alpha": {"pxl": shared, "digest": base_hex + "\n"},
+                                     "beta": {"pxl": shared, "digest": base_hex + "\n"},
+                                 })
+        problems = self.batch_problems(batch)
+        self.assertTrue(any("lists no group of at least 2 members" in p for p in problems),
+                        problems)
+        ghost_notes = ("## aggregate\n\n- `manifest.tsv` 行数 = 成员目录数 = **2**;\n"
+                       "- `members/alpha/expected.pxl` 与 `members/ghost/expected.pxl` 必须逐字节相同\n")
+        batch = self.write_batch("batch-ghost-group", ghost_notes, {
+            "alpha": {"pxl": shared, "digest": base_hex + "\n"},
+            "beta": {"pxl": shared, "digest": base_hex + "\n"},
+        })
+        problems = self.batch_problems(batch)
+        self.assertTrue(any("ghost" in p and "does not list" in p for p in problems), problems)
+        defect_notes = ("## aggregate\n\n- `manifest.tsv` 行数 = 成员目录数 = **3**;\n"
+                        "- `members/alpha/expected.pxl` 与 `members/bad/expected.pxl` 必须逐字节相同\n")
+        batch = self.write_batch("batch-defect-group", defect_notes, {
+            "alpha": {"pxl": shared, "digest": base_hex + "\n"},
+            "beta": {"pxl": shared, "digest": base_hex + "\n"},
+            "bad": {"defect": True, "encoding": "-", "colors": "-"},
+        })
+        problems = self.batch_problems(batch)
+        self.assertTrue(any("bad" in p and "not a positive member" in p for p in problems),
+                        problems)
+        digest_notes = ("## aggregate\n\n- `manifest.tsv` 行数 = 成员目录数 = **2**;\n"
+                        "- `members/alpha/expected.pxl` 与 `members/beta/expected.pxl` 必须逐字节相同;\n"
+                        "- 两份 `expected.pixels.sha256` 也必须逐字节相同\n")
+        batch = self.write_batch("batch-digest-diff", digest_notes, {
+            "alpha": {"pxl": shared, "digest": base_hex + "\n"},
+            "beta": {"pxl": shared, "digest": "1" * 64 + "\n"},
+        })
+        problems = self.batch_problems(batch)
+        self.assertTrue(any("expected.pixels.sha256 files are" in p and "byte-identical" in p
+                            for p in problems), problems)
+
+    # 6. Aggregate: real heading, contradictory counts, soft-wrapped declarations.
+    def test_aggregate_heading_count_and_wrap_rules(self):
+        self.assertEqual("", self.conformance._aggregate_section(
+            "## notes only: `## aggregate`\n\n- `manifest.tsv` 行数 = 2\n"))
+        self.assertEqual("", self.conformance._aggregate_section("### aggregate\n"))
+        self.assertIn("## aggregate",
+                      self.conformance._aggregate_section("## aggregate  \nbody\n"))
+        base_hex = hashlib.sha256(bytes(4 * 4 * 4)).hexdigest()
+        shared = self.PXL.encode("utf-8")
+        members = {
+            "alpha": {"pxl": shared, "digest": base_hex + "\n"},
+            "beta": {"pxl": shared, "digest": base_hex + "\n"},
+        }
+        batch = self.write_batch("batch-agg", "## aggregate\n", members)
+
+        def problems_for(notes):
+            (batch / "notes.md").write_text(notes, encoding="utf-8")
+            return self.batch_problems(batch)
+
+        self.assertEqual([], problems_for(
+            "## aggregate\n\n- `manifest.tsv` 行数 = 成员目录数 = **2**;\n"))
+        self.assertEqual([], problems_for(
+            "## aggregate\n\n- `manifest.tsv` 行数 = 成员目录数\n  = **2**;\n"))
+        problems = problems_for(
+            "## aggregate\n\n- `manifest.tsv` 行数 = 3，成员目录数 = **2**;\n")
+        self.assertTrue(any("does not state member count 2" in p for p in problems), problems)
+        problems = problems_for(
+            "## notes only: `## aggregate`\n\n- `manifest.tsv` 行数 = 成员目录数 = **2**;\n")
+        self.assertTrue(any("has no ## aggregate section" in p for p in problems), problems)
+        problems = problems_for("## aggregate\n\nno numbers here\n")
+        self.assertTrue(any("does not state member count 2" in p for p in problems), problems)
+        mixed = self.write_batch("batch-split", "## aggregate\n", {
+            "alpha": {"pxl": shared, "digest": base_hex + "\n"},
+            "bad": {"defect": True, "encoding": "-", "colors": "-"},
+        })
+
+        def split_problems(notes):
+            (mixed / "notes.md").write_text(notes, encoding="utf-8")
+            return self.batch_problems(mixed)
+
+        self.assertEqual([], split_problems(
+            "## aggregate\n\n- `manifest.tsv` 行数 = 成员目录数 = **2**;\n"
+            "- 往返正例成员 **1** 个，已知缺陷成员 **1** 个\n"))
+        self.assertEqual([], split_problems(
+            "## aggregate\n\n- `manifest.tsv` 行数 = 成员目录数 = **2**;\n"
+            "- 往返正例成员\n  **1** 个，已知缺陷成员\n  **1** 个\n"))
+        problems = split_problems(
+            "## aggregate\n\n- `manifest.tsv` 行数 = 成员目录数 = **2**;\n"
+            "- 正例 **2** 个，缺陷 **1** 个\n")
+        self.assertTrue(any("正例 count" in p and "disagrees" in p for p in problems), problems)
+        problems = split_problems(
+            "## aggregate\n\n- `manifest.tsv` 行数 = 成员目录数 = **2**;\n")
+        self.assertTrue(any("does not state 正例 count 1" in p for p in problems), problems)
+        self.assertTrue(any("does not state 缺陷 count 1" in p for p in problems), problems)
+
+    # 3. members/ asset declared transitively in a PXL document; stray members/ rejected.
+    def test_transitive_members_asset_allowed_and_stray_members_rejected(self):
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        png = minimal_png(4, 4, rgba)
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("graph-transitive", "graph", "entry.pxl,pixels,dependencies"),
+            self.v1_row("graph-stray", "graph", "entry.pxl,pixels"),
+        ])
+        entry = ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
+                 '"palette":["00000000"],"assets":{"blade":{"kind":"pxl","path":"parts/blade.pxl"}},'
+                 '"layers":[]}')
+        blade = ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
+                 '"palette":["00000000"],"assets":{"bad":{"kind":"png","path":"../members/bad.png"}},'
+                 '"layers":[]}')
+        deps = ("entry\tpxl\tentry.pxl\t" + "0" * 64 + "\n"
+                + "dependency\tpng\tmembers/bad.png\t" + "1" * 64 + "\n"
+                + "dependency\tpxl\tparts/blade.pxl\t" + "2" * 64 + "\n")
+        transitive = self.write_case("v1", "graph-transitive", {
+            "entry.pxl": entry,
+            "parts/blade.pxl": blade,
+            "members/bad.png": png,
+            "expected.pixels.sha256": digest,
+            "expected.dependencies.tsv": deps,
+            "notes.md": "notes\n",
+        })
+        self.assertTrue(self.conformance._declares_members_asset(transitive))
+        self.assertEqual([], self.conformance.indexed_shape_problems("v1", transitive))
+        stray = self.write_case("v1", "graph-stray", {
+            "entry.pxl": ('{"format":"PXL","version":1,"width":4,"height":4,'
+                          '"encoding":"char","palette":["00000000"],"layers":[]}'),
+            "members/alpha/entry.pxl": '{"assets":{"x":{"kind":"png","path":"../bad.png"}}}',
+            "members/alpha/bad.png": png,
+            "expected.pixels.sha256": digest,
+            "notes.md": "notes\n",
+        })
+        self.assertFalse(self.conformance._declares_members_asset(stray))
+        self.assertIn("form=graph case must not carry batch members/",
+                      self.conformance.indexed_shape_problems("v1", stray))
+        calls, _d, _p = self.install_compile_run(rgba=rgba)
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/graph-stray: form=graph case must not carry batch members/",
+                      out)
+        self.assertEqual(1, len(calls), calls)
+        self.assertIn("graph-transitive", " ".join(calls[0]))
+
+    # 3b. A graph asset literally named manifest.tsv is allowed only when declared.
+    def test_manifest_tsv_asset_declared_in_pxl_is_accepted(self):
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("graph-manifest-asset", "graph", "entry.pxl,pixels,dependencies"),
+        ])
+        entry = ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
+                 '"palette":["00000000"],"assets":{"m":{"kind":"pxl","path":"manifest.tsv"}},'
+                 '"layers":[]}')
+        deps = ("entry\tpxl\tentry.pxl\t" + "0" * 64 + "\n"
+                + "dependency\tpxl\tmanifest.tsv\t" + "1" * 64 + "\n")
+        case = self.write_case("v1", "graph-manifest-asset", {
+            "entry.pxl": entry,
+            "manifest.tsv": ('{"format":"PXL","version":1,"width":4,"height":4,'
+                             '"encoding":"char","palette":["00000000"],"layers":[]}'),
+            "expected.pixels.sha256": digest,
+            "expected.dependencies.tsv": deps,
+            "notes.md": "notes\n",
+        })
+        self.assertEqual([], self.conformance.indexed_shape_problems("v1", case))
+        calls, _d, _p = self.install_compile_run(rgba=rgba)
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(0, code, out)
+        self.assertIn("passed 1, skipped 0, failed 0", out)
+        (case / "entry.pxl").write_text(
+            '{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
+            '"palette":["00000000"],"layers":[]}', encoding="utf-8")
+        self.assertIn("form=graph case must not carry batch manifest.tsv",
+                      self.conformance.indexed_shape_problems("v1", case))
+        calls[:] = []
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/graph-manifest-asset: form=graph case must not carry batch"
+                      " manifest.tsv", out)
+        self.assertEqual([], calls)
+
+    # 4. Base negative without expected.error fails cleanly; other cases still run.
+    def test_base_negative_missing_expected_error_reports_without_traceback(self):
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        png = minimal_png(4, 4, rgba)
+        self.write_index("base", self.BASE_HEADER, [
+            "negative/neg-noerr\tsynthetic\tsingle\t4x4\t1\tchar\tPXL001(渲染侧): bad\tcommitted",
+            "syn-ok\tsynthetic\tsingle\t4x4\t1\tchar\tcovers\tcommitted",
+        ])
+        self.write_case("base", "negative/neg-noerr", {
+            "input.pxl": "{}",
+            "notes.md": "negative without oracle\n",
+        })
+        self.write_case("base", "syn-ok", {
+            "expected.pxl": self.PXL,
+            "input.png": png,
+            "expected.pixels.sha256": digest,
+            "notes.md": "ok\n",
+        })
+        calls, _d, _p = self.install_compile_run(rgba=rgba)
+        code, out, err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL base/neg-noerr: base negative case has no expected.error", out)
+        self.assertNotIn("Traceback", out + err)
+        self.assertIn("passed 1, skipped 0, failed 1", out)
+        self.assertTrue(any("syn-ok" in " ".join(argv) for argv in calls), calls)
+
+    # 5. Base negative code domain is enforced by side before any importer skip.
+    def test_base_negative_side_code_domain_is_enforced_before_any_skip(self):
+        png = minimal_png(4, 4, bytes(4 * 4 * 4))
+        self.write_index("base", self.BASE_HEADER, [
+            "negative/neg-bad-extract\tsynthetic\tsingle\t-\t-\t-\tPXL001(抽取侧): bad\tcommitted",
+            "negative/neg-bad-render\tsynthetic\tsingle\t-\t-\t-\tPXL006(渲染侧): bad\tcommitted",
+            "negative/neg-render-007\tsynthetic\tsingle\t-\t-\t-\tPXL007(渲染侧): version\tcommitted",
+        ])
+        bad_extract = self.write_case("base", "negative/neg-bad-extract", {
+            "input.png": png, "expected.error": "PXL001\n", "notes.md": "extraction\n"})
+        bad_render = self.write_case("base", "negative/neg-bad-render", {
+            "input.pxl": "{}", "expected.error": "PXL006\n", "notes.md": "render\n"})
+        ok_render = self.write_case("base", "negative/neg-render-007", {
+            "input.pxl": "{}", "expected.error": "PXL007\n", "notes.md": "render\n"})
+        self.assertEqual("importer", self.conformance.classify(bad_extract))
+        self.assertIn("base negative 抽取侧 expects only PXL005 or PXL006, not PXL001",
+                      self.conformance.indexed_shape_problems("base", bad_extract))
+        self.assertIn("base negative 渲染侧 expects only a render-side code"
+                      " (PXL001-PXL005, PXL007-PXL012), not PXL006",
+                      self.conformance.indexed_shape_problems("base", bad_render))
+        self.assertEqual([], self.conformance.indexed_shape_problems("base", ok_render))
+        calls = []
+
+        def fake(binary, argv, workdir):
+            calls.append((Path(workdir).name, list(argv)))
+            if "neg-render-007" in Path(workdir).name:
+                return 3, "", "PXL007: unsupported version\n"
+            return 0, "", ""
+
+        self.conformance.run = fake
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL base/neg-bad-extract: base negative 抽取侧 expects only PXL005"
+                      " or PXL006, not PXL001", out)
+        self.assertIn("FAIL base/neg-bad-render: base negative 渲染侧 expects only a"
+                      " render-side code (PXL001-PXL005, PXL007-PXL012), not PXL006", out)
+        self.assertNotIn("SKIP base/neg-bad-extract", out)
+        self.assertIn("passed 1, skipped 0, failed 2", out)
+        self.assertEqual(2, len(calls), calls)
+        self.assertFalse(any("neg-bad" in wd for wd, _argv in calls), calls)
+
+    # 8. v1 index metadata: duplicate rows, defect column, notes.md.
+    def test_v1_index_duplicate_rows_defect_and_notes_md_are_enforced(self):
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        row = self.v1_row("dup-case", "single", "entry.pxl,pixels")
+        self.write_index("v1", self.V1_HEADER, [row, row])
+        dup = self.write_case("v1", "dup-case", {
+            "entry.pxl": '{"width": 4, "height": 4}',
+            "expected.pixels.sha256": digest,
+        })
+        self.assertEqual(2, self.conformance._duplicate_index_cases("v1", "dup-case"))
+        self.assertEqual(1, len(self.conformance.cases(["v1"])))
+        problems = self.conformance.indexed_shape_problems("v1", dup)
+        self.assertIn("index has duplicate rows for case dup-case", problems)
+        self.assertIn("case is missing notes.md", problems)
+        calls, _d, _p = self.install_compile_run(rgba=rgba)
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("index has duplicate rows for case dup-case", out)
+        self.assertIn("case is missing notes.md", out)
+        self.assertEqual([], calls)
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("tdup-case", "single", "entry.pxl,pixels"),
+            "tdup-case",
+        ])
+        tdup = self.write_case("v1", "tdup-case", {
+            "entry.pxl": '{"width": 4, "height": 4}',
+            "expected.pixels.sha256": digest,
+            "notes.md": "notes\n",
+        })
+        self.assertEqual(2, self.conformance._duplicate_index_cases("v1", "tdup-case"))
+        self.assertIn("index has duplicate rows for case tdup-case",
+                      self.conformance.indexed_shape_problems("v1", tdup))
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("neg-bad-defect", "negative", "entry.pxl,error", defect="-"),
+            self.v1_row("neg-unknown-defect", "negative", "entry.pxl,error", defect="bogus"),
+            self.v1_row("single-bad-defect", "single", "entry.pxl,pixels", defect="structure"),
+            self.v1_row("neg-ok-defect", "negative", "entry.pxl,error", defect="structure"),
+        ])
+        neg_bad = self.write_case("v1", "neg-bad-defect", {
+            "entry.pxl": "{}", "expected.error": "PXL006\n", "notes.md": "notes\n"})
+        neg_unknown = self.write_case("v1", "neg-unknown-defect", {
+            "entry.pxl": "{}", "expected.error": "PXL006\n", "notes.md": "notes\n"})
+        single_bad = self.write_case("v1", "single-bad-defect", {
+            "entry.pxl": '{"width": 4, "height": 4}', "expected.pixels.sha256": digest,
+            "notes.md": "notes\n"})
+        neg_ok = self.write_case("v1", "neg-ok-defect", {
+            "entry.pxl": "{}", "expected.error": "PXL006\n", "notes.md": "notes\n"})
+        self.assertTrue(any("form=negative index defect must be one of" in p
+                            for p in self.conformance.indexed_shape_problems("v1", neg_bad)))
+        self.assertTrue(any("form=negative index defect must be one of" in p
+                            for p in self.conformance.indexed_shape_problems(
+                                "v1", neg_unknown)))
+        self.assertIn("form=single index defect must be '-', got 'structure'",
+                      self.conformance.indexed_shape_problems("v1", single_bad))
+        self.assertEqual([], self.conformance.indexed_shape_problems("v1", neg_ok))
+
+    # 9. targets_of validates binding convertibility (pending and ready carriers).
+    def test_targets_of_validates_bindings_convertibility(self):
+        probe = self.tmp / "v1" / "cases" / "bind-probe"
+
+        def targets(payload):
+            shutil.rmtree(str(probe), ignore_errors=True)
+            probe.mkdir(parents=True)
+            (probe / "entry.pxl").write_text("{}", encoding="utf-8")
+            if not isinstance(payload, str):
+                payload = json.dumps(payload)
+            (probe / "bindings.json").write_text(payload, encoding="utf-8")
+            return self.conformance.targets_of(probe)
+
+        with self.assertRaises(ValueError) as caught:
+            targets({"targets": [{"name": "a", "bindings": None},
+                                 {"name": "b", "bindings": {}}]})
+        self.assertIn("must be an object", str(caught.exception))
+        for bad in ({"targets": [{"name": "a", "bindings": {"slot": [1, 2]}},
+                                 {"name": "b", "bindings": {}}]},
+                    {"targets": [{"name": "a", "bindings": {"slot": None}},
+                                 {"name": "b", "bindings": {}}]},
+                    {"targets": [{"name": "a", "bindings": {"slot": 1.5}},
+                                 {"name": "b", "bindings": {}}]},
+                    {"targets": [{"name": "a", "bindings": {"slot": "x\u0000y"}},
+                                 {"name": "b", "bindings": {}}]},
+                    {"slot": [1, 2]}):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                targets(bad)
+        with self.assertRaises(ValueError) as caught:
+            targets({"targets": [{"name": "a", "bindings": {"slot": "x\u0000y"}},
+                                 {"name": "b", "bindings": {}}]})
+        self.assertIn("NUL", str(caught.exception))
+        with self.assertRaises(ValueError) as caught:
+            targets({"slot": [1, 2]})
+        self.assertIn("unsupported binding value", str(caught.exception))
+        self.assertEqual([("a", {}), ("b", {"n": 1, "ok": True, "s": "v"})],
+                         targets({"targets": [
+                             {"name": "a"},
+                             {"name": "b", "bindings": {"n": 1, "ok": True, "s": "v"}}]}))
+        shutil.rmtree(str(probe), ignore_errors=True)
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("pending-bad-value", "bindings", "-", "pending: wait"),
+            self.v1_row("ready-bad-value", "bindings", "entry.pxl"),
+        ])
+        self.write_case("v1", "pending-bad-value", {
+            "entry.pxl": "{}",
+            "notes.md": "pending: wait\n",
+            "bindings.json": json.dumps({"targets": [
+                {"name": "a", "bindings": {"slot": [1, 2]}},
+                {"name": "b", "bindings": {}}]}),
+        })
+        self.write_case("v1", "ready-bad-value", {
+            "entry.pxl": "{}",
+            "notes.md": "notes\n",
+            "bindings.json": json.dumps({"targets": [
+                {"name": "a", "bindings": {"slot": [1, 2]}},
+                {"name": "b", "bindings": {}}]}),
+            "expected.a.pixels.sha256": "0" * 64,
+            "expected.b.pixels.sha256": "0" * 64,
+        })
+        pending = self.tmp / "v1" / "cases" / "pending-bad-value"
+        problems = self.conformance.indexed_shape_problems("v1", pending)
+        self.assertTrue(any("pending bindings case is invalid" in p
+                            and "unsupported binding value" in p for p in problems), problems)
+        calls, _d, _p = self.install_compile_run()
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/pending-bad-value", out)
+        self.assertIn("FAIL v1/ready-bad-value", out)
+        self.assertIn("unsupported binding value", out)
+        self.assertEqual([], calls)
+
+    # 10. Pixel digest files are strictly one lowercase hex line (plus optional LF).
+    def test_pixel_digest_format_is_strict_everywhere(self):
+        hex64 = hashlib.sha256(bytes(4 * 4 * 4)).hexdigest()
+        path = self.tmp / "digest-probe"
+        path.write_bytes(b"")
+        for raw in (hex64.encode("ascii"), (hex64 + "\n").encode("ascii"),
+                    (hex64 + "\r\n").encode("ascii")):
+            path.write_bytes(raw)
+            self.assertEqual(hex64, self.conformance.read_digest(path))
+        for raw in ((hex64 + "\n\n").encode("ascii"), (hex64 + "\n ").encode("ascii"),
+                    (hex64 + "\r").encode("ascii"), hex64.upper().encode("ascii"),
+                    ("0" * 63).encode("ascii"), b"",
+                    b"\xef\xbb\xbf" + (hex64 + "\n").encode("ascii")):
+            path.write_bytes(raw)
+            with self.assertRaises(ValueError, msg=repr(raw)):
+                self.conformance.read_digest(path)
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("single-bad-digest", "single", "entry.pxl,pixels"),
+        ])
+        case = self.write_case("v1", "single-bad-digest", {
+            "entry.pxl": '{"width": 4, "height": 4}',
+            "notes.md": "notes\n",
+            "expected.pixels.sha256": hex64 + "\n\n",
+        })
+        problems = self.conformance.indexed_shape_problems("v1", case)
+        self.assertTrue(any("expected pixel digest must be 64 lowercase hex + single LF" in p
+                            for p in problems), problems)
+        calls, _d, _p = self.install_compile_run()
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("expected pixel digest must be 64 lowercase hex + single LF", out)
+        self.assertEqual([], calls)
+        base_case = self.write_case("base", "syn-bad-digest", {
+            "expected.pxl": self.PXL,
+            "input.png": minimal_png(4, 4, bytes(4 * 4 * 4)),
+            "expected.pixels.sha256": hex64 + "\n\n",
+            "notes.md": "notes\n",
+        })
+
+        def fake(binary, argv, workdir):
+            if argv and argv[0] == "compile":
+                Path(argv[argv.index("-o") + 1]).write_bytes(
+                    minimal_png(4, 4, bytes(4 * 4 * 4)))
+            return 0, "", ""
+
+        self.conformance.run = fake
+        report = self.conformance.Report()
+        work = self.tmp / "work"
+        work.mkdir(exist_ok=True)
+        self.conformance.check_case("stub", "base", base_case, "compile", report, work)
+        self.assertEqual(0, report.ok)
+        self.assertEqual(1, len(report.failures), report.failures)
+        self.assertIn("expected pixel digest must be 64 lowercase hex + single LF",
+                      report.failures[0])
+        shared = self.PXL.encode("utf-8")
+        notes = ("## aggregate\n\n- `manifest.tsv` 行数 = 成员目录数 = **2**;\n"
+                 "- `members/alpha/expected.pxl` 与 `members/beta/expected.pxl` 必须逐字节相同;\n"
+                 "- 两份 `expected.pixels.sha256` 也必须逐字节相同\n")
+        batch = self.write_batch("batch-bad-digest", notes, {
+            "alpha": {"pxl": shared, "digest": hex64 + "\n"},
+            "beta": {"pxl": shared, "digest": hex64 + "\n\n"},
+        })
+        problems = self.batch_problems(batch)
+        self.assertTrue(any("expected pixel digest must be 64 lowercase hex + single LF" in p
+                            for p in problems), problems)
+        calls, _d, _p = self.install_compile_run()
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("expected pixel digest must be 64 lowercase hex + single LF", out)
+        self.assertNotIn("metadata checks passed", out)
+
+    # 7. Batch member notes need only the backticked source, not the sample: spelling.
+    def test_batch_member_notes_need_only_the_backticked_source(self):
+        base_hex = hashlib.sha256(bytes(4 * 4 * 4)).hexdigest()
+        shared = self.PXL.encode("utf-8")
+        notes = "## aggregate\n\n- `manifest.tsv` 行数 = 成员目录数 = **2**;\n"
+        batch = self.write_batch("batch-provenance", notes, {
+            "alpha": {"pxl": shared, "digest": base_hex,
+                      "notes": "- 来源:`" + self.SAMPLE_REL + "`\n"},
+            "beta": {"pxl": shared, "digest": base_hex,
+                     "notes": "- 来源:`" + self.SAMPLE_REL + "`\n"},
+        })
+        self.assertEqual([], self.conformance._batch_manifest_problems(
+            batch, self.batch_rows(batch)))
+        self.assertEqual([], self.batch_problems(batch))
+        (batch / "members" / "alpha" / "notes.md").write_text(
+            "- 来源:`item/material_family/wood/chain_overlay.png`\n", encoding="utf-8")
+        problems = self.batch_problems(batch)
+        self.assertIn("member alpha notes.md must declare source `" + self.SAMPLE_REL + "`",
+                      problems)
+        self.install_compile_run()
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("member alpha notes.md must declare source", out)
+        self.assertNotIn("metadata checks passed", out)
 
 
 if __name__ == "__main__":

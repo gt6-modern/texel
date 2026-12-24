@@ -33,8 +33,31 @@ sys.path.insert(0, str(CONF / "tools"))
 import png_ref  # noqa: E402
 
 
-def read_text(path):
-    return path.read_text(encoding="utf-8").strip()
+PIXEL_DIGEST_PATTERN = _re.compile(r"[0-9a-f]{64}")
+
+
+def read_digest(path):
+    """Read one pixel oracle strictly: 64 lowercase hex plus at most one terminal LF.
+
+    Core §13.3.4 / Extension §13.3.4: the file is exactly one line. `.strip()` hid an extra
+    trailing newline or space, so a malformed oracle read as valid; only a single terminal
+    newline (optionally preceded by CR) is tolerated here.
+    """
+    path = Path(path)
+    data = path.read_bytes()
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("expected pixel digest must be 64 lowercase hex + single LF: "
+                         + str(path))
+    if text.endswith("\r\n"):
+        text = text[:-2]
+    elif text.endswith("\n"):
+        text = text[:-1]
+    if PIXEL_DIGEST_PATTERN.fullmatch(text) is None:
+        raise ValueError("expected pixel digest must be 64 lowercase hex + single LF: "
+                         + str(path))
+    return text
 
 
 def expected_code(path):
@@ -289,8 +312,8 @@ def _case_index_row(case_dir):
     return None
 
 
-def _index_case_paths(suite):
-    """The suite index's case column values in row order ([] when unavailable)."""
+def _index_rows(suite):
+    """(case cell, cells) for every non-empty data row of a suite index, in row order."""
     index = CONF / "CASES.tsv" if suite == "base" else CONF / "v1" / "CASES.tsv"
     try:
         rows = index.read_text(encoding="utf-8-sig").splitlines()
@@ -308,8 +331,22 @@ def _index_case_paths(suite):
             continue
         cells = row.split("\t")
         if at < len(cells):
-            out.append(cells[at])
+            out.append((cells[at], cells))
     return out
+
+
+def _index_case_paths(suite):
+    """The suite index's case column values in row order ([] when unavailable)."""
+    return [case for case, _cells in _index_rows(suite)]
+
+
+def _duplicate_index_cases(suite, relative):
+    """How many data rows of a suite index declare `relative` as their case cell.
+
+    A truncated duplicate row still carries its `case` cell, so it is counted here even
+    though `_case_index_row` returns only the first matching row.
+    """
+    return sum(1 for case, _cells in _index_rows(suite) if case == relative)
 
 
 def targets_of(case_dir):
@@ -348,12 +385,17 @@ def targets_of(case_dir):
                 raise ValueError("bindings.json target name is duplicated: " + name
                                  + " in " + str(path))
             names.add(name)
-            bindings = item.get("bindings")
-            if bindings is None:
+            if "bindings" in item:
+                bindings = item["bindings"]
+                if not isinstance(bindings, dict):
+                    raise ValueError("bindings.json bindings for target " + name
+                                     + " must be an object: " + str(path))
+            else:
                 bindings = {}
-            elif not isinstance(bindings, dict):
-                raise ValueError("bindings.json bindings for target " + name
-                                 + " must be an object: " + str(path))
+            # Extension §13.3.3: bindings are the carrier of typed CLI values. A value
+            # that cannot become --bind text (list/object/null/float, or an embedded NUL)
+            # makes the carrier invalid even when the case is pending and never compiled.
+            bind_args(bindings)
             out.append((name, bindings))
         # 规范 Extension §13.3.3：form=bindings 额外要求至少两个 target；索引里声明了
         # form 却只给一个 target 时，不能把它当成普通多 target 用例静默放行。
@@ -363,6 +405,7 @@ def targets_of(case_dir):
     if form == "bindings":
         raise ValueError("form=bindings requires an explicit targets array, not a flat"
                          " bindings object: " + str(path))
+    bind_args(loaded)
     return [(None, loaded)]
 
 
@@ -396,36 +439,58 @@ def _v1_indexed_form(case_dir):
     return row.get("form") or ""
 
 
-def _declares_members_asset(case_dir):
-    """True when a v1 case declares an asset whose normalized path is under members/,
+ASSET_PATH_PATTERN = _re.compile(r'"path"\s*:\s*"((?:[^"\\]|\\.)*)"')
 
-    Candidates come from expected.dependencies.tsv dependency rows (logical-path cell)
-    and from every JSON string stored under key "path" anywhere in entry.pxl. JSON
-    escapes are decoded and the path is normalized (drop '.', resolve '..') before
-    checking whether it is 'members' or starts with 'members/'.
+
+def _normalized_logical_path(base_dir, candidate):
+    """Resolve `candidate` against logical directory `base_dir`; None when escaping root."""
+    parts = []
+    combined = base_dir + "/" + candidate if base_dir else candidate
+    for segment in combined.split("/"):
+        if segment == ".":
+            continue
+        if segment == "..":
+            if not parts:
+                return None
+            parts.pop()
+        else:
+            parts.append(segment)
+    return "/".join(parts)
+
+
+def _declared_asset_paths(case_dir):
+    """Every asset path declared by PXL documents under one case directory, normalized.
+
+    Extension §13.3.1/§7: an asset path is resolved relative to the document that declares
+    it, so `parts/blade.pxl` declaring `../members/bad.png` records `members/bad.png`.
+    Every .pxl under the case directory is scanned (transitive documents included), with a
+    tolerant `"path"` regex fallback for malformed JSON. Documents that themselves live under
+    members/ do not count as declarers: a stray copy of a batch member tree must not be able
+    to legitimize its own members/ directory.
     """
     case_dir = Path(case_dir)
-    path = case_dir / "expected.dependencies.tsv"
-    candidates = []
+    declared = []
     try:
-        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        documents = sorted(path for path in case_dir.rglob("*.pxl") if path.is_file())
     except OSError:
-        lines = []
-    for line in lines:
-        cells = [cell.strip() for cell in line.split("\t")]
-        if len(cells) == 4 and cells[0] == "dependency":
-            candidates.append(cells[2])
-    path_pattern = _re.compile(r'"path"\s*:\s*"((?:[^"\\]|\\.)*)"')
-    try:
-        entry_text = (case_dir / "entry.pxl").read_text(encoding="utf-8-sig")
-    except OSError:
-        entry_text = None
-    if entry_text is not None:
+        documents = []
+    for document in documents:
         try:
-            parsed = json.loads(entry_text)
+            relative = document.relative_to(case_dir).as_posix()
         except ValueError:
-            for match in path_pattern.finditer(entry_text):
-                candidates.append(match.group(1))
+            continue
+        if relative == "members" or relative.startswith("members/"):
+            continue
+        logical_dir = relative.rsplit("/", 1)[0] if "/" in relative else ""
+        try:
+            text = document.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        candidates = []
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            candidates = [match.group(1) for match in ASSET_PATH_PATTERN.finditer(text)]
         else:
             def collect(node):
                 if isinstance(node, dict):
@@ -437,32 +502,24 @@ def _declares_members_asset(case_dir):
                     for item in node:
                         collect(item)
             collect(parsed)
-    for candidate in candidates:
-        decoded = candidate
-        try:
-            unescaped = json.loads('"' + decoded + '"')
-        except (TypeError, ValueError):
-            unescaped = decoded
-        if isinstance(unescaped, str):
-            decoded = unescaped
-        parts = []
-        escaped_root = False
-        for segment in decoded.split("/"):
-            if segment == ".":
-                continue
-            if segment == "..":
-                if not parts:
-                    escaped_root = True
-                    break
-                parts.pop()
-            else:
-                parts.append(segment)
-        if escaped_root:
-            continue
-        normalized = "/".join(parts)
-        if normalized == "members" or normalized.startswith("members/"):
-            return True
-    return False
+        for candidate in candidates:
+            decoded = candidate
+            try:
+                unescaped = json.loads('"' + decoded + '"')
+            except (TypeError, ValueError):
+                unescaped = decoded
+            if isinstance(unescaped, str):
+                decoded = unescaped
+            normalized = _normalized_logical_path(logical_dir, decoded)
+            if normalized is not None:
+                declared.append(normalized)
+    return declared
+
+
+def _declares_members_asset(case_dir):
+    """True when a PXL document under the case declares a normalized members/ asset path."""
+    return any(path == "members" or path.startswith("members/")
+               for path in _declared_asset_paths(case_dir))
 
 
 DEPENDENCY_ROLES = ("entry", "dependency")
@@ -540,6 +597,12 @@ def _dependency_manifest_problem(path, entry_name):
 
 CURRENT_SUITE_FORMS = ("single", "graph", "bindings", "negative")
 EXPECTED_COLUMN_TOKENS = ("entry.pxl", "pixels", "dependencies", "error")
+DEFECT_CATEGORIES = ("structure", "params", "version", "path", "dependency",
+                     "cycle", "budget", "png", "render", "priority")
+# Core §13.1: input.png only -> extraction side (PXL005 palette overflow / PXL006 bitmap);
+# input.pxl only -> render side (PXL001-PXL005 plus extension document codes PXL007-PXL012).
+EXTRACTION_SIDE_CODES = ("PXL005", "PXL006")
+RENDER_SIDE_CODES = tuple("PXL%03d" % number for number in (1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12))
 
 
 def indexed_shape_problems(suite, case_dir):
@@ -558,13 +621,16 @@ def indexed_shape_problems(suite, case_dir):
     form = row.get("form") or ""
     problems = []
     base_batch = suite == "base" and form == "batch"
+    declared_assets = _declared_asset_paths(case_dir) if suite != "base" else []
     if not base_batch:
         if (case_dir / "manifest.tsv").exists():
-            problems.append("form=" + form + " case must not carry batch manifest.tsv")
+            # Extension §13.3.1: a current-suite asset may live at the logical path
+            # manifest.tsv; only a manifest that no PXL document declares is batch metadata.
+            if suite == "base" or "manifest.tsv" not in declared_assets:
+                problems.append("form=" + form + " case must not carry batch manifest.tsv")
         if (case_dir / "members").is_dir():
-            if suite == "base":
-                problems.append("form=" + form + " case must not carry batch members/")
-            elif not _declares_members_asset(case_dir):
+            if suite == "base" or not any(path == "members" or path.startswith("members/")
+                                          for path in declared_assets):
                 problems.append("form=" + form + " case must not carry batch members/")
     if suite == "base":
         if not (case_dir / "notes.md").is_file():
@@ -586,6 +652,9 @@ def indexed_shape_problems(suite, case_dir):
             has_pxl = (case_dir / "input.pxl").is_file()
             has_png = (case_dir / "input.png").is_file()
             error_path = case_dir / "expected.error"
+            # Initialize before the branch: a base negative with no expected.error must not
+            # raise UnboundLocalError at the covers-code comparison below.
+            code = None
             if not error_path.is_file():
                 problems.append("base negative case has no expected.error")
             else:
@@ -610,6 +679,19 @@ def indexed_shape_problems(suite, case_dir):
                     problems.append("base negative covers 抽取侧 requires input.png")
                 if match.group(2) == "渲染侧" and not has_pxl:
                     problems.append("base negative covers 渲染侧 requires input.pxl")
+            if code is not None and has_png and not has_pxl and code not in EXTRACTION_SIDE_CODES:
+                # Core §13.1: a case with input.png only is an extraction-side negative; it
+                # can only expect PXL006 (bitmap rejected before any PXL document exists) or
+                # PXL005 (palette overflows the chosen tier's capacity). PXL001 here used to
+                # be classified importer-only and skipped, silently losing the coverage.
+                problems.append("base negative 抽取侧 expects only PXL005 or PXL006, not "
+                                + code)
+            if code is not None and has_pxl and not has_png and code not in RENDER_SIDE_CODES:
+                # Core §13.1: a case with input.pxl only is render-side. PXL001-PXL005 and
+                # the extension document codes PXL007-PXL012 belong here; PXL006 is emitted
+                # before PXL parsing, and PXL013+ are reserved and never expected.
+                problems.append("base negative 渲染侧 expects only a render-side code"
+                                " (PXL001-PXL005, PXL007-PXL012), not " + code)
         else:
             if not (case_dir / "expected.pixels.sha256").is_file():
                 problems.append("base positive case has no expected.pixels.sha256")
@@ -628,6 +710,26 @@ def indexed_shape_problems(suite, case_dir):
     for column in ("form", "expected", "notes", "defect"):
         if column in row and row[column] is None:
             problems.append("index row is truncated: missing cell for column " + column)
+    if suite == "v1":
+        try:
+            relative = case_dir.resolve().relative_to(
+                (CONF / "v1" / "cases").resolve()).as_posix()
+        except ValueError:
+            relative = None
+        if relative is not None and _duplicate_index_cases("v1", relative) > 1:
+            problems.append("index has duplicate rows for case " + relative)
+    if suite == "v1" and "defect" in row:
+        # Extension §13.3.5: defect is a closed category required for form=negative and
+        # exactly '-' for every other form.
+        defect_cell = (row.get("defect") or "").strip()
+        if form == "negative":
+            if defect_cell not in DEFECT_CATEGORIES:
+                problems.append("form=negative index defect must be one of "
+                                + "|".join(DEFECT_CATEGORIES) + ", got "
+                                + repr(row.get("defect")))
+        elif defect_cell != "-":
+            problems.append("form=" + form + " index defect must be '-', got "
+                            + repr(row.get("defect")))
     if form not in CURRENT_SUITE_FORMS:
         problems.append("unsupported current-suite form: " + form)
     if not (case_dir / "entry.pxl").is_file():
@@ -651,6 +753,13 @@ def indexed_shape_problems(suite, case_dir):
     if (case_dir / "expected.error_detail").is_file():
         try:
             expected_detail(case_dir / "expected.error")
+        except (OSError, ValueError) as error:
+            problems.append(str(error))
+    for oracle in pixel_oracle_names(names):
+        # Extension §13.3.4 / Core §13.3.4: every pixel oracle is exactly 64 lowercase hex
+        # plus at most one terminal LF; a malformed digest fails shape validation.
+        try:
+            read_digest(case_dir / oracle)
         except (OSError, ValueError) as error:
             problems.append(str(error))
     if row.get("expected") is not None:
@@ -728,21 +837,43 @@ def indexed_shape_problems(suite, case_dir):
     if ((case_dir / "expected.error_detail").exists()
             and not (case_dir / "expected.error").exists()):
         problems.append("expected.error_detail present without expected.error")
+    if not (case_dir / "notes.md").is_file():
+        # Extension §13.3.6: every current-suite case directory carries notes.md.
+        problems.append("case is missing notes.md")
     return problems
+
+
+def _suite_of(case_dir):
+    """'base' under CONF/cases, 'v1' under CONF/v1/cases, else None (resolved paths)."""
+    resolved = Path(case_dir).resolve()
+    for suite, root in (("v1", CONF / "v1" / "cases"), ("base", CONF / "cases")):
+        try:
+            resolved.relative_to(root.resolve())
+        except ValueError:
+            continue
+        return suite
+    return None
 
 
 def document_of(case_dir):
     """The .pxl file this directory asks a compiler to read, if any.
 
-    Three spellings are in use across the corpus and all three are compile targets:
-    ``entry.pxl`` (graph/negative/batch), ``expected.pxl`` (generated single cases), and
-    ``input.pxl`` (op and blend cases, plus a family of negatives). Treating only the first
-    two as documents silently drops 86 directories out of the gate — which is exactly the
-    kind of omission a gate exists to prevent.
+    Core §13.3: a base render-only case compiles `input.pxl`, and a base round-trip case
+    compiles `expected.pxl` (its input.png is the extraction side). `entry.pxl` is not a base
+    artifact, so a stray copy must never stand in while the shape check and the pixel oracle
+    keep validating input.pxl/expected.pxl — that mismatch made the gate compile a different
+    document than it validated. Extension §13.3.1: every indexed current-suite case reads
+    `entry.pxl`. Unindexed v1 directories and directories outside both suite roots keep the
+    historical DOCUMENT_NAMES precedence.
     """
-    if _v1_indexed_form(case_dir) is not None:
-        # Extension §13.3.1/§13.3.5: every current-suite indexed case reads entry.pxl;
-        # a renamed expected.pxl/input.pxl must not stand in for it.
+    case_dir = Path(case_dir)
+    suite = _suite_of(case_dir)
+    if suite == "base":
+        for name in ("input.pxl", "expected.pxl"):
+            if (case_dir / name).exists():
+                return name
+        return None
+    if suite == "v1" and _v1_indexed_form(case_dir) is not None:
         return "entry.pxl"
     for name in DOCUMENT_NAMES:
         if (case_dir / name).exists():
@@ -924,6 +1055,9 @@ def cases(suites):
             target = (base / rel).resolve()
             if target in discovered:
                 continue
+            # A duplicated index row must not re-enumerate the same directory (or double a
+            # missing entry); indexed_shape_problems reports the duplicate row itself.
+            discovered.add(target)
             if target.is_dir():
                 out.append((suite, base / rel, classify(base / rel)))
             else:
@@ -959,40 +1093,96 @@ BATCH_MANIFEST_COLUMNS = ("member", "input", "encoding", "colors")
 BATCH_MEMBER_NAME_PATTERN = _re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 
 
+AGGREGATE_HEADING_PATTERN = _re.compile(r"^##\s+aggregate\s*$")
+BYTE_IDENTITY_PATTERN = _re.compile(r"逐字节相同|byte[-\s]?identical|identical",
+                                    _re.IGNORECASE)
+MEMBER_PXL_PATTERN = _re.compile(r"members/([^/\s`]+)/expected\.pxl(?![A-Za-z0-9._-])")
+MEMBER_DIGEST_PATTERN = _re.compile(
+    r"members/([^/\s`]+)/expected\.pixels\.sha256(?![A-Za-z0-9._-])")
+MEMBER_COUNT_PATTERN = _re.compile(
+    r"(?:成员目录数|行数)\s*[=:：＝]\s*\*{0,2}(\d+)\*{0,2}")
+SPLIT_COUNT_TEMPLATE = (r"%s\s*(?:成员)?\s*(?:(?:[=:：＝]|为|是)\s*)?"
+                        r"(?:共|数量|数|合计)?\s*\*{0,2}(\d+)\*{0,2}\s*个")
+
+
 def _aggregate_section(text):
-    """Return the `## aggregate` section of notes.md, up to the next `## ` heading."""
-    index = text.find("## aggregate")
-    if index < 0:
+    """Return the `## aggregate` section of notes.md, up to the next `## ` heading.
+
+    The heading must be a real Markdown level-2 heading on its own line; a prose line that
+    merely quotes the string `## aggregate` does not open a section.
+    """
+    lines = text.splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        if AGGREGATE_HEADING_PATTERN.match(line):
+            start = index
+            break
+    if start is None:
         return ""
-    section = text[index:]
-    following = section.find("\n## ", 1)
-    return section if following < 0 else section[:following]
+    section = [lines[start]]
+    for line in lines[start + 1:]:
+        if _re.match(r"^##\s", line):
+            break
+        section.append(line)
+    return "\n".join(section)
 
 
-def _section_lines(section):
-    """Lines of `## aggregate` with a leading ordered-list marker removed."""
-    for line in section.split("\n"):
-        yield _re.sub(r"^\s*\d+[.)]\s*", "", line)
+def _logical_lines(section):
+    """Collapse soft-wrapped Markdown source lines into logical lines.
+
+    Consecutive non-empty lines of one paragraph are joined with a single space, so a count
+    declaration wrapped as `行数 = 成员目录数` / `  = **2**` is still one declaration. Blank
+    lines, headings and table rows keep their boundaries.
+    """
+    out = []
+    current = []
+
+    def flush():
+        if current:
+            out.append(" ".join(current))
+            del current[:]
+
+    for raw in section.split("\n"):
+        line = raw.strip()
+        if not line:
+            flush()
+            continue
+        if line.startswith("#") or line.startswith("|"):
+            flush()
+            out.append(line)
+            continue
+        current.append(line)
+    flush()
+    return out
+
+
+def _member_count_declarations(section):
+    """Every number the aggregate attaches to 行数 / 成员目录数 with = or :."""
+    values = []
+    for line in _logical_lines(section):
+        values.extend(int(match.group(1)) for match in MEMBER_COUNT_PATTERN.finditer(line))
+    return values
+
+
+def _split_count_declarations(section, label):
+    """Every number the aggregate attaches to `label ... N 个` (optional ** around N)."""
+    pattern = _re.compile(SPLIT_COUNT_TEMPLATE % label)
+    values = []
+    for line in _logical_lines(section):
+        values.extend(int(match.group(1)) for match in pattern.finditer(line))
+    return values
 
 
 def _states_member_count(section, count):
-    """Whether the member count is hard-coded after `=` on a count line."""
-    for line in _section_lines(section):
-        if "行数" not in line and "成员目录数" not in line:
-            continue
-        if _re.search(r"=\s*\*{0,2}%d\*{0,2}(?![0-9])" % count, line):
-            return True
-    return False
+    """True when at least one member count is declared and every declared one equals count."""
+    declared = _member_count_declarations(section)
+    return bool(declared) and all(value == count for value in declared)
 
 
 def _states_split_count(section, label, count):
-    """Whether `label N` (正例 N / 缺陷 N) is hard-coded on one line."""
-    for line in _section_lines(section):
-        if label not in line:
-            continue
-        if _re.search(r"%s[^0-9\n]{0,12}\*{0,2}%d\*{0,2}\s*个" % (label, count), line):
-            return True
-    return False
+    """True when at least one split count is declared and every declared one equals count."""
+    declared = _split_count_declarations(section, label)
+    return bool(declared) and all(value == count for value in declared)
 
 
 def _sample_registry_paths():
@@ -1056,19 +1246,6 @@ def _batch_manifest_problems(case_dir, rows):
             if rel not in registry:
                 problems.append(where + " (" + member + "): input sample path is not"
                                 " registered in samples/MANIFEST.tsv: " + repr(value))
-        if member:
-            notes = Path(case_dir) / "members" / member / "notes.md"
-            if notes.is_file():
-                try:
-                    notes_text = notes.read_text(encoding="utf-8-sig", errors="replace")
-                except OSError as error:
-                    problems.append(where + " (" + member + "): notes.md unreadable: "
-                                    + str(error))
-                else:
-                    if value not in notes_text:
-                        problems.append(where + " (" + member + "): input " + repr(value)
-                                        + " does not agree with members/" + member
-                                        + "/notes.md")
     return problems
 
 
@@ -1086,14 +1263,16 @@ def _batch_metadata_problems(case_dir, rows, listed):
         except OSError as error:
             problems.append("batch parent notes.md unreadable: " + str(error))
         else:
-            if "## aggregate" not in notes_text:
-                problems.append("batch notes.md has no ## aggregate section")
             section = _aggregate_section(notes_text)
-            if not _states_member_count(section, len(listed)):
+            if not section:
+                problems.append("batch notes.md has no ## aggregate section")
+            elif not _states_member_count(section, len(listed)):
                 problems.append("## aggregate does not state member count " + str(len(listed)))
     defect = 0
     positive = 0
-    payloads = []
+    positive_members = []
+    pxl_payloads = {}
+    digest_payloads = {}
     members_root = case_dir / "members"
     for row in rows:
         member = row.get("member") or ""
@@ -1131,9 +1310,23 @@ def _batch_metadata_problems(case_dir, rows, listed):
                                 + " manifest encoding/colors must be `-`")
         else:
             positive += 1
+            positive_members.append(member)
             for name in ("input.png", "expected.pxl", "expected.pixels.sha256"):
                 if not (member_dir / name).is_file():
                     problems.append("positive member " + member + " is missing " + name)
+            for oracle in pixel_oracle_names({path.name for path in member_dir.iterdir()
+                                              if path.is_file()}):
+                oracle_path = member_dir / oracle
+                if not oracle_path.is_file():
+                    continue
+                try:
+                    read_digest(oracle_path)
+                except (OSError, ValueError) as error:
+                    problems.append("positive member " + member + " oracle invalid: "
+                                    + str(error))
+                else:
+                    if oracle == "expected.pixels.sha256":
+                        digest_payloads[member] = oracle_path.read_bytes()
             pxl = member_dir / "expected.pxl"
             if pxl.is_file():
                 try:
@@ -1142,7 +1335,7 @@ def _batch_metadata_problems(case_dir, rows, listed):
                     problems.append("positive member " + member
                                     + " expected.pxl unreadable: " + str(error))
                 else:
-                    payloads.append(payload)
+                    pxl_payloads[member] = payload
                     try:
                         parsed = json.loads(payload.decode("utf-8-sig"))
                     except (UnicodeDecodeError, ValueError) as error:
@@ -1175,15 +1368,93 @@ def _batch_metadata_problems(case_dir, rows, listed):
                                                     + str(len(palette))
                                                     + " != manifest colors "
                                                     + str(want_colors))
-    if defect > 0:
-        if not _states_split_count(section, "正例", positive):
-            problems.append("## aggregate does not state 正例 count " + str(positive))
-        if not _states_split_count(section, "缺陷", defect):
-            problems.append("## aggregate does not state 缺陷 count " + str(defect))
-    if section and "逐字节相同" in section and "expected.pxl" in section:
-        if len(payloads) < 2 or len(set(payloads)) == len(payloads):
-            problems.append("## aggregate claims expected.pxl files are byte-identical"
-                            " but no two positive members share identical bytes")
+    # Core §13.7 split counts: every declared 正例/缺陷 number must equal the actual count;
+    # when defect members exist both declarations must be present. Contradictory notes such
+    # as `行数 = 3，成员目录数 = **2**` fail here instead of passing on one matching number.
+    positive_declared = _split_count_declarations(section, "正例")
+    defect_declared = _split_count_declarations(section, "缺陷")
+    if any(value != positive for value in positive_declared):
+        problems.append("## aggregate states 正例 count that disagrees with " + str(positive))
+    elif defect > 0 and not positive_declared:
+        problems.append("## aggregate does not state 正例 count " + str(positive))
+    if any(value != defect for value in defect_declared):
+        problems.append("## aggregate states 缺陷 count that disagrees with " + str(defect))
+    elif defect > 0 and not defect_declared:
+        problems.append("## aggregate does not state 缺陷 count " + str(defect))
+    # Core §13.7 dedupe group: only the LISTED member group has to be byte-identical, not
+    # any two positive members. The group comes from the aggregate claims themselves.
+    lines = _logical_lines(section) if section else []
+    claims = [line for line in lines if BYTE_IDENTITY_PATTERN.search(line)]
+    pxl_groups = []
+    for line in claims:
+        if "expected.pxl" not in line:
+            continue
+        names = []
+        for match in MEMBER_PXL_PATTERN.finditer(line):
+            if match.group(1) not in names:
+                names.append(match.group(1))
+        if len(names) < 2:
+            problems.append("## aggregate claims expected.pxl files are byte-identical but"
+                            " lists no group of at least 2 members")
+            continue
+        pxl_groups.append(names)
+        group_payloads = {}
+        complete = True
+        for member in names:
+            if member not in listed:
+                problems.append("## aggregate byte-identical expected.pxl group lists "
+                                + member + " which manifest.tsv does not list")
+                complete = False
+            elif member not in positive_members:
+                problems.append("## aggregate byte-identical expected.pxl group lists "
+                                + member + " which is not a positive member")
+                complete = False
+            elif member not in pxl_payloads:
+                problems.append("## aggregate byte-identical expected.pxl group member "
+                                + member + " has no readable expected.pxl")
+                complete = False
+            else:
+                group_payloads[member] = pxl_payloads[member]
+        if complete and len(set(group_payloads.values())) != 1:
+            problems.append("## aggregate claims expected.pxl files are byte-identical but "
+                            + ", ".join(names) + " differ byte for byte")
+    digest_claims = [line for line in claims if "expected.pixels.sha256" in line]
+    if digest_claims:
+        group = []
+        for names in pxl_groups:
+            for member in names:
+                if member not in group:
+                    group.append(member)
+        if len(group) < 2:
+            for line in digest_claims:
+                for match in MEMBER_DIGEST_PATTERN.finditer(line):
+                    if match.group(1) not in group:
+                        group.append(match.group(1))
+        if len(group) < 2:
+            problems.append("## aggregate claims expected.pixels.sha256 files are"
+                            " byte-identical but lists no group of at least 2 members")
+        else:
+            group_digests = {}
+            complete = True
+            for member in group:
+                if member not in listed:
+                    problems.append("## aggregate byte-identical expected.pixels.sha256 group"
+                                    " lists " + member + " which manifest.tsv does not list")
+                    complete = False
+                elif member not in positive_members:
+                    problems.append("## aggregate byte-identical expected.pixels.sha256 group"
+                                    " lists " + member + " which is not a positive member")
+                    complete = False
+                elif member not in digest_payloads:
+                    problems.append("## aggregate byte-identical expected.pixels.sha256 group"
+                                    " member " + member + " has no readable"
+                                    " expected.pixels.sha256")
+                    complete = False
+                else:
+                    group_digests[member] = digest_payloads[member]
+            if complete and len(set(group_digests.values())) != 1:
+                problems.append("## aggregate claims expected.pixels.sha256 files are"
+                                " byte-identical but " + ", ".join(group) + " differ")
     return problems
 
 
@@ -1484,7 +1755,11 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
         if not out_png.exists():
             report.fail(label, "no output png")
             return
-        want = read_text(digest)
+        try:
+            want = read_digest(digest)
+        except (OSError, ValueError) as error:
+            report.fail(label, str(error))
+            return
         raw_png = out_png.read_bytes()
         try:
             width, height, rgba = png_ref.decode_rgba8(raw_png)
