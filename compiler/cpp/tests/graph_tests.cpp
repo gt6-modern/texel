@@ -550,6 +550,44 @@ void test_reference_syntax_precedes_invalid_symbol_default() {
         "reference in width is reported before the invalid symbol default");
 }
 
+void test_param_phase_priority() {
+  // 阶段 P（§11.2 行 3）的白名单外参引必须先于阶段 4 的 params 名字/成员集合检查。
+  const std::string width = R"("width":1)";
+  auto with_width_reference = [&width](const std::string& source) {
+    std::string doc = source;
+    doc.replace(doc.find(width), width.size(), R"("width":"$n")");
+    return doc;
+  };
+  DocSpec control;
+  control.params = R"({"n":{"type":"integer","default":1}})";
+  check(run({{"entry.pxl", document(control)}}).ok,
+        "param priority: valid control compiles");
+
+  DocSpec bad_name;
+  bad_name.params = R"({"B":{"type":"integer","default":1}})";
+  const Outcome name_only = run({{"entry.pxl", document(bad_name)}});
+  check(name_only.code == "PXL001", "param priority: invalid param name alone is PXL001");
+
+  const Outcome ref_only = run({{"entry.pxl", with_width_reference(document(control))}});
+  check(ref_only.code == "PXL012"
+        && ref_only.detail.find("参引 $n 出现在不允许的位置") != std::string::npos,
+        "param priority: forbidden width reference is PXL012");
+
+  DocSpec both;
+  both.params = R"({"n":{"type":"integer","default":1},"B":{"type":"integer","default":1}})";
+  const Outcome both_out = run({{"entry.pxl", with_width_reference(document(both))}});
+  check(both_out.code == "PXL012"
+        && both_out.detail.find("参引 $n 出现在不允许的位置") != std::string::npos,
+        "param priority: stage P reference precedes invalid param name");
+
+  DocSpec extra_member;
+  extra_member.params = R"({"n":{"type":"integer","default":1,"required":true}})";
+  const Outcome extra_out = run({{"entry.pxl", with_width_reference(document(extra_member))}});
+  check(extra_out.code == "PXL012"
+        && extra_out.detail.find("参引 $n 出现在不允许的位置") != std::string::npos,
+        "param priority: stage P reference precedes unexpected param member");
+}
+
 // 一份用 $p 绑定到名字的 stamp 文档：name 同时出现在 params 默认值与 sprites 键里。
 std::string sprite_stamp_document(const std::string& name, int op_count) {
   std::string ops = "[";
@@ -735,6 +773,7 @@ int main() {
   test_node_budget_counts_distinct_bindings();
   test_png_target_repeats_current_document_in_chain();
   test_reference_syntax_precedes_invalid_symbol_default();
+  test_param_phase_priority();
   test_long_sprite_name_cleanup();
   if (g_failures != 0) {
     std::printf("%d graph checks failed\n", g_failures);

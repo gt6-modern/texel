@@ -143,3 +143,4 @@ negative/neg-priority-003-over-002-declaration-count	negative	priority	entry.pxl
 negative/neg-priority-001-over-002-declaration-count	negative	priority	entry.pxl,error	257 个 params 声明 + 未定义顶层成员：阶段 3 的结构错先于阶段 6 的声明数上限。	PXL001:Extension §10.1 声明数上限属阶段 6;阶段 3 先报(issue #37)`n
 negative/neg-priority-001-over-002-declaration-count-op-member	negative	priority	entry.pxl,error	257 个 params 声明 + fill op 的多余成员：阶段 3 的结构错应当先于阶段 6 的声明数上限。	PXL001:Extension §10.1 声明数上限属于阶段 6;阶段 3 先报(issue #37)
 negative/neg-priority-001-over-002-declaration-count-token	negative	priority	entry.pxl,error	257 个 params 声明 + grid 行里的非法 token：阶段 5 的 token 检查应当先于阶段 6 的声明数上限。	PXL001:Extension §10.1 声明数上限属于阶段 6;阶段 5 先报(issue #37)
+negative/neg-priority-012-over-001-param-name	negative	priority	entry.pxl,error	width 里的白名单外参引 $n（阶段 P，PXL012）+ 非法参数名 B（阶段 4，PXL001）：阶段 P 先报。	PXL012:v1§6.2/v1§11.2 行3(参数阶段白名单外参引)先于行4(params 名字/成员集合)

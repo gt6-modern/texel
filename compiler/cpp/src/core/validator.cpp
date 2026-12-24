@@ -428,8 +428,15 @@ void check_symbol_defaults(const JsonValue& root, const std::vector<syntax::RawP
 
 void phase_params(const JsonValue& root, syntax::Skeleton& doc) {
   const JsonValue* params = member_of(root, "params");
+  if (params != nullptr && !params->is_object()) {
+    fail(codes::k001, "\"params\" 必须是对象");
+  }
+  // 阶段 P（§11.2 行 3）先于阶段 4 的 params 名字/成员集合检查：白名单外的参引必须报
+  // PXL012，不能被参数名或未定义字段的 PXL001 抢走（与 Java/Python 对齐）。
+  std::string where;
+  std::vector<std::string> parts;
+  scan_references(root, where, parts, "");
   if (params != nullptr) {
-    if (!params->is_object()) fail(codes::k001, "\"params\" 必须是对象");
     for (const auto& entry : params->members) {
       const std::string& name = entry.first;
       const JsonValue& value = entry.second;
@@ -465,9 +472,6 @@ void phase_params(const JsonValue& root, syntax::Skeleton& doc) {
       doc.params.push_back(std::move(param));
     }
   }
-  std::string where;
-  std::vector<std::string> parts;
-  scan_references(root, where, parts, "");
   check_symbol_defaults(root, doc.params);
 }
 
@@ -816,8 +820,9 @@ void phase_assets(const JsonValue& root, syntax::Skeleton& doc) {
         fail(codes::k001, "kind=png 的 asset 不得有 \"params\"");
       }
       for (const auto& member : params->members) {
-        const JsonValue& value = member.second;
-        if (value.kind == JsonKind::kNull || value.is_array() || value.is_object()) {
+        const JsonValue& param_value = member.second;
+        if (param_value.kind == JsonKind::kNull || param_value.is_array()
+            || param_value.is_object()) {
           fail(codes::k001, "asset \"" + name + "\" 的 params 值 \"" + member.first
                                + "\" 必须是常量或参引");
         }
