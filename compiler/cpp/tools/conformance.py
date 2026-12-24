@@ -361,7 +361,13 @@ def targets_of(case_dir):
             raise ValueError("form=bindings requires bindings.json with a targets array"
                              " of at least 2 targets: " + str(path))
         return [(None, {})]
-    loaded = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except RecursionError:
+        # A deeply nested bindings.json raises RecursionError, which is not a ValueError:
+        # callers catch ValueError per case, so translate it into a corpus failure instead
+        # of letting the whole gate abort with a traceback.
+        raise ValueError("bindings.json nesting too deep: " + str(path))
     if not isinstance(loaded, dict):
         raise ValueError("bindings.json is not an object: " + str(path))
     if "targets" in loaded:
@@ -465,13 +471,16 @@ def _case_asset_file(case_dir, logical):
         return None
     if any("\\" in segment or ":" in segment or "\x00" in segment for segment in segments):
         return None
-    root = case_dir.resolve()
     try:
+        root = case_dir.resolve()
         resolved = root.joinpath(*segments).resolve()
         resolved.relative_to(root)
+        if not resolved.is_file():
+            return None
     except (OSError, ValueError):
-        return None
-    if not resolved.is_file():
+        # Path.is_file() re-raises errors outside ENOENT/ENOTDIR/EBADF/ELOOP (on POSIX
+        # Python 3.12 that includes ENAMETOOLONG), so a declared asset path that cannot
+        # even be stat'ed is "not a file": discovery must not abort the whole gate.
         return None
     return resolved
 
@@ -620,6 +629,23 @@ EXTRACTION_SIDE_CODES = ("PXL005", "PXL006")
 RENDER_SIDE_CODES = tuple("PXL%03d" % number for number in (1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12))
 
 
+def _v1_header_missing_columns():
+    """Mandatory v1 index columns absent from an existing CONF/v1/CASES.tsv header.
+
+    Without a `case` column _case_index_row finds no row at all, so the row-level
+    required-column check would never run; the header is validated on its own. A corpus
+    with no v1 CASES.tsv at all is intentionally unindexed and yields [].
+    """
+    try:
+        rows = (CONF / "v1" / "CASES.tsv").read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        return []
+    if not rows:
+        return list(V1_INDEX_COLUMNS)
+    header = rows[0].split("\t")
+    return [column for column in V1_INDEX_COLUMNS if column not in header]
+
+
 def indexed_shape_problems(suite, case_dir):
     """Shape problems for one indexed corpus row, or [] when the shape is valid.
 
@@ -631,18 +657,26 @@ def indexed_shape_problems(suite, case_dir):
     """
     case_dir = Path(case_dir)
     row = _case_index_row(case_dir)
+    v1_missing = _v1_header_missing_columns() if suite == "v1" else []
     if row is None:
-        return []
+        # A v1 header that dropped `case` makes every row unlookupable; report the
+        # mandatory columns it is missing instead of silently treating the corpus as
+        # unindexed. An absent v1 CASES.tsv (v1_missing == []) stays intentional.
+        return ["v1 CASES.tsv is missing required column: " + column
+                for column in v1_missing]
     form = row.get("form") or ""
     problems = []
     if suite == "v1":
         # Extension §13.3.5: the v1 index mandatory columns are case/form/defect/expected/
         # notes. A header that drops one must fail every v1 indexed case, not silently skip
         # the validation that column carries. The base index has its own schema and is
-        # unaffected.
+        # unaffected. Header-level gaps are checked independently of row lookup above;
+        # a column absent only from this row mapping is reported here as well.
         for column in V1_INDEX_COLUMNS:
-            if column not in row:
-                problems.append("v1 CASES.tsv is missing required column: " + column)
+            if column not in row and column not in v1_missing:
+                v1_missing.append(column)
+        for column in v1_missing:
+            problems.append("v1 CASES.tsv is missing required column: " + column)
     base_batch = suite == "base" and form == "batch"
     declared_assets = _declared_asset_paths(case_dir) if suite != "base" else []
     if not base_batch:
@@ -1146,9 +1180,15 @@ TOTAL_COUNT_KEYWORD_PATTERN = _re.compile(
 ATTACHED_COUNT_PATTERN = _re.compile(
     r"(?:[=＝:：]|为|是)\s*\*{0,2}(\d+)\*{0,2}\s*个?")
 CLAUSE_SPLIT_PATTERN = _re.compile(r"[,，;；]")
-SPLIT_COUNT_TEMPLATE = (r"%s(?:成员)?(?:数|成员数|数量)?"
-                        r"\s*(?:(?:[=:：＝]|为|是)\s*)?(?:共|数量|数|合计)?\s*"
-                        r"\*{0,2}(\d+)\*{0,2}\s*个?")
+LIST_ITEM_PATTERN = _re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+SPLIT_LABEL_TEMPLATE = r"%s(?:成员)?(?:数量|数|成员数)?"
+SPLIT_FIRST_COUNT_PATTERN = _re.compile(
+    r"\s*(?:(?:[=＝:：]|为|是)\s*)?(?:共|数量|数|合计)?\s*"
+    r"\*{0,2}(\d+)\*{0,2}\s*个?")
+SPLIT_CHAINED_COUNT_PATTERN = _re.compile(
+    r"\s*(?:[=＝:：]|为|是)\s*(?:共|数量|数|合计)?\s*"
+    r"\*{0,2}(\d+)\*{0,2}\s*个?")
+SPLIT_DECLARES_PATTERN = _re.compile(r"\s*(?:[=＝:：]|为|是|共|合计)")
 
 
 def _fenced_lines(lines):
@@ -1203,9 +1243,12 @@ def _logical_lines(section):
     """Collapse soft-wrapped Markdown source lines into logical lines, skipping fences.
 
     Consecutive non-empty lines of one paragraph are joined with a single space, so a count
-    declaration wrapped as `行数 = 成员目录数` / `  = **2**` is still one declaration. Blank
-    lines, headings and table rows keep their boundaries. Fenced code blocks are ignored
-    entirely: example text inside a fence is not a count declaration.
+    declaration wrapped as `行数 = 成员目录数` / `  = **2**` is still one declaration. A
+    line that starts a Markdown list item (`- `, `* `, `+ `, `1. `, `1) `) starts a new
+    logical line instead: adjacent bullets are independent declarations, never a soft wrap
+    of the previous bullet. Blank lines, headings and table rows keep their boundaries.
+    Fenced code blocks are ignored entirely: example text inside a fence is not a count
+    declaration.
     """
     raw_lines = section.split("\n")
     mask = _fenced_lines(raw_lines)
@@ -1233,6 +1276,10 @@ def _logical_lines(section):
             flush()
             out.append(line)
             continue
+        if current and LIST_ITEM_PATTERN.match(raw):
+            # A new list item is its own logical line; indented continuation lines that do
+            # not start a list marker keep joining the previous logical line.
+            flush()
         current.append(line)
     flush()
     return out
@@ -1256,11 +1303,35 @@ def _member_count_declarations(section):
 
 
 def _split_count_declarations(section, label):
-    """Every 正例/缺陷 count the aggregate declares (with or without 个, optional **)."""
-    pattern = _re.compile(SPLIT_COUNT_TEMPLATE % label)
+    """Every 正例/缺陷 split-count number the aggregate declares, clause by clause.
+
+    A clause mentioning the label collects ALL numbers attached to it: the first may
+    follow the label directly (`正例成员 **2** 个`) or through `= / : / 为 / 是`, and
+    every further number needs its own connector, so the contradictory
+    `正例成员数 = **2** = **3**` yields [2, 3] and fails validation. A clause that opens a
+    declaration with a connector but carries no number yields None (malformed), so the
+    caller reports it as a disagreement; prose that merely mentions the label
+    (`§13.2a(正例)`) declares nothing.
+    """
+    label_pattern = _re.compile(SPLIT_LABEL_TEMPLATE % label)
     values = []
     for line in _logical_lines(section):
-        values.extend(int(match.group(1)) for match in pattern.finditer(line))
+        for clause in CLAUSE_SPLIT_PATTERN.split(line):
+            for match in label_pattern.finditer(clause):
+                position = match.end()
+                found = SPLIT_FIRST_COUNT_PATTERN.match(clause, position)
+                if found is None:
+                    if SPLIT_DECLARES_PATTERN.match(clause, position) is not None:
+                        values.append(None)
+                    continue
+                values.append(int(found.group(1)))
+                position = found.end()
+                while True:
+                    chained = SPLIT_CHAINED_COUNT_PATTERN.match(clause, position)
+                    if chained is None:
+                        break
+                    values.append(int(chained.group(1)))
+                    position = chained.end()
     return values
 
 
@@ -1423,6 +1494,19 @@ def _batch_metadata_problems(case_dir, rows, listed):
             for name in ("input.pxl", "entry.pxl"):
                 if (member_dir / name).exists():
                     problems.append("positive member " + member + " must not carry " + name)
+            if (member_dir / "bindings.json").exists():
+                # Core §13.3.4: a base positive member's only oracle is its single
+                # expected.pixels.sha256; named bindings targets would replace that
+                # mandatory default digest with per-target oracles.
+                try:
+                    member_targets = targets_of(member_dir)
+                except (OSError, ValueError) as error:
+                    problems.append("positive member " + member
+                                    + " bindings are invalid: " + str(error))
+                else:
+                    if any(target is not None for target, _values in member_targets):
+                        problems.append("positive member " + member
+                                        + " must not use named bindings targets")
             for oracle in pixel_oracle_names({path.name for path in member_dir.iterdir()
                                               if path.is_file()}):
                 oracle_path = member_dir / oracle
@@ -1621,6 +1705,9 @@ def _batch_member_problem(member_dir, probe):
             targets = targets_of(member_dir)
         except (OSError, ValueError, SystemExit) as error:
             return "member bindings are invalid: " + str(error)
+        if any(target is not None for target, _values in targets):
+            return ("positive member " + member_dir.name
+                    + " must not use named bindings targets")
         for target, _values in targets:
             if target is None:
                 digest = member_dir / "expected.pixels.sha256"
@@ -1864,6 +1951,12 @@ def check_case(binary, suite, case_dir, mode, report, tmpdir):
     deps = case_dir / "expected.dependencies.tsv"
     for target, values in targets_of(case_dir):
         label = name if target is None else name + "#" + target
+        if suite == "base" and target is not None:
+            # Core §13.3.4: the base suite has no bindings.json at all; a base positive
+            # must validate its single expected.pixels.sha256, never a named target oracle.
+            report.fail(label, "base positive case must not use named bindings targets;"
+                        " expected.pixels.sha256 is the only oracle")
+            return
         digest = (case_dir / ("expected." + target + ".pixels.sha256") if target is not None
                   else case_dir / "expected.pixels.sha256")
         if not digest.exists():

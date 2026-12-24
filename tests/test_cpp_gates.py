@@ -179,7 +179,9 @@ class ConformanceGateGuardTest(unittest.TestCase):
         self.assertEqual(1, code)
         self.assertIn("expected.pixels.sha256", out)
 
-    def test_batch_named_target_missing_oracle_is_failure(self):
+    def test_batch_named_target_is_rejected_for_positive_member(self):
+        # R18-1: a base positive member has exactly one oracle, expected.pixels.sha256;
+        # named bindings targets must fail even when the default digest file exists.
         corpus = self.make_corpus()
         batch = self.make_batch("batch-named-target", ["alpha"])
         member = batch / "members" / "alpha"
@@ -189,7 +191,9 @@ class ConformanceGateGuardTest(unittest.TestCase):
         (member / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
         self.assertEqual(1, code)
-        self.assertIn("expected.overlay.pixels.sha256", out)
+        self.assertIn("positive member alpha must not use named bindings targets", out)
+        self.assertIn("base positive case must not use named bindings targets", out)
+        self.assertNotIn("expected.overlay.pixels.sha256", out)
 
     def test_only_parent_batch_runs_member_targets(self):
         # (b) --only naming the batch parent must select its members, so a nonexistent
@@ -5015,6 +5019,442 @@ class RoundSeventeenConformanceTest(unittest.TestCase):
         problems = self.conformance.indexed_shape_problems("v1", case)
         self.assertTrue(any("single LF" in p for p in problems), problems)
 
+
+class RoundEighteenConformanceTest(unittest.TestCase):
+    """Round-18 findings: base named-target bindings, v1 header without `case`, adjacent
+    Markdown list items as independent aggregate declarations, chained split counts,
+    deeply nested bindings.json, and over-long declared asset paths."""
+
+    V1_HEADER = "case\tform\tdefect\texpected\tnotes\tcovers"
+    SAMPLE = "sample:item/material_family/copper/chain_overlay.png"
+    SAMPLE_REL = "item/material_family/copper/chain_overlay.png"
+    PXL = ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
+           '"palette":["00000000"]}')
+    PXL_ALT = ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
+               '"palette":["FF0000FF"]}')
+    BT = chr(96)
+
+    def setUp(self):
+        self.conformance = load("conformance")
+        shutil.rmtree(str(WORK), ignore_errors=True)
+        self.tmp = WORK / "round18" / str(os.getpid())
+        (self.tmp / "cases").mkdir(parents=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True)
+        self.conformance.CONF = self.tmp
+
+    def tearDown(self):
+        shutil.rmtree(str(self.tmp), ignore_errors=True)
+        shutil.rmtree(str(WORK), ignore_errors=True)
+
+    def write_index(self, suite, header, rows):
+        target = (self.tmp / "CASES.tsv" if suite == "base"
+                  else self.tmp / "v1" / "CASES.tsv")
+        target.write_text(header + "\n" + "".join(row + "\n" for row in rows),
+                          encoding="utf-8")
+
+    def write_case(self, suite, name, files):
+        base = (self.tmp / "cases" if suite == "base"
+                else self.tmp / "v1" / "cases") / name
+        base.mkdir(parents=True, exist_ok=True)
+        for fname, data in files.items():
+            path = base / fname
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(data, bytes):
+                path.write_bytes(data)
+            else:
+                path.write_bytes(data.encode("utf-8"))
+        return base
+
+    def v1_row(self, name, form, expected="-", notes="-", defect="-", covers="-"):
+        return "\t".join([name, form, defect, expected, notes, covers])
+
+    def q(self, text):
+        return self.BT + text + self.BT
+
+    def run_main(self, *extra):
+        argv = sys.argv
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            sys.argv = ["conformance.py", "--conformance-dir", str(self.tmp),
+                        "--work-dir", str(self.tmp / "work")] + list(extra)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = self.conformance.main()
+        finally:
+            sys.argv = argv
+        return code, out.getvalue(), err.getvalue()
+
+    def install_compile_run(self, width=4, height=4, rgba=None):
+        rgba = bytes(width * height * 4) if rgba is None else rgba
+        digest = hashlib.sha256(rgba).hexdigest()
+        png = minimal_png(width, height, rgba)
+        calls = []
+
+        def fake(binary, argv, workdir):
+            calls.append(list(argv))
+            if argv and argv[0] == "decode":
+                return 0, str(width) + " " + str(height) + "\n" + digest + "\n", ""
+            if argv and argv[0] == "compile":
+                Path(argv[argv.index("-o") + 1]).write_bytes(png)
+                if "--deps" in argv:
+                    deps_src = Path(workdir) / "expected.dependencies.tsv"
+                    if deps_src.is_file():
+                        Path(argv[argv.index("--deps") + 1]).write_bytes(
+                            deps_src.read_bytes())
+                return 0, "", ""
+            return 0, "", ""
+
+        self.conformance.run = fake
+        return calls, digest, png
+
+    def write_batch(self, name, notes, members):
+        lines = ["member\tinput\tencoding\tcolors"]
+        for member, spec in members.items():
+            lines.append(member + "\t" + self.SAMPLE + "\t"
+                         + spec.get("encoding", "char") + "\t" + spec.get("colors", "1"))
+        files = {"notes.md": notes, "manifest.tsv": "\n".join(lines) + "\n"}
+        batch = self.write_case("base", name, files)
+        rgba = bytes(4 * 4 * 4)
+        for member, spec in members.items():
+            directory = batch / "members" / member
+            directory.mkdir(parents=True, exist_ok=True)
+            if spec.get("defect"):
+                (directory / "input.png").write_bytes(minimal_png(4, 4, rgba))
+                (directory / "expected.error").write_bytes(
+                    spec.get("error", "PXL006\n").encode("utf-8"))
+            else:
+                (directory / "expected.pxl").write_bytes(
+                    spec.get("pxl", self.PXL.encode("utf-8")))
+                (directory / "input.png").write_bytes(minimal_png(4, 4, rgba))
+                digest = spec.get("digest", hashlib.sha256(rgba).hexdigest() + "\n")
+                (directory / "expected.pixels.sha256").write_bytes(digest.encode("utf-8"))
+            (directory / "notes.md").write_bytes(
+                spec.get("notes", "- 来源:" + self.q(self.SAMPLE_REL) + "\n").encode("utf-8"))
+        self.write_index("base", "case\tform", [name + "\tbatch"])
+        return batch
+
+    def batch_rows(self, batch):
+        lines = (batch / "manifest.tsv").read_text(encoding="utf-8").splitlines()
+        header = lines[0].split("\t")
+        return [dict(zip(header, line.split("\t"))) for line in lines[1:] if line]
+
+    def batch_problems(self, batch):
+        rows = self.batch_rows(batch)
+        return self.conformance._batch_metadata_problems(
+            batch, rows, [row["member"] for row in rows])
+
+    def test_base_single_named_targets_bypasses_default_digest(self):
+        rgba = bytes(4 * 4 * 4)
+        good = hashlib.sha256(rgba).hexdigest()
+        self.write_index("base", "case\tform", ["named-single\tsingle"])
+        case = self.write_case("base", "named-single", {
+            "expected.pxl": self.PXL,
+            "input.png": minimal_png(4, 4, rgba),
+            "expected.pixels.sha256": "0" * 64 + "\n",
+            "bindings.json": json.dumps({"targets": [
+                {"name": "overlay", "bindings": {}}]}),
+            "notes.md": "notes\n",
+        })
+        calls, _d, _p = self.install_compile_run(rgba=rgba)
+        for digest in ("0" * 64 + "\n", good + "\n"):
+            (case / "expected.pixels.sha256").write_bytes(digest.encode("ascii"))
+            calls.clear()
+            code, out, _err = self.run_main("--binary", "stub")
+            self.assertEqual(1, code, out)
+            self.assertIn("base positive case must not use named bindings targets;"
+                          " expected.pixels.sha256 is the only oracle", out)
+            self.assertEqual([], [args for args in calls if args and args[0] == "compile"],
+                             "named targets must fail before any compile")
+        (case / "expected.pixels.sha256").unlink()
+        (self.tmp / "CASES.tsv").unlink()
+        calls.clear()
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("base positive case must not use named bindings targets", out)
+        self.assertEqual([], [args for args in calls if args and args[0] == "compile"])
+
+    def test_base_batch_positive_member_named_targets_fails_metadata(self):
+        base_hex = hashlib.sha256(bytes(4 * 4 * 4)).hexdigest()
+        shared = self.PXL.encode("utf-8")
+        notes = ("## aggregate\n\n- " + self.q("manifest.tsv")
+                 + " 行数 = 成员目录数 = **2**;\n"
+                 "- 正例成员数 = **2**, 缺陷成员数 = **0**\n")
+        batch = self.write_batch("batch-named-member", notes, {
+            "alpha": {"pxl": shared, "digest": base_hex + "\n"},
+            "beta": {"pxl": shared, "digest": base_hex + "\n"},
+        })
+        self.assertEqual([], self.batch_problems(batch))
+        alpha = batch / "members" / "alpha"
+        (alpha / "bindings.json").write_text(
+            '{"targets": [{"name": "overlay", "bindings": {}}]}', encoding="utf-8")
+        problems = self.batch_problems(batch)
+        self.assertTrue(any("positive member alpha must not use named bindings targets" in p
+                            for p in problems), problems)
+        self.assertIn("must not use named bindings targets",
+                      self.conformance._batch_member_problem(alpha, "no-probe"))
+        self.install_compile_run()
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("positive member alpha must not use named bindings targets", out)
+        self.assertNotIn("metadata checks passed", out)
+
+    def test_base_negative_with_named_bindings_targets_still_runs(self):
+        self.write_case("base", "negative/neg-bound-targets", {
+            "input.pxl": self.PXL,
+            "expected.error": "PXL006\n",
+            "notes.md": "notes\n",
+            "bindings.json": json.dumps({"targets": [
+                {"name": "one", "bindings": {"slot": 1}},
+                {"name": "two", "bindings": {"slot": 2}}]}),
+        })
+        calls = []
+        self.conformance.run = lambda binary, argv, workdir: (
+            calls.append(list(argv)), (3, "", "PXL006: rejected\n"))[1]
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(0, code, out)
+        self.assertIn("passed 1, skipped 0, failed 0", out)
+        self.assertEqual(4, len(calls), calls)
+        self.assertEqual(2, sum(1 for args in calls if args and args[0] == "check"), calls)
+
+    def test_v1_bindings_form_named_targets_still_validate_per_target(self):
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("bound-v1", "bindings", "entry.pxl"),
+        ])
+        self.write_case("v1", "bound-v1", {
+            "entry.pxl": self.PXL,
+            "expected.one.pixels.sha256": digest + "\n",
+            "expected.two.pixels.sha256": digest + "\n",
+            "bindings.json": json.dumps({"targets": [
+                {"name": "one", "bindings": {"slot": 1}},
+                {"name": "two", "bindings": {"slot": 2}}]}),
+            "notes.md": "notes\n",
+        })
+        calls, _d, _p = self.install_compile_run(rgba=rgba)
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(0, code, out)
+        self.assertIn("passed 1, skipped 0, failed 0", out)
+        self.assertEqual(2, len(calls), calls)
+
+    def test_v1_header_without_case_column_fails_every_case(self):
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        self.write_index("v1", "form\tdefect\texpected\tnotes", [
+            "single\t-\tentry.pxl,pixels\t-",
+        ])
+        case = self.write_case("v1", "single-ok", {
+            "entry.pxl": '{"width": 4, "height": 4}',
+            "notes.md": "notes\n",
+            "expected.pixels.sha256": digest + "\n",
+        })
+        problems = self.conformance.indexed_shape_problems("v1", case)
+        self.assertIn("v1 CASES.tsv is missing required column: case", problems)
+        calls, _d, _p = self.install_compile_run(rgba=rgba)
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/single-ok: v1 CASES.tsv is missing required column: case",
+                      out)
+        self.assertEqual([], calls)
+
+    def test_v1_unindexed_corpus_without_cases_tsv_still_passes(self):
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        self.write_case("v1", "single-unindexed", {
+            "entry.pxl": '{"width": 4, "height": 4}',
+            "notes.md": "notes\n",
+            "expected.pixels.sha256": digest + "\n",
+        })
+        self.install_compile_run(rgba=rgba)
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(0, code, out)
+        self.assertIn("passed 1, skipped 0, failed 0", out)
+
+    def test_adjacent_markdown_list_items_are_independent_declarations(self):
+        base_hex = hashlib.sha256(bytes(4 * 4 * 4)).hexdigest()
+        shared = self.PXL.encode("utf-8")
+        notes = ("## aggregate\n\n"
+                 "- 行数 = 成员目录数 = **2**\n"
+                 "- 正例成员数 = **2**\n"
+                 "- 缺陷成员数 = **0**\n")
+        batch = self.write_batch("batch-adjacent", notes, {
+            "alpha": {"pxl": shared, "digest": base_hex + "\n"},
+            "beta": {"pxl": shared, "digest": base_hex + "\n"},
+        })
+        self.assertEqual([2], self.conformance._member_count_declarations(notes))
+        self.assertEqual([2], self.conformance._split_count_declarations(notes, "正例"))
+        self.assertEqual([0], self.conformance._split_count_declarations(notes, "缺陷"))
+        self.assertEqual([], self.batch_problems(batch))
+        self.install_compile_run(rgba=bytes(4 * 4 * 4))
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(0, code, out)
+        self.assertIn("passed 2, skipped 0, failed 0", out)
+        self.assertIn("metadata checks passed 1", out)
+        wrapped = ("## aggregate\n\n"
+                   "- 行数 = 成员目录数\n  = **2**\n"
+                   "- 正例成员数 = **2**\n"
+                   "- 缺陷成员数 = **0**\n")
+        (batch / "notes.md").write_bytes(wrapped.encode("utf-8"))
+        self.assertEqual([], self.batch_problems(batch))
+        four = self.write_batch("batch-two-groups", (
+            "## aggregate\n\n"
+            "- 行数 = 成员目录数 = **4**\n"
+            "- 正例成员数 = **4**\n"
+            "- 缺陷成员数 = **0**\n"
+            "- " + self.q("members/alpha/expected.pxl") + " 与 "
+            + self.q("members/beta/expected.pxl") + " 必须逐字节相同\n"
+            "- " + self.q("members/gamma/expected.pxl") + " 与 "
+            + self.q("members/delta/expected.pxl") + " 必须逐字节相同\n"), {
+            "alpha": {"pxl": shared, "digest": base_hex + "\n"},
+            "beta": {"pxl": shared, "digest": base_hex + "\n"},
+            "gamma": {"pxl": self.PXL_ALT.encode("utf-8"), "digest": base_hex + "\n"},
+            "delta": {"pxl": self.PXL_ALT.encode("utf-8"), "digest": base_hex + "\n"},
+        })
+        self.assertEqual([], self.batch_problems(four))
+        contradiction = ("## aggregate\n\n"
+                         "- 行数 = 成员目录数 = **4** = **5**\n"
+                         "- 正例成员数 = **4**\n"
+                         "- 缺陷成员数 = **0**\n")
+        (four / "notes.md").write_bytes(contradiction.encode("utf-8"))
+        problems = self.batch_problems(four)
+        self.assertTrue(any("does not state member count 4" in p for p in problems),
+                        problems)
+
+    def test_chained_split_counts_collect_every_attached_number(self):
+        base_hex = hashlib.sha256(bytes(4 * 4 * 4)).hexdigest()
+        shared = self.PXL.encode("utf-8")
+        batch = self.write_batch("batch-split-chain", "## aggregate\n", {
+            "alpha": {"pxl": shared, "digest": base_hex + "\n"},
+            "beta": {"pxl": shared, "digest": base_hex + "\n"},
+        })
+
+        def problems_for(notes):
+            (batch / "notes.md").write_bytes(notes.encode("utf-8"))
+            return self.batch_problems(batch)
+
+        chained = ("## aggregate\n\n"
+                   "- 行数 = 成员目录数 = **2**;\n"
+                   "- 正例成员数 = **2** = **3**, 缺陷成员数 = **0**\n")
+        declared = self.conformance._split_count_declarations(chained, "正例")
+        self.assertIn(2, declared)
+        self.assertIn(3, declared)
+        problems = problems_for(chained)
+        self.assertTrue(any("正例 count that disagrees with 2" in p for p in problems),
+                        problems)
+        problems = problems_for(
+            "## aggregate\n\n"
+            "- 行数 = 成员目录数 = **2**;\n"
+            "- 正例成员数 = **2**, 缺陷成员数 = **0** = **1**\n")
+        self.assertTrue(any("缺陷 count that disagrees with 0" in p for p in problems),
+                        problems)
+        self.assertEqual([], problems_for(
+            "## aggregate\n\n"
+            "- 行数 = 成员目录数 = **2**;\n"
+            "- 正例成员数 = **2**, 缺陷成员数 = **0**\n"))
+        self.assertEqual([], problems_for(
+            "## aggregate\n\n"
+            "- 行数 = 成员目录数 = **2**;\n"
+            "- 正例成员数 = **2** = **2**, 缺陷成员数 = **0** = **0**\n"))
+        real_style = ("## aggregate\n\n"
+                      "2. 往返正例成员 **245** 个,已知缺陷成员 **10** 个,**245 + 10 = 255**;\n"
+                      "3. 每个成员按 §13.2a(正例)或 §13.2c(缺陷成员)各自通过。\n")
+        self.assertEqual([245],
+                         self.conformance._split_count_declarations(real_style, "正例"))
+        self.assertEqual([10],
+                         self.conformance._split_count_declarations(real_style, "缺陷"))
+
+    def test_deeply_nested_bindings_json_fails_per_case_without_traceback(self):
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        deep = "[" * 10000 + "]" * 10000
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("a-pending-deep", "single", "-", "pending: wait"),
+            self.v1_row("zz-valid", "single", "entry.pxl,pixels"),
+        ])
+        pending = self.write_case("v1", "a-pending-deep", {
+            "entry.pxl": "{}",
+            "notes.md": "pending: wait\n",
+            "bindings.json": deep,
+        })
+        with self.assertRaises(ValueError) as raised:
+            self.conformance.targets_of(pending)
+        self.assertIn("bindings.json nesting too deep", str(raised.exception))
+        self.write_case("v1", "zz-valid", {
+            "entry.pxl": self.PXL,
+            "expected.pixels.sha256": digest + "\n",
+            "notes.md": "notes\n",
+        })
+        calls, _d, _p = self.install_compile_run(rgba=rgba)
+        code, out, err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out + err)
+        self.assertIn("bindings.json nesting too deep", out)
+        self.assertIn("FAIL v1/a-pending-deep", out)
+        self.assertNotIn("Traceback", out + err)
+        self.assertEqual(1, len(calls), calls)
+        self.assertIn("zz-valid", " ".join(calls[0]))
+
+        determinism = load("determinism")
+        determinism.corpus.CONF = self.tmp
+        det_calls = []
+
+        def det_fake(binary, args, cwd, extra_env=None):
+            det_calls.append(list(args))
+            Path(args[args.index("-o") + 1]).write_bytes(minimal_png(4, 4, rgba))
+            return 0, b"", b""
+
+        determinism.run = det_fake
+        argv = sys.argv
+        det_out = io.StringIO()
+        try:
+            sys.argv = ["determinism.py", "--binary", "stub",
+                        "--conformance-dir", str(self.tmp),
+                        "--work-dir", str(self.tmp / "detwork")]
+            with contextlib.redirect_stdout(det_out), contextlib.redirect_stderr(io.StringIO()):
+                det_code = determinism.main()
+        finally:
+            sys.argv = argv
+        self.assertEqual(1, det_code, det_out.getvalue())
+        self.assertIn("invalid bindings", det_out.getvalue())
+        self.assertIn("bindings.json nesting too deep", det_out.getvalue())
+        self.assertIn("targets 1, skipped 0, nondeterministic 1", det_out.getvalue())
+        self.assertNotIn("Traceback", det_out.getvalue())
+
+        differential = load("differential")
+        differential.corpus.CONF = self.tmp
+        diff_calls = []
+
+        def diff_fake(command, args, cwd):
+            diff_calls.append(list(args))
+            return 0, b"same", b""
+
+        differential.run = diff_fake
+        argv = sys.argv
+        diff_out = io.StringIO()
+        try:
+            sys.argv = ["differential.py", "--cpp", "fake-cpp", "--java", "fake-java",
+                        "--conformance-dir", str(self.tmp)]
+            with contextlib.redirect_stdout(diff_out):
+                diff_code = differential.main()
+        finally:
+            sys.argv = argv
+        self.assertEqual(1, diff_code, diff_out.getvalue())
+        self.assertIn("MISMATCH v1/a-pending-deep", diff_out.getvalue())
+        self.assertIn("invalid bindings", diff_out.getvalue())
+        self.assertIn("compared 1, mismatches 1", diff_out.getvalue())
+        self.assertEqual(2, len(diff_calls), diff_calls)
+        self.assertIn("entry.pxl", diff_calls[0])
+
+    def test_overlong_declared_asset_path_is_treated_as_not_a_file(self):
+        long_name = "a" * 300 + ".png"
+        case = self.write_case("v1", "neg-long-asset", {
+            "entry.pxl": json.dumps({"assets": {"a": {"kind": "png", "path": long_name}}}),
+            "expected.error": "PXL006\n",
+            "notes.md": "notes\n",
+        })
+        self.assertIsNone(self.conformance._case_asset_file(case, long_name))
+        self.assertEqual([long_name], self.conformance._declared_asset_paths(case))
+        from unittest import mock
+        with mock.patch.object(Path, "is_file", side_effect=OSError(36, "File name too long")):
+            self.assertIsNone(self.conformance._case_asset_file(case, "entry.pxl"))
 
 if __name__ == "__main__":
     unittest.main()
