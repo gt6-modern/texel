@@ -1,5 +1,7 @@
 package io.github.texel.core;
 
+import java.util.Map;
+
 /**
  * PXL 文本 → 可渲染文档。
  *
@@ -40,6 +42,13 @@ public final class PxlParser {
         requireFormat(root);
         long version = versionOf(root);
         if (version == 1L) {
+            // 声明阶段（§6.3 / §11.2 行 3）先于结构/数值阶段：与 PxlCompiler.loadNode
+            // 同序执行不依赖 bindings 的声明校验，否则 257 个参数 + 末项缺 type 会
+            // 在阶段 6 先报 PXL002，而不是声明阶段的 PXL001/PXL012。
+            Map<String, Params.Decl> declarations = Params.parse(root);
+            Params.scanReferences(root);
+            Params.validateSymbolDefaults(declarations, root.members.get("assets"),
+                    root.members.get("sprites"));
             Doc doc = Validator.validate(document, root, true);
             return new Renderer(doc);
         }

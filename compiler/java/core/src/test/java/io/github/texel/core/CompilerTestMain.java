@@ -1069,6 +1069,45 @@ public final class CompilerTestMain {
                             "PxlParser.parse 的 257 个默认参数报 PXL002");
                     contains(failure.getMessage(), "257", "PXL002 必须给出声明数");
                 }
+                // 声明阶段（缺 type 是 PXL001、默认值类型错是 PXL012）优先于阶段 6 的
+                // 声明数上限 PXL002：256/257 × {合法, 末项缺 type, 末项 integer default true}。
+                for (int count : new int[] {256, 257}) {
+                    for (int mode = 0; mode < 3; mode++) {
+                        StringBuilder declared = new StringBuilder();
+                        for (int index = 0; index < count; index++) {
+                            if (index > 0) {
+                                declared.append(',');
+                            }
+                            declared.append("\"p").append(index).append("\":");
+                            if (index < count - 1 || mode == 0) {
+                                declared.append("{\"type\":\"integer\",\"default\":0}");
+                            } else if (mode == 1) {
+                                declared.append("{\"default\":0}");
+                            } else {
+                                declared.append("{\"type\":\"integer\",\"default\":true}");
+                            }
+                        }
+                        String probe = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                                + "\"encoding\":\"char\",\"palette\":[\"FFFFFFFF\"],"
+                                + "\"params\":{" + declared + "},"
+                                + "\"layers\":[{\"name\":\"base\",\"blend\":\"normal\","
+                                + "\"ops\":[{\"op\":\"fill\",\"slot\":1}]}]}";
+                        String expected = mode == 0
+                                ? (count == 256 ? null : Codes.PXL002)
+                                : (mode == 1 ? Codes.PXL001 : Codes.PXL012);
+                        String label = "PxlParser.parse " + count + " params mode " + mode;
+                        if (expected == null) {
+                            PxlParser.parse(probe.getBytes(UTF8));
+                        } else {
+                            try {
+                                PxlParser.parse(probe.getBytes(UTF8));
+                                throw new AssertionError(label + " 必须以 " + expected + " 失败");
+                            } catch (PxlFormatException failure) {
+                                equal(expected, failure.code(), label);
+                            }
+                        }
+                    }
+                }
                 StringBuilder assets = new StringBuilder();
                 for (int index = 0; index < 4097; index++) {
                     if (index > 0) {
