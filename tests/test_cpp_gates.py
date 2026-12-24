@@ -6648,5 +6648,263 @@ class RoundTwentyOneConformanceTest(unittest.TestCase):
         self.assertEqual(657, total)
 
 
+class RoundTwentyTwoConformanceTest(unittest.TestCase):
+    """Round-22 findings: multiple predicate-first claims on one comma-separated line are
+    separate groups, and unquoted provenance paths keep their hyphens."""
+
+    SAMPLE = "sample:item/material-family/copper/chain-overlay.png"
+    SAMPLE_REL = "item/material-family/copper/chain-overlay.png"
+    OTHER_REL = "item/material-family/wood/chain-overlay.png"
+    UNDERSCORE_SAMPLE = "sample:item/material_family/wood/chain_overlay.png"
+    UNDERSCORE_REL = "item/material_family/wood/chain_overlay.png"
+    PXL = ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
+           '"palette":["00000000"]}')
+    PXL_ALT = ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
+               '"palette":["FF0000FF"]}')
+    BT = chr(96)
+
+    def setUp(self):
+        self.conformance = load("conformance")
+        shutil.rmtree(str(WORK), ignore_errors=True)
+        self.tmp = WORK / "round22" / str(os.getpid())
+        (self.tmp / "cases").mkdir(parents=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True)
+        self.conformance.CONF = self.tmp
+
+    def tearDown(self):
+        shutil.rmtree(str(self.tmp), ignore_errors=True)
+        shutil.rmtree(str(WORK), ignore_errors=True)
+
+    def q(self, text):
+        return self.BT + text + self.BT
+
+    def header(self, count):
+        return ("## aggregate\n\n"
+                "- 行数 = 成员目录数 = **" + str(count) + "**\n"
+                "- 正例成员数 = **" + str(count) + "**\n"
+                "- 缺陷成员数 = **0**\n")
+
+    def write_batch(self, name, notes, members, sample=None):
+        sample = sample or self.SAMPLE
+        rel = sample[len("sample:"):] if sample.startswith("sample:") else sample
+        lines = ["member\tinput\tencoding\tcolors"]
+        for member, spec in members.items():
+            lines.append(member + "\t" + sample + "\t"
+                         + spec.get("encoding", "char") + "\t" + spec.get("colors", "1"))
+        batch = self.tmp / "cases" / name
+        batch.mkdir(parents=True, exist_ok=True)
+        (batch / "notes.md").write_text(notes, encoding="utf-8")
+        (batch / "manifest.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        default_rgba = bytes(4 * 4 * 4)
+        for member, spec in members.items():
+            directory = batch / "members" / member
+            directory.mkdir(parents=True, exist_ok=True)
+            rgba = spec.get("rgba", default_rgba)
+            pxl = spec.get("pxl", self.PXL)
+            (directory / "expected.pxl").write_bytes(
+                pxl.encode("utf-8") if isinstance(pxl, str) else pxl)
+            (directory / "input.png").write_bytes(minimal_png(4, 4, rgba))
+            digest = spec.get("digest", hashlib.sha256(rgba).hexdigest() + "\n")
+            (directory / "expected.pixels.sha256").write_bytes(digest.encode("utf-8"))
+            (directory / "notes.md").write_bytes(
+                spec.get("notes", "- 来源:" + self.q(rel) + "\n")
+                .encode("utf-8"))
+        return batch
+
+    def batch_rows(self, batch):
+        lines = (batch / "manifest.tsv").read_text(encoding="utf-8").splitlines()
+        header = lines[0].split("\t")
+        return [dict(zip(header, line.split("\t"))) for line in lines[1:] if line]
+
+    def batch_problems(self, batch):
+        rows = self.batch_rows(batch)
+        return self.conformance._batch_metadata_problems(
+            batch, rows, [row["member"] for row in rows])
+
+    # R22-5: two predicate-first claims on one comma-separated line are two groups.
+    def test_predicate_first_two_group_comma_claim_validates_each_group(self):
+        claim = ("- byte-identical: "
+                 + self.q("members/alpha/expected.pixels.sha256") + ", "
+                 + self.q("members/beta/expected.pixels.sha256") + ", byte-identical: "
+                 + self.q("members/gamma/expected.pixels.sha256") + ", "
+                 + self.q("members/delta/expected.pixels.sha256") + "\n")
+        units = self.conformance._claim_units(claim.strip())
+        self.assertEqual(2, len(units), units)
+        self.assertIn("members/alpha/", units[0])
+        self.assertIn("members/beta/", units[0])
+        self.assertNotIn("members/gamma/", units[0])
+        self.assertIn("members/gamma/", units[1])
+        self.assertIn("members/delta/", units[1])
+        self.assertNotIn("members/alpha/", units[1])
+        rgba1 = bytes(4 * 4 * 4)
+        rgba2 = bytes([7]) * (4 * 4 * 4)
+        rgba3 = bytes([9]) * (4 * 4 * 4)
+        valid = self.write_batch("batch-r22-predicate-first-valid", self.header(4) + claim, {
+            "alpha": {"pxl": self.PXL, "rgba": rgba1},
+            "beta": {"pxl": self.PXL, "rgba": rgba1},
+            "gamma": {"pxl": self.PXL_ALT, "rgba": rgba2},
+            "delta": {"pxl": self.PXL_ALT, "rgba": rgba2},
+        })
+        self.assertEqual([], self.batch_problems(valid))
+        wrong = self.write_batch("batch-r22-predicate-first-wrong", self.header(4) + claim, {
+            "alpha": {"pxl": self.PXL, "rgba": rgba1},
+            "beta": {"pxl": self.PXL, "rgba": rgba1},
+            "gamma": {"pxl": self.PXL_ALT, "rgba": rgba2},
+            "delta": {"pxl": self.PXL_ALT, "rgba": rgba3},
+        })
+        problems = self.batch_problems(wrong)
+        self.assertTrue(any("gamma, delta differ" in p for p in problems), problems)
+        self.assertFalse(any("alpha, beta, gamma, delta" in p for p in problems), problems)
+        # The same two-group shape over PXL claims splits independently too.
+        pxl_claim = ("- byte-identical: "
+                     + self.q("members/alpha/expected.pxl") + ", "
+                     + self.q("members/beta/expected.pxl") + ", byte-identical: "
+                     + self.q("members/gamma/expected.pxl") + ", "
+                     + self.q("members/delta/expected.pxl") + "\n")
+        self.assertEqual(2, len(self.conformance._claim_units(pxl_claim.strip())))
+        valid_pxl = self.write_batch("batch-r22-predicate-first-pxl-valid",
+                                     self.header(4) + pxl_claim, {
+                                         "alpha": {"pxl": self.PXL},
+                                         "beta": {"pxl": self.PXL},
+                                         "gamma": {"pxl": self.PXL_ALT},
+                                         "delta": {"pxl": self.PXL_ALT},
+                                     })
+        self.assertEqual([], self.batch_problems(valid_pxl))
+        wrong_pxl = self.write_batch("batch-r22-predicate-first-pxl-wrong",
+                                     self.header(4) + pxl_claim, {
+                                         "alpha": {"pxl": self.PXL},
+                                         "beta": {"pxl": self.PXL},
+                                         "gamma": {"pxl": self.PXL_ALT},
+                                         "delta": {"pxl": self.PXL},
+                                     })
+        problems = self.batch_problems(wrong_pxl)
+        self.assertTrue(any("gamma, delta differ" in p for p in problems), problems)
+
+    # R22-5: a single predicate-first comma member list stays one group.
+    def test_single_predicate_first_comma_member_list_stays_one_group(self):
+        claim = ("- byte-identical: "
+                 + self.q("members/alpha/expected.pixels.sha256") + ", "
+                 + self.q("members/beta/expected.pixels.sha256") + ", "
+                 + self.q("members/gamma/expected.pixels.sha256") + "\n")
+        self.assertEqual(1, len(self.conformance._claim_units(claim.strip())))
+        rgba1 = bytes(4 * 4 * 4)
+        rgba2 = bytes([7]) * (4 * 4 * 4)
+        valid = self.write_batch("batch-r22-single-valid", self.header(3) + claim, {
+            "alpha": {"rgba": rgba1},
+            "beta": {"rgba": rgba1},
+            "gamma": {"rgba": rgba1},
+        })
+        self.assertEqual([], self.batch_problems(valid))
+        wrong = self.write_batch("batch-r22-single-wrong", self.header(3) + claim, {
+            "alpha": {"rgba": rgba1},
+            "beta": {"rgba": rgba1},
+            "gamma": {"rgba": rgba2},
+        })
+        problems = self.batch_problems(wrong)
+        self.assertTrue(any("alpha, beta, gamma differ" in p for p in problems), problems)
+
+    # R22-5: existing predicate-last, and-list, semicolon and chained controls hold.
+    def test_existing_dedupe_claim_controls_still_pass(self):
+        rgba1 = bytes(4 * 4 * 4)
+        rgba2 = bytes([7]) * (4 * 4 * 4)
+        digest1 = hashlib.sha256(rgba1).hexdigest() + "\n"
+        predicate_last = ("- " + self.q("members/alpha/expected.pxl") + " 与 "
+                          + self.q("members/beta/expected.pxl") + " 必须逐字节相同，"
+                          + self.q("members/gamma/expected.pxl") + " 与 "
+                          + self.q("members/delta/expected.pxl") + " 也必须逐字节相同\n")
+        self.assertEqual(2, len(self.conformance._claim_units(predicate_last.strip())))
+        batch = self.write_batch("batch-r22-controls-predicate-last",
+                                 self.header(4) + predicate_last, {
+                                     "alpha": {"pxl": self.PXL},
+                                     "beta": {"pxl": self.PXL},
+                                     "gamma": {"pxl": self.PXL_ALT},
+                                     "delta": {"pxl": self.PXL_ALT},
+                                 })
+        self.assertEqual([], self.batch_problems(batch))
+        and_claim = ("- byte-identical digests: "
+                     + self.q("members/alpha/expected.pixels.sha256") + " and "
+                     + self.q("members/beta/expected.pixels.sha256") + "\n")
+        self.assertEqual(1, len(self.conformance._claim_units(and_claim.strip())))
+        batch = self.write_batch("batch-r22-controls-and", self.header(2) + and_claim, {
+            "alpha": {"rgba": rgba1},
+            "beta": {"rgba": rgba1},
+        })
+        self.assertEqual([], self.batch_problems(batch))
+        semicolon = ("- " + self.q("members/alpha/expected.pixels.sha256") + " 与 "
+                     + self.q("members/beta/expected.pixels.sha256") + " 必须逐字节相同；"
+                     + self.q("members/gamma/expected.pixels.sha256") + " 与 "
+                     + self.q("members/delta/expected.pixels.sha256")
+                     + " 必须逐字节相同。\n")
+        self.assertEqual(2, len(self.conformance._claim_units(semicolon.strip())))
+        batch = self.write_batch("batch-r22-controls-semicolon", self.header(4) + semicolon, {
+            "alpha": {"rgba": rgba1},
+            "beta": {"rgba": rgba1},
+            "gamma": {"rgba": rgba2},
+            "delta": {"rgba": rgba2},
+        })
+        self.assertEqual([], self.batch_problems(batch))
+        chained = ("- " + self.q("members/alpha/expected.pxl") + " 与 "
+                   + self.q("members/beta/expected.pxl") + " 必须逐字节相同，两份 "
+                   + self.q("expected.pixels.sha256") + " 也必须逐字节相同\n")
+        self.assertEqual(2, len(self.conformance._claim_units(chained.strip())))
+        batch = self.write_batch("batch-r22-controls-chained", self.header(2) + chained, {
+            "alpha": {"pxl": self.PXL, "digest": digest1},
+            "beta": {"pxl": self.PXL, "digest": digest1},
+        })
+        self.assertEqual([], self.batch_problems(batch))
+
+    # R22-6: plain hyphenated provenance paths are one token, never truncated at `-`.
+    def test_hyphenated_plain_provenance_path_accepted_and_wrong_rejected(self):
+        batch = self.write_batch("batch-r22-hyphen-provenance", self.header(2), {
+            "alpha": {"pxl": self.PXL},
+            "beta": {"pxl": self.PXL},
+        })
+        member_notes = batch / "members" / "alpha" / "notes.md"
+        expected_problem = ("member alpha notes.md declares source " + self.q(self.OTHER_REL)
+                            + " but manifest.tsv input is " + self.q(self.SAMPLE_REL))
+
+        def problems_for(text):
+            member_notes.write_text(text, encoding="utf-8")
+            return self.batch_problems(batch)
+
+        self.assertEqual([], problems_for("- 来源: " + self.SAMPLE_REL + "\n"))
+        self.assertEqual([], problems_for("- 来源: sample:" + self.SAMPLE_REL + "\n"))
+        self.assertEqual([], problems_for("- 来源： " + self.SAMPLE_REL
+                                          + "；见 `samples/MANIFEST.tsv`\n"))
+        self.assertEqual([], problems_for("**来源**：" + self.SAMPLE_REL + "\n"))
+        self.assertEqual([], problems_for("- 来源: `" + self.SAMPLE_REL + "`\n"))
+        self.assertEqual([], problems_for("- 来源: \"" + self.SAMPLE_REL + "\"\n"))
+        self.assertEqual([], problems_for("- 来源: '" + self.SAMPLE_REL + "'\n"))
+        problems = problems_for("- 来源: " + self.OTHER_REL + "\n")
+        self.assertIn(expected_problem, problems)
+        problems = problems_for("- 来源: " + self.SAMPLE_REL + "；来源: "
+                                + self.OTHER_REL + "\n")
+        self.assertIn(expected_problem, problems)
+        problems = problems_for("- 来源: " + self.OTHER_REL + "，来源: "
+                                + self.SAMPLE_REL + "\n")
+        self.assertIn(expected_problem, problems)
+        # Underscore paths keep their existing behaviour.
+        underscore = self.write_batch("batch-r22-underscore-provenance", self.header(2), {
+            "alpha": {"pxl": self.PXL},
+            "beta": {"pxl": self.PXL},
+        }, sample=self.UNDERSCORE_SAMPLE)
+        (underscore / "members" / "alpha" / "notes.md").write_text(
+            "- 来源: " + self.UNDERSCORE_REL + "\n", encoding="utf-8")
+        self.assertEqual([], self.batch_problems(underscore))
+
+    # R22: real corpus dedupe batches still pass metadata.
+    def test_real_corpus_dedupe_batches_still_pass_metadata(self):
+        total = 0
+        for name in ("real-chain-overlay-dedupe", "real-fluid-source-255",
+                     "real-item-material-family-400"):
+            batch = ROOT / "spec" / "conformance" / "cases" / name
+            rows = self.batch_rows(batch)
+            total += len(rows)
+            problems = self.conformance._batch_metadata_problems(
+                batch, rows, [row["member"] for row in rows])
+            self.assertEqual([], problems, name)
+        self.assertEqual(657, total)
+
+
 if __name__ == "__main__":
     unittest.main()

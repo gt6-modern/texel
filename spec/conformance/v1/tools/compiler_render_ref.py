@@ -57,9 +57,8 @@ def _generic_object_check(data):
 def _read_format(document):
     """阶段 D 后半:读出 format。
 
-    **只读出、不判值。** 'format' 的取值校验属阶段表第 4 行(= base stage 3),
-    而分派发生在它之前的阶段 D;在这里顺手判值会让“format 错 + version 不支持”的文档
-    的报错码取决于实现把检查写在哪一步。返回值目前只用于调试输出。
+    只读出、不判值;取值校验由 dispatch 在版本分派之前完成(与三套生产编译器一致:
+    format 非字符串 PXL 一律先报 PXL001,即使 version 本身不受支持)。
     """
     value = document.get("format")
     return value if isinstance(value, str) else None
@@ -93,7 +92,8 @@ def dispatch(data):
     本函数是 v1 oracle 唯一“新的判定逻辑”,也是**骨架的唯一实质内容**。
     """
     document = _generic_object_check(data)
-    _read_format(document)
+    if _read_format(document) != "PXL":
+        _fail("PXL001", "format 必须是字符串 PXL")
     return _read_version(document), document
 
 
@@ -301,8 +301,9 @@ def _check_default(name, type_name, value, document):
             _fail("PXL012", "参数 %r 的默认值不是布尔" % (name,))
         return
     table = document.get("assets") if type_name == "asset" else document.get("sprites")
-    if (not isinstance(value, str) or not _is_name(value)
-            or not isinstance(table, dict) or value not in table):
+    # 生产实现(三套编译器)在阶段 P 只查「是不是本文档已声明的名字」,不套参数名规则:
+    # sprite 名允许连字符;声明名本身的语法由阶段 4 结构检查按各自语法判(PXL001)。
+    if not isinstance(value, str) or not isinstance(table, dict) or value not in table:
         _fail("PXL012", "参数 %r 的默认 %s 名字未在本文件声明: %r"
               % (name, type_name, value))
 
@@ -330,8 +331,10 @@ def _sub_ref(values, params, declared_types, value, expected_type, where):
             _fail("PXL012", "参引语法非法: %r(%s)" % (value, where))
         if name not in params:
             _fail("PXL012", "引用了未声明的参数: %r" % (name,))
-        if name not in declared_types:
-            return value  # 声明本身非法 -> 阶段 4 PXL001(此处先只查参引语法)
+        if name not in values:
+            # 形状非法的声明(多余成员/非法 type)在阶段 P 被跳过;仍显式参引它时
+            # 没有可替换的值,与三套生产编译器同为 PXL012。
+            _fail("PXL012", "引用了未声明的参数: %r" % (name,))
         if declared_types[name] != expected_type:
             _fail("PXL012", "参数 %r 的类型与该位置不符(需要 %s): %s"
                   % (name, expected_type, where))
@@ -360,8 +363,8 @@ def _sub_forward(values, params, declared_types, value, where):
             _fail("PXL012", "参引语法非法: %r(%s)" % (value, where))
         if name not in params:
             _fail("PXL012", "引用了未声明的参数: %r" % (name,))
-        if name not in declared_types:
-            return value
+        if name not in values:
+            _fail("PXL012", "引用了未声明的参数: %r" % (name,))
         return _Forwarded(values[name], declared_types[name])
     if isinstance(value, (list, dict)):
         _check_no_reference(value, where)
@@ -494,7 +497,7 @@ def _params_and_substitute(document, bindings):
                 raw = raw_value
             else:
                 _fail("PXL012", "参数 %r 的绑定值类型非法" % (name,))
-            values[name] = _literal(name, type_name, raw)
+            values[name] = _literal(name, type_name, raw, document)
         elif "default" not in decl:
             if not strict_shape:
                 continue  # 形状非法且无 default -> 阶段 4 PXL001
@@ -520,7 +523,7 @@ def _params_and_substitute(document, bindings):
     return out, values
 
 
-def _literal(name, type_name, text):
+def _literal(name, type_name, text, document):
     if type_name == "color":
         if not re.match(r"^[0-9A-F]{8}$", text):
             _fail("PXL012", "参数 %r 的颜色必须是八位大写 RGBA 十六进制: %s" % (name, text))
@@ -533,8 +536,11 @@ def _literal(name, type_name, text):
         if text not in ("true", "false"):
             _fail("PXL012", "参数 %r 的布尔值只能是 true/false: %s" % (name, text))
         return text == "true"
-    if not _is_name(text):
-        _fail("PXL012", "参数 %r 的 %s 值不是合法名字: %s" % (name, type_name, text))
+    # asset / sprite 的绑定值只查「是不是本文档已声明的名字」:生产实现不套参数名规则,
+    # sprite 名允许连字符;声明名本身的语法由阶段 4 的结构检查判(PXL001)。
+    table = document.get("assets" if type_name == "asset" else "sprites")
+    if not isinstance(table, dict) or text not in table:
+        _fail("PXL012", "参数 %r 引用了未声明的 %s: %s" % (name, type_name, text))
     return text
 
 
@@ -775,6 +781,9 @@ def _validate_numeric(document):
                     if value < 0 or value > 65535:
                         _fail("PXL002", "%s 越出 0..65535: %d" % (where, value))
                 op[member] = value
+    work = _internal_work(document, document["width"], document["height"])
+    if work > (1 << 22):
+        _fail("PXL002", "光栅工作 %d 超过 2^22" % work)
 
 
 def _validate_encoding_consistency(document):
@@ -804,6 +813,8 @@ def _validate_op_names(document):
 def _validate_capacity(document):
     """阶段 10:palette 格式、数值 slot 容量、stamp 名字存在性。"""
     palette = document.get("palette") or []
+    if len(palette) > 65535:
+        _fail("PXL005", "palette 长度 %d 超过 65535" % len(palette))
     for item in palette:
         if not re.match(r"^[0-9A-F]{8}$", item):
             _fail("PXL005", "palette 项格式非法: %r" % (item,))
@@ -929,7 +940,8 @@ def _render_pxl(raw, resolver, logical, stack, bindings):
     if nodes is None:
         nodes = set()
         _CURRENT["nodes"] = nodes
-    if node_key not in nodes:
+    first_evaluation = node_key not in nodes
+    if first_evaluation:
         nodes.add(node_key)
         _charge_raster(_internal_work(concrete, width, height))
     accumulator = bytearray(4 * width * height)
@@ -937,7 +949,7 @@ def _render_pxl(raw, resolver, logical, stack, bindings):
         buffer = bytearray(4 * width * height)
         for op in layer["ops"]:
             _apply_v1_op(buffer, width, height, op, palette, assets, resolver, logical,
-                         stack + [logical])
+                         stack + [logical], first_evaluation)
         base._blend_layer(accumulator, buffer, layer.get("blend", "normal"))
     return width, height, bytes(accumulator)
 
@@ -949,7 +961,8 @@ def _charge_raster(units):
         _fail("PXL011", "全局光栅工作超过 2^24")
 
 
-def _apply_v1_op(buffer, width, height, op, palette, assets, resolver, logical, stack):
+def _apply_v1_op(buffer, width, height, op, palette, assets, resolver, logical, stack,
+                 charge_stamps):
     kind = op["op"]
     if kind == "stamp" and "asset" in op:
         decl = assets.get(op["asset"])
@@ -976,7 +989,10 @@ def _apply_v1_op(buffer, width, height, op, palette, assets, resolver, logical, 
         y0 = max(0, op["y"])
         x1 = min(width, op["x"] + cw)
         y1 = min(height, op["y"] + ch)
-        if x1 > x0 and y1 > y0:
+        # §10.3:当前节点自己的 asset stamp 目标写入只在首次求值(对应生产「建节点」
+        # 一次)时计入;复用节点的递归重放不再重复计费。父节点对它的 stamp 仍由
+        # 父节点本次求值计。
+        if charge_stamps and x1 > x0 and y1 > y0:
             _charge_raster((x1 - x0) * (y1 - y0))
         return
     if kind == "fill":

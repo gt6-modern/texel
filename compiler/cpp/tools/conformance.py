@@ -1273,37 +1273,50 @@ class Report(object):
 BATCH_MANIFEST_COLUMNS = ("member", "input", "encoding", "colors")
 BATCH_MEMBER_NAME_PATTERN = _re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 # Any 来源 label prefix with optional markdown emphasis/backticks around the word and
-# whitespace before a full- or half-width colon. The declaration's value is the token
-# that immediately follows this prefix, never the rest of the line: several declarations
-# may share a line, and each one must be validated.
+# whitespace before a full- or half-width colon. The declaration's value starts right
+# after this prefix and stops at a delimiter (; / ； / , / ，), a following 来源 label, or
+# the end of the line: several declarations may share a line, and each one must be
+# validated.
 SOURCE_DECLARATION_PATTERN = _re.compile(r"[*_`]*\s*来源\s*[*_`]*\s*[:：]")
 SOURCE_WRAP_CHARS = "*_`'\"“”‘’ \t"
+SOURCE_QUOTE_CLOSERS = {'"': '"', "'": "'", "“": "”", "‘": "’"}
+SOURCE_PLAIN_DELIMITERS = ";；,，`"
 
 
 def _parse_source_declaration(rest):
     """The path token a 来源 declaration names, without markdown wrapping or sample:.
 
     Real member notes write e.g. - 来源:`block/x.png`(逐字节副本; see ...), so reading
-    stops at the closing backtick/wrapper instead of swallowing the parenthetical. The
-    value is parsed from just after its own label prefix: a backticked token when one is
-    present, otherwise the first whitespace/;/；/,/，-delimited token, so a later
-    declaration or unrelated mention on the same line is never read as this value.
+    stops at the closing backtick/wrapper instead of swallowing the parenthetical; a
+    quoted value stops at its closing quote. A plain value runs to the next declaration
+    delimiter (; / ； / , / ，), a following 来源 label, or the end of the line: sample
+    paths are relative paths and may contain hyphens, so `-` never ends the token.
     """
     value = rest.strip()
-    while value and value[0] in SOURCE_WRAP_CHARS and value[0] != "`":
+    while value and value[0] in "*_ \t":
         value = value[1:]
     if not value:
         return ""
     if value.startswith("`") and "`" in value[1:]:
         raw = value[1:value.index("`", 1)]
+    elif value[0] in SOURCE_QUOTE_CLOSERS:
+        closer = SOURCE_QUOTE_CLOSERS[value[0]]
+        if closer in value[1:]:
+            raw = value[1:value.index(closer, 1)]
+        else:
+            raw = value[1:]
     else:
         if value.startswith("`"):
             value = value[1:]
         end = len(value)
         for index, char in enumerate(value):
-            if char in " \t\r\n;；,，-`":
+            if char in SOURCE_PLAIN_DELIMITERS:
                 end = index
                 break
+        if end:
+            label = SOURCE_DECLARATION_PATTERN.search(value[:end])
+            if label is not None:
+                end = label.start()
         raw = value[:end]
     token = raw.strip(SOURCE_WRAP_CHARS).rstrip(",，;；.。")
     token = token.strip(SOURCE_WRAP_CHARS)
@@ -1505,10 +1518,12 @@ def _claim_units(line):
     `identical` or a path carrying punctuation never splits mid-token. Predicates are
     matched only outside backticks too. A clause with zero or one predicate is one unit:
     predicate-first claims (`byte-identical digests: A and B`) keep every artifact token,
-    and predicate-last claims keep their group with their predicate. With several
-    predicates, a unit closes only at a predicate that has an artifact token earlier in
-    the current unit and another predicate later in the remainder, so predicate-last
-    groups split independently while predicate-first multiple groups stay together.
+    and predicate-last claims keep their group with their predicate. With two or more
+    predicates, every predicate that has a complete artifact token since the previous
+    cut splits the clause: a predicate-first unit starts before its own predicate (so
+    the previous group keeps its members and this one keeps its predicate), while a
+    predicate-last unit closes after its predicate. Multiple predicate-first claims on
+    one comma-separated clause therefore stay independent groups instead of merging.
     """
     units = []
     spans = _code_span_ranges(line)
@@ -1532,13 +1547,27 @@ def _claim_units(line):
             units.append(clause)
             continue
         start = 0
-        for match in predicates[:-1]:
-            if not _has_artifact_token(clause[start:match.start()]):
-                continue
-            unit = clause[start:match.end()].strip()
-            if unit:
-                units.append(unit)
-            start = match.end()
+        has_predicate = False
+        for match in predicates:
+            segment = clause[start:match.start()]
+            if _has_artifact_token(segment):
+                if has_predicate:
+                    # Artifact tokens follow the predicate already in this unit, so
+                    # this predicate opens the next independent claim.
+                    unit = clause[start:match.start()].strip()
+                    if unit:
+                        units.append(unit)
+                    start = match.start()
+                    has_predicate = True
+                else:
+                    # Artifact tokens precede this predicate: it closes the claim.
+                    unit = clause[start:match.end()].strip()
+                    if unit:
+                        units.append(unit)
+                    start = match.end()
+                    has_predicate = False
+            else:
+                has_predicate = True
         tail = clause[start:].strip()
         if tail:
             units.append(tail)
