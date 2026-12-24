@@ -63,6 +63,8 @@ def _escapes(path, root):
     try:
         resolved = path.resolve()
         base = Path(root).resolve()
+    except RecursionError:
+        raise
     except (FileNotFoundError, NotADirectoryError, RuntimeError):
         return False
     # 不能按字符串前缀判：root-sibling 会以 root 的字符串开头（发布态复核 F4）。
@@ -76,10 +78,29 @@ def _file_type(path, follow_symlinks=True):
     """Read type bits without predicates that can suppress host I/O failures."""
     try:
         info = path.stat() if follow_symlinks else path.lstat()
+    except RecursionError:
+        raise
     except (FileNotFoundError, NotADirectoryError, RuntimeError):
         return 0
     # POSIX type bits are also used by Python on Windows; no extra module needed.
     return info.st_mode & 0o170000
+
+
+class _SearchFrame(object):
+    """显式 DFS 栈帧：对应迭代化之前一次 _fetch_from 递归调用。"""
+
+    __slots__ = ("current", "index", "folded", "key", "entered",
+                 "candidates", "pos", "escaped")
+
+    def __init__(self, current, index, folded):
+        self.current = current
+        self.index = index
+        self.folded = folded
+        self.key = None
+        self.entered = False
+        self.candidates = None
+        self.pos = 0
+        self.escaped = False
 
 
 class FileSystemResolver(object):
@@ -102,6 +123,8 @@ class FileSystemResolver(object):
         """目录身份（(st_dev, st_ino)）；不可得或退化值时返回 None，此时不记忆。"""
         try:
             info = os.stat(str(path))
+        except RecursionError:
+            raise
         except (FileNotFoundError, NotADirectoryError, RuntimeError):
             return None
         if info.st_ino == 0:
@@ -112,65 +135,101 @@ class FileSystemResolver(object):
         """带记忆的入口：把失败（MISSING / ESCAPE）的子树搜索按「目录身份 + 剩余路径起点」
         记下，同一目录经不同大小写别名再次到达时直接复用，避免歧义分支沿别名指数级重复
         搜索（契约 2）。成功分支直接返回，不缓存；包含/逃逸检查每次进入前照常执行。
-        """
-        if index >= len(segments):
-            return self._fetch_from_uncached(current, segments, index, folded_any, memo)
-        identity = self._directory_identity(current)
-        key = (identity, index) if identity is not None else None
-        if key is not None and key in memo:
-            return memo[key]
-        status = self._fetch_from_uncached(current, segments, index, folded_any, memo)
-        if key is not None and status[0] in (MISSING, ESCAPE):
-            memo[key] = status
-        return status
 
-    def _fetch_from_uncached(self, current, segments, index, folded_any, memo):
-        folded = folded_any
-        while index < len(segments):
-            segment = segments[index]
-            if _file_type(current) != 0o040000:
-                return MISSING, None
-            try:
-                names = sorted(entry.name for entry in current.iterdir())
-            except (FileNotFoundError, NotADirectoryError, RuntimeError):
-                return MISSING, None
-            # 精确项（若有）排第一：整条路径逐字节一致优先于任何折叠分支。精确分支在后续段
-            # 走不通或终点不是常规文件时，仍要按排序顺序试本段的折叠兄弟项——否则区分大小写
-            # 的文件系统上存在一个无关的空目录项（root/parts/ 与 root/Parts/blade.pxl 并存）
-            # 就会把 CASE_MISMATCH 变成 MISSING（与 C++ resolver.cpp 的候选列表一致）。
-            folded_segment = _ascii_fold(segment)
-            candidates = []
-            if segment in names:
-                candidates.append((segment, False))
-            candidates.extend(
-                (name, True) for name in names
-                if name != segment and _ascii_fold(name) == folded_segment)
-            if not candidates:
-                return MISSING, None
-            if len(candidates) == 1:
-                nxt = current / candidates[0][0]
-                if _escapes(nxt, self.root):
-                    return ESCAPE, None
-                current = nxt
-                folded = folded or candidates[0][1]
-                index += 1
-                continue
-            escaped = False
-            for name, needs_fold in candidates:
-                nxt = current / name
-                if _escapes(nxt, self.root):
-                    escaped = True
+        歧义段（精确项 + 折叠兄弟项）用显式栈做深度优先搜索，不再消耗 Python 调用栈：
+        每段两个候选的 600 段合法路径不会耗尽递归预算（P3-13）。每个栈帧对应旧实现的
+        一次递归调用：栈顶帧沿无歧义段前进，遇到歧义段把候选逐个压栈；子帧返回
+        MISSING/ESCAPE 时退回父帧试下一个候选，返回 OK/CASE_MISMATCH 时直接结束
+        整次搜索——与递归版的短路顺序逐条一致。
+        """
+        stack = [_SearchFrame(current, index, folded_any)]
+        while stack:
+            frame = stack[-1]
+            result = None
+            if not frame.entered:
+                frame.entered = True
+                if frame.index < len(segments):
+                    identity = self._directory_identity(frame.current)
+                    if identity is not None:
+                        frame.key = (identity, frame.index)
+                        if frame.key in memo:
+                            result = memo[frame.key]
+            if result is None and frame.candidates is not None:
+                # 歧义段：按候选顺序逐支深度优先（精确项在前，折叠兄弟项按名字排序在后）。
+                if frame.pos < len(frame.candidates):
+                    name, needs_fold = frame.candidates[frame.pos]
+                    frame.pos += 1
+                    nxt = frame.current / name
+                    if _escapes(nxt, self.root):
+                        frame.escaped = True
+                        continue
+                    stack.append(_SearchFrame(
+                        nxt, frame.index + 1, frame.folded or needs_fold))
                     continue
-                status, data = self._fetch_from(
-                    nxt, segments, index + 1, folded or needs_fold, memo)
-                if status in (OK, CASE_MISMATCH):
-                    return status, data
-                if status == ESCAPE:
-                    escaped = True
-            return (ESCAPE, None) if escaped else (MISSING, None)
+                result = (ESCAPE, None) if frame.escaped else (MISSING, None)
+            if result is None:
+                # 无歧义段沿唯一候选一路前进；遇到歧义段收集候选后回到上面的分支循环。
+                while frame.index < len(segments):
+                    segment = segments[frame.index]
+                    if _file_type(frame.current) != 0o040000:
+                        result = (MISSING, None)
+                        break
+                    try:
+                        names = sorted(entry.name for entry in frame.current.iterdir())
+                    except RecursionError:
+                        raise
+                    except (FileNotFoundError, NotADirectoryError, RuntimeError):
+                        result = (MISSING, None)
+                        break
+                    # 精确项（若有）排第一：整条路径逐字节一致优先于任何折叠分支。精确分支在后续段
+                    # 走不通或终点不是常规文件时，仍要按排序顺序试本段的折叠兄弟项——否则区分大小写
+                    # 的文件系统上存在一个无关的空目录项（root/parts/ 与 root/Parts/blade.pxl 并存）
+                    # 就会把 CASE_MISMATCH 变成 MISSING（与 C++ resolver.cpp 的候选列表一致）。
+                    folded_segment = _ascii_fold(segment)
+                    candidates = []
+                    if segment in names:
+                        candidates.append((segment, False))
+                    candidates.extend(
+                        (name, True) for name in names
+                        if name != segment and _ascii_fold(name) == folded_segment)
+                    if not candidates:
+                        result = (MISSING, None)
+                        break
+                    if len(candidates) == 1:
+                        nxt = frame.current / candidates[0][0]
+                        if _escapes(nxt, self.root):
+                            result = (ESCAPE, None)
+                            break
+                        frame.current = nxt
+                        frame.folded = frame.folded or candidates[0][1]
+                        frame.index += 1
+                        continue
+                    frame.candidates = candidates
+                    frame.pos = 0
+                    frame.escaped = False
+                    break
+                if result is None and frame.candidates is None:
+                    result = self._fetch_terminal(frame.current, frame.folded)
+                if result is None:
+                    continue
+            # 帧结束：失败记入 memo（成功不缓存）；成功或栈空立即返回，
+            # 失败退回父帧（仍在分支循环里）继续下一个候选。
+            stack.pop()
+            if frame.key is not None and result[0] in (MISSING, ESCAPE):
+                memo[frame.key] = result
+            if result[0] in (OK, CASE_MISMATCH) or not stack:
+                return result
+            if result[0] == ESCAPE:
+                stack[-1].escaped = True
+        return MISSING, None
+
+    def _fetch_terminal(self, current, folded):
+        """终点（段已走完）：校验落点在 root 内且是常规文件，再按折叠标志给结果。"""
         try:
             real_root = self.root.resolve(strict=True)
             real_target = current.resolve(strict=True)
+        except RecursionError:
+            raise
         except (FileNotFoundError, NotADirectoryError, RuntimeError):
             try:
                 if _file_type(current, follow_symlinks=False) == 0o120000:
@@ -179,6 +238,8 @@ class FileSystemResolver(object):
                     root_now = self.root.resolve(strict=False)
                     if not _is_inside(resolved.resolve(strict=False), root_now):
                         return ESCAPE, None
+            except RecursionError:
+                raise
             except (FileNotFoundError, NotADirectoryError, RuntimeError):
                 pass
             return MISSING, None
@@ -190,6 +251,8 @@ class FileSystemResolver(object):
             return CASE_MISMATCH, None
         try:
             return OK, real_target.read_bytes()
+        except RecursionError:
+            raise
         except (FileNotFoundError, NotADirectoryError, RuntimeError):
             return MISSING, None
 
