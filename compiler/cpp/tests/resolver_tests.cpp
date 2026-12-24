@@ -66,6 +66,18 @@ bool is_permission_error(const std::filesystem::filesystem_error& failure) {
   return code == std::errc::operation_not_permitted || code == std::errc::permission_denied
       || code == std::errc::function_not_supported;
 }
+// 1200 层深路径夹具只把「文件系统明确不支持该能力」的建目录错误当成合法跳过；
+// 权限、盘满、非法路径等其它失败是夹具故障，必须记为测试失败而不是静默缩小覆盖面。
+#ifdef _WIN32
+bool is_deep_capability_error(DWORD code) {
+  return code == ERROR_NOT_SUPPORTED || code == ERROR_INVALID_FUNCTION
+      || code == ERROR_FILENAME_EXCED_RANGE;
+}
+#else
+bool is_deep_capability_error(int code) {
+  return code == ENOTSUP || code == EOPNOTSUPP || code == ENAMETOOLONG;
+}
+#endif
 
 }  // namespace
 
@@ -107,6 +119,8 @@ int main() {
     std::printf("SKIP dir symlink: %s\n", failure.what());
   }
   const bool symlinks = file_link && dir_link;
+  // 深路径夹具因文件系统能力限制而跳过时记在这里，最终在没有其它失败时以 77 退出。
+  bool deep_skipped = false;
 
   texel::FileResolver::ReadSources sources;
   const auto resolver = texel::FileResolver::rooted_at(sandbox / "root", &sources);
@@ -449,8 +463,14 @@ int main() {
       } else {
         const DWORD code = GetLastError();
         if (code != ERROR_ALREADY_EXISTS) {
-          skip_reason = "CreateDirectoryW(a) GetLastError="
+          const std::string detail = "CreateDirectoryW(a) GetLastError="
               + std::to_string(static_cast<unsigned long>(code));
+          if (is_deep_capability_error(code)) {
+            skip_reason = detail;
+            deep_skipped = true;
+          } else {
+            check(false, "deep path fixture setup failed: " + detail);
+          }
           failed = true;
           break;
         }
@@ -462,8 +482,14 @@ int main() {
       } else {
         const DWORD code = GetLastError();
         if (code != ERROR_ALREADY_EXISTS) {
-          skip_reason = "CreateDirectoryW(A) GetLastError="
+          const std::string detail = "CreateDirectoryW(A) GetLastError="
               + std::to_string(static_cast<unsigned long>(code));
+          if (is_deep_capability_error(code)) {
+            skip_reason = detail;
+            deep_skipped = true;
+          } else {
+            check(false, "deep path fixture setup failed: " + detail);
+          }
           failed = true;
           break;
         }
@@ -471,17 +497,35 @@ int main() {
 #else
       if (::mkdir(exact.c_str(), 0777) == 0) {
         created.push_back(exact);
-      } else if (errno != EEXIST) {
-        skip_reason = std::string("mkdir(a): ") + std::strerror(errno);
-        failed = true;
-        break;
+      } else {
+        const int code = errno;
+        if (code != EEXIST) {
+          const std::string detail = std::string("mkdir(a): ") + std::strerror(code);
+          if (is_deep_capability_error(code)) {
+            skip_reason = detail;
+            deep_skipped = true;
+          } else {
+            check(false, "deep path fixture setup failed: " + detail);
+          }
+          failed = true;
+          break;
+        }
       }
       if (::mkdir(folded.c_str(), 0777) == 0) {
         created.push_back(folded);
-      } else if (errno != EEXIST) {
-        skip_reason = std::string("mkdir(A): ") + std::strerror(errno);
-        failed = true;
-        break;
+      } else {
+        const int code = errno;
+        if (code != EEXIST) {
+          const std::string detail = std::string("mkdir(A): ") + std::strerror(code);
+          if (is_deep_capability_error(code)) {
+            skip_reason = detail;
+            deep_skipped = true;
+          } else {
+            check(false, "deep path fixture setup failed: " + detail);
+          }
+          failed = true;
+          break;
+        }
       }
 #endif
       parent = exact;
@@ -497,7 +541,10 @@ int main() {
       out << "deep";
       out.close();
       leaf_written = static_cast<bool>(out);
-      if (!leaf_written) skip_reason = "无法在 1200 层目录下创建 e.pxl";
+      if (!leaf_written) {
+        // 目录已经建好，写叶子失败只能是夹具故障，不能当成能力跳过。
+        check(false, "deep path fixture leaf write failed: 无法在 1200 层目录下创建 e.pxl");
+      }
     }
     if (leaf_written) {
       std::string chain;
@@ -509,7 +556,7 @@ int main() {
       const auto deep_missing = resolver.resolve(chain + "absent.pxl", "");
       check(deep_missing.status == texel::ResolveStatus::kMissing,
             "resolver: 1200-level chain missing leaf is MISSING");
-    } else {
+    } else if (deep_skipped) {
       std::printf("SKIP deep path fixture: %s\n", skip_reason.c_str());
     }
     // 清理必须自己从最深处向根逐层删：Windows 上普通路径超过 MAX_PATH，remove_all 也未必
@@ -536,8 +583,13 @@ int main() {
     std::printf("%d resolver checks failed\n", g_failures);
     return 1;
   }
-  if (!symlinks) {
-    std::printf("resolver_tests: %d checks OK, symlink assertions SKIPPED (需要符号链接权限)\n", g_checks);
+  if (!symlinks || deep_skipped) {
+    if (!symlinks) {
+      std::printf("resolver_tests: %d checks OK, symlink assertions SKIPPED (需要符号链接权限)\n", g_checks);
+    }
+    if (deep_skipped) {
+      std::printf("resolver_tests: %d checks OK, deep path fixture SKIPPED\n", g_checks);
+    }
     return 77;
   }
   std::printf("resolver_tests: OK\n");

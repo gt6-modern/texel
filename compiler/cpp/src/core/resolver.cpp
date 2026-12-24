@@ -859,12 +859,12 @@ ResolveStatus walk_segments(const std::vector<std::string>& segments, std::size_
                             const fs::path& root, const ResolveWalk& state, ResolveWalk* found,
                             WalkMemo* memo) {
   struct WalkFrame {
-    ResolveWalk state;
+    ResolveWalk state{};
     std::size_t index = 0;
     bool entered = false;
     bool identified = false;
-    SearchKey key;
-    std::vector<std::pair<std::string, bool>> candidates;
+    SearchKey key{};
+    std::vector<std::pair<std::string, bool>> candidates{};
     std::size_t pos = 0;
     bool escaped = false;
   };
