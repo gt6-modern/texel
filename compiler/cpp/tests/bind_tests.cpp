@@ -272,10 +272,11 @@ int main(int argc, char** argv) {
   check_equal(text_failure(with_params("{\"n\":{\"type\":\"integer\",\"default\":0}}"), text("n", "1e41")), "PXL012|参数 \"n\" 的整数形式非法: 1e41", "bind: exponential integer");
   check_equal(text_failure(with_params("{\"b\":{\"type\":\"boolean\"}}"), text("b", "TRUE")), "PXL012|参数 \"b\" 的布尔值只能是 true/false: TRUE", "bind: boolean form");
   check_equal(typed_failure(with_params("{\"n\":{\"type\":\"integer\"}}"), typed("n", "\"1\"")), "PXL012|参数 \"n\" 的默认值必须是整数", "bindTyped: string for integer");
-  check_equal(typed_failure(with_params("{\"c\":{\"type\":\"color\"}}"), typed("c", "12345678")), "PXL012|参数 \"c\" 的默认值必须是八位大写十七进制", "bindTyped: number for color");
+  check_equal(typed_failure(with_params("{\"c\":{\"type\":\"color\"}}"), typed("c", "12345678")), "PXL012|参数 \"c\" 的默认值必须是八位大写十六进制", "bindTyped: number for color");
+  check_equal(typed_failure(with_params("{\"c\":{\"type\":\"color\"}}"), typed("c", "null")), "PXL012|参数 \"c\" 的默认值必须是八位大写十六进制", "bindTyped: null for color");
 
-  // ---------------- 4. 规范默认值校验（含参考实现的笔误） ----------------
-  check_equal(text_failure(with_params("{\"c\":{\"type\":\"color\",\"default\":\"ff0000ff\"}}"), {}), "PXL012|参数 \"c\" 的默认值必须是八位大写十七进制", "default: color form");
+  // ---------------- 4. 规范默认值校验 ----------------
+  check_equal(text_failure(with_params("{\"c\":{\"type\":\"color\",\"default\":\"ff0000ff\"}}"), {}), "PXL012|参数 \"c\" 的默认值必须是八位大写十六进制", "default: color form");
   check_equal(text_failure(with_params("{\"n\":{\"type\":\"integer\",\"default\":1.5}}"), {}), "PXL012|参数 \"n\" 的整数形式非法: 1.5", "default: integrality");
   check_equal(text_failure(with_params("{\"b\":{\"type\":\"boolean\",\"default\":1}}"), {}), "PXL012|参数 \"b\" 的默认值必须是布尔", "default: boolean");
   check_equal(text_failure(with_params("{\"a\":{\"type\":\"asset\",\"default\":\"zz\"}}"), {}), "PXL012|参数 \"a\" 的 default 引用了未声明的 asset: zz", "default: symbol must be declared");

@@ -708,7 +708,7 @@ final class Params {
             throws PxlFormatException {
         if ("color".equals(type)) {
             if (!fallback.isString() || !fallback.text.matches("[0-9A-F]{8}")) {
-                throw fail(Codes.PXL012, "参数 \"" + name + "\" 的默认值必须是八位大写十七进制");
+                throw fail(Codes.PXL012, "参数 \"" + name + "\" 的默认值必须是八位大写十六进制");
             }
         } else if ("integer".equals(type)) {
             if (!fallback.isNumber()) {

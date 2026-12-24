@@ -165,11 +165,11 @@ JsonValue literal(const std::string& name, ParamType type, const std::string& te
 }
 
 // 已定型的 JSON 值必须与声明类型一致（§6.3：不做隐式转换）。参考实现对 bindTyped 的取值
-// 复用默认值那套判据，连措辞一起——这里逐字保留，包括它原有的一处笔误。
+// 复用默认值那套判据，措辞逐字保留。
 void check_kind(const std::string& name, ParamType type, const JsonValue& value) {
   if (type == ParamType::kColor) {
     if (!value.is_string() || !is_eight_upper_hex(value.text)) {
-      fail(codes::k012, "参数 \"" + name + "\" 的默认值必须是八位大写十七进制");
+      fail(codes::k012, "参数 \"" + name + "\" 的默认值必须是八位大写十六进制");
     }
     return;
   }

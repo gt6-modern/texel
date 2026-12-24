@@ -93,7 +93,7 @@ Portable names use the normative lowercase ASCII grammar and are unique in their
 
 ## Extension §5 External assets
 
-An asset declaration has `kind` (`pxl` or `png`), a logical `path`, and optional `params` only for PXL children. A `stamp` selects exactly one internal sprite or external asset. Only selected assets are resolved. A PXL child is compiled with its mapped typed parameters; a PNG child is decoded under Core §5. Declared kind and actual bytes must agree.
+An asset declaration has `kind` (`pxl` or `png`), a logical `path`, and optional `params` only for PXL children. A `stamp` selects exactly one internal sprite or external asset. Only selected assets are resolved. A PXL child is compiled with its mapped typed parameters; a PNG child is decoded under Core §5. Declared kind and actual bytes must agree. Mapping values that are JSON null, arrays, or objects are structural errors `PXL001`, decided at the structural phase without loading the child; scalars are constants or `$name` references.
 
 ## Extension §6 Parameters and bindings
 

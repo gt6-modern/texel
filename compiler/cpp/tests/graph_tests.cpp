@@ -310,6 +310,63 @@ void test_typed_binding_type_mismatch() {
         "params: JSON 字符串不能当 integer（PXL012）");
 }
 
+void test_asset_params_structural_values() {
+  const auto with_assets = [](const std::string& assets) {
+    DocSpec spec = solid(1, 1);
+    spec.assets = assets;
+    return document(spec);
+  };
+  const Outcome null_value = run(Files{{"entry.pxl", with_assets(
+      "{\"a\":{\"kind\":\"pxl\",\"path\":\"nonexistent.pxl\",\"params\":{\"x\":null}}}")}});
+  check(!null_value.ok && null_value.code == "PXL001"
+            && null_value.detail.find("asset \"a\" 的 params 值 \"x\" 必须是常量或参引")
+                   != std::string::npos,
+        "asset params: null mapping value is PXL001 without loading the child");
+  const Outcome array_value = run(Files{{"entry.pxl", with_assets(
+      "{\"a\":{\"kind\":\"pxl\",\"path\":\"nonexistent.pxl\",\"params\":{\"!\":[]}}}")}});
+  check(!array_value.ok && array_value.code == "PXL001"
+            && array_value.detail.find("必须是常量或参引") != std::string::npos,
+        "asset params: array mapping value is PXL001");
+  const Outcome object_value = run(Files{{"entry.pxl", with_assets(
+      "{\"a\":{\"kind\":\"pxl\",\"path\":\"nonexistent.pxl\",\"params\":{\"x\":{}}}}")}});
+  check(!object_value.ok && object_value.code == "PXL001"
+            && object_value.detail.find("必须是常量或参引") != std::string::npos,
+        "asset params: object mapping value is PXL001");
+  const Outcome scalar_value = run(Files{{"entry.pxl", with_assets(
+      "{\"a\":{\"kind\":\"pxl\",\"path\":\"nonexistent.pxl\",\"params\":{\"n\":1}}}")}});
+  check(scalar_value.ok, "asset params: scalar mapping value on an unused asset is legal");
+  DocSpec referenced = solid(1, 1);
+  referenced.params = "{\"n\":{\"type\":\"integer\",\"default\":1}}";
+  referenced.assets =
+      "{\"a\":{\"kind\":\"pxl\",\"path\":\"nonexistent.pxl\",\"params\":{\"n\":\"$n\"}}}";
+  check(run(Files{{"entry.pxl", document(referenced)}}).ok,
+        "asset params: parent reference mapping value on an unused asset is legal");
+  const Outcome png_params = run(Files{{"entry.pxl", with_assets(
+      "{\"a\":{\"kind\":\"png\",\"path\":\"a.png\",\"params\":{\"n\":1}}}")}});
+  check(!png_params.ok && png_params.code == "PXL001"
+            && png_params.detail.find("不得有") != std::string::npos,
+        "asset params: kind=png with params is still PXL001");
+  const Outcome selected = run(Files{{"entry.pxl", stamp_entry(
+      1, 1, "\"asset\":\"a\",\"x\":0,\"y\":0",
+      "{\"a\":{\"kind\":\"pxl\",\"path\":\"nonexistent.pxl\",\"params\":{\"x\":null}}}")}});
+  check(!selected.ok && selected.code == "PXL001",
+        "asset params: selected child with invalid mapping fails PXL001 before resolution");
+}
+
+void test_token_code_point_diagnostic() {
+  DocSpec supplementary = solid(1, 1);
+  supplementary.ops =
+      "[{\"op\":\"grid\",\"x\":0,\"y\":0,\"grid\":[\"\xF0\x90\x80\xB0\"]}]";
+  const Outcome high = run(Files{{"entry.pxl", document(supplementary)}});
+  check(!high.ok && high.code == "PXL001" && high.detail.find("U+10030") != std::string::npos,
+        "token: supplementary code point prints as U+10030");
+  DocSpec bmp = solid(1, 1);
+  bmp.ops = "[{\"op\":\"grid\",\"x\":0,\"y\":0,\"grid\":[\"\xC3\xA9\"]}]";
+  const Outcome low = run(Files{{"entry.pxl", document(bmp)}});
+  check(!low.ok && low.code == "PXL001" && low.detail.find("U+00E9") != std::string::npos,
+        "token: BMP code point keeps at least four hex digits");
+}
+
 void test_subdoc_missing_param_names_asset() {
   DocSpec tile = solid(1, 1);
   tile.params = R"({"n":{"type":"integer"}})";
@@ -667,6 +724,8 @@ int main() {
   test_png_asset_not_png();
   test_png_asset_structure_invalid();
   test_typed_binding_type_mismatch();
+  test_asset_params_structural_values();
+  test_token_code_point_diagnostic();
   test_subdoc_missing_param_names_asset();
   test_forwarded_source_type_is_checked();
   test_forwarding_priority_and_warm_origin();

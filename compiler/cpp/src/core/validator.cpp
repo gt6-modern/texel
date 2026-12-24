@@ -79,12 +79,14 @@ const char* derive_encoding(std::int64_t palette_size) {
   return "index4";
 }
 
-// 参考实现的 toHex4 只看低 16 位（含位运算截断），照抄以免诊断文本分叉。
+// 码点以大写十六进制打印，至少 4 位；增补平面码点保留全部有效位（U+10030 不是 U+0030）。
 std::string to_hex4(std::uint32_t code_point) {
   static const char kHex[] = "0123456789ABCDEF";
+  int digits = 4;
+  for (std::uint32_t probe = code_point >> 16; probe != 0; probe >>= 4) ++digits;
   std::string out;
-  out.reserve(4);
-  for (int shift = 12; shift >= 0; shift -= 4) {
+  out.reserve(static_cast<std::size_t>(digits));
+  for (int shift = (digits - 1) * 4; shift >= 0; shift -= 4) {
     out.push_back(kHex[(code_point >> shift) & 0xFu]);
   }
   return out;
@@ -368,7 +370,7 @@ void check_param_default(const std::string& name, ParamType type, const JsonValu
   if (type == ParamType::kColor) {
     if (!fallback.is_string() || code_point_count(fallback.text) != 8
         || !is_upper_hex(fallback.text)) {
-      fail(codes::k012, "参数 \"" + name + "\" 的默认值必须是八位大写十七进制");
+      fail(codes::k012, "参数 \"" + name + "\" 的默认值必须是八位大写十六进制");
     }
     decl.text_default = fallback.text;
     return;
@@ -812,6 +814,13 @@ void phase_assets(const JsonValue& root, syntax::Skeleton& doc) {
       }
       if (kind->text == "png") {
         fail(codes::k001, "kind=png 的 asset 不得有 \"params\"");
+      }
+      for (const auto& member : params->members) {
+        const JsonValue& value = member.second;
+        if (value.kind == JsonKind::kNull || value.is_array() || value.is_object()) {
+          fail(codes::k001, "asset \"" + name + "\" 的 params 值 \"" + member.first
+                               + "\" 必须是常量或参引");
+        }
       }
     }
     syntax::RawAsset asset;

@@ -123,9 +123,10 @@ final class Validator {
         // 三条约束同时成立：不早于阶段 3（结构错 PXL001 优先）、不早于阶段 4（PXL003 优先）、
         // 不早于阶段 5（token 检查是 PXL001，规范阶段序优先）。此前排在这里的上一行（阶段 4
         // 与 5 之间）会让「257 params + 行非法 token」报出 PXL002，而规范与 Python 都是 PXL001。
-        if (declarationSource != null) {
-            Params.validateDeclarationCounts(declarationSource);
-        }
+        // 公开的 PxlParser.parse 没有声明来源：它本身校验的就是未替换的原始文档，
+        // 回退到 root 才能让 257 个 params / 4097 个 assets 同样撞上限（PXL002）。
+        Json.Value source = declarationSource != null ? declarationSource : root;
+        Params.validateDeclarationCounts(source);
 
         // ---------- 阶段 6：数值域与资源上界 ----------
         phaseNumbers(doc, tokenWidth);
@@ -488,8 +489,7 @@ final class Validator {
             }
             if (!legal) {
                 throw fail(Codes.PXL001,
-                        where + " 第 " + rowIndex + " 行含非法 token 字符 U+"
-                                + toHex4(codePoint));
+                        where + " 第 " + rowIndex + " 行含非法 token 字符 " + toHex4(codePoint));
             }
         }
     }
@@ -901,6 +901,14 @@ final class Validator {
                 if ("png".equals(kind.text)) {
                     throw fail(Codes.PXL001, "kind=png 的 asset 不得有 \"params\"");
                 }
+                for (Map.Entry<String, Json.Value> mapping : assetParams.members.entrySet()) {
+                    int valueKind = mapping.getValue().kind;
+                    if (valueKind == Json.NULL || valueKind == Json.ARRAY
+                            || valueKind == Json.OBJECT) {
+                        throw fail(Codes.PXL001, "asset \"" + name + "\" 的 params 值 \""
+                                + mapping.getKey() + "\" 必须是常量或参引");
+                    }
+                }
                 doc.assetParams.put(name, assetParams);
             }
             doc.assetKind.put(name, kind.text);
@@ -1114,11 +1122,7 @@ final class Validator {
     }
 
     private static String toHex4(int codePoint) {
-        StringBuilder out = new StringBuilder(4);
-        for (int shift = 12; shift >= 0; shift -= 4) {
-            out.append("0123456789ABCDEF".charAt((codePoint >> shift) & 0xF));
-        }
-        return out.toString();
+        return String.format("U+%04X", Integer.valueOf(codePoint));
     }
 
     private static Set<String> setOf(String... names) {

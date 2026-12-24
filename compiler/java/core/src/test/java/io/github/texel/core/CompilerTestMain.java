@@ -818,6 +818,63 @@ public final class CompilerTestMain {
                 files.put("parts/blade.pxl", child.getBytes(UTF8));
                 PxlCompiler.Compiled out = PxlCompiler.compile("entry.pxl", MemoryAssetResolver.of(files));
                 assertPixel(out.renderRgba(), 1, 0, 0, 0x33, 0x66, 0x99, 0xFF);
+
+                // Extension §5.2: null/array/object mapping values are structural PXL001 even on
+                // unused assets, decided before the child is loaded.
+                String[] invalidMappings = new String[] {"{\"x\":null}", "{\"!\":[]}",
+                    "{\"x\":{}}"};
+                for (String mapping : invalidMappings) {
+                    String invalid = v1Document(1, 1,
+                            "{\"unused\":{\"kind\":\"pxl\",\"path\":\"nonexistent.pxl\","
+                                    + "\"params\":" + mapping + "}}",
+                            "[{\"op\":\"fill\",\"slot\":1}]");
+                    try {
+                        PxlCompiler.compile("entry.pxl",
+                                MemoryAssetResolver.of(mapOfBytes("entry.pxl", invalid)));
+                        throw new AssertionError("invalid asset params mapping must fail");
+                    } catch (PxlFormatException failure) {
+                        equal(Codes.PXL001, failure.code(), "asset params 结构值是 PXL001");
+                        contains(failure.getMessage(), "必须是常量或参引",
+                                "PXL001 必须说明映射值只能是常量或参引");
+                    }
+                }
+                String validScalar = v1Document(1, 1,
+                        "{\"unused\":{\"kind\":\"pxl\",\"path\":\"nonexistent.pxl\","
+                                + "\"params\":{\"n\":1}}}",
+                        "[{\"op\":\"fill\",\"slot\":1}]");
+                PxlCompiler.compile("entry.pxl",
+                        MemoryAssetResolver.of(mapOfBytes("entry.pxl", validScalar)));
+                String validReference = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                        + "\"encoding\":\"char\",\"palette\":[\"FFFFFFFF\"],"
+                        + "\"params\":{\"n\":{\"type\":\"integer\",\"default\":1}},"
+                        + "\"assets\":{\"unused\":{\"kind\":\"pxl\",\"path\":\"nonexistent.pxl\","
+                        + "\"params\":{\"n\":\"$n\"}}},"
+                        + "\"layers\":[{\"name\":\"base\",\"blend\":\"normal\","
+                        + "\"ops\":[{\"op\":\"fill\",\"slot\":1}]}]}";
+                PxlCompiler.compile("entry.pxl",
+                        MemoryAssetResolver.of(mapOfBytes("entry.pxl", validReference)));
+                String pngWithParams = v1Document(1, 1,
+                        "{\"bad\":{\"kind\":\"png\",\"path\":\"a.png\",\"params\":{\"n\":1}}}",
+                        "[{\"op\":\"fill\",\"slot\":1}]");
+                try {
+                    PxlCompiler.compile("entry.pxl",
+                            MemoryAssetResolver.of(mapOfBytes("entry.pxl", pngWithParams)));
+                    throw new AssertionError("kind=png with params must fail");
+                } catch (PxlFormatException failure) {
+                    equal(Codes.PXL001, failure.code(), "kind=png 带 params 仍是 PXL001");
+                }
+                String selectedInvalid = v1Document(1, 1,
+                        "{\"a\":{\"kind\":\"pxl\",\"path\":\"nonexistent.pxl\","
+                                + "\"params\":{\"x\":null}}}",
+                        "[{\"op\":\"stamp\",\"asset\":\"a\",\"x\":0,\"y\":0}]");
+                try {
+                    PxlCompiler.compile("entry.pxl",
+                            MemoryAssetResolver.of(mapOfBytes("entry.pxl", selectedInvalid)));
+                    throw new AssertionError("selected child with invalid mapping must fail");
+                } catch (PxlFormatException failure) {
+                    equal(Codes.PXL001, failure.code(),
+                            "被引用的子文档映射非法时，在加载子文档之前报 PXL001");
+                }
             }
         });
         run("v1.params-subdocument-missing", new Body() {
@@ -875,6 +932,55 @@ public final class CompilerTestMain {
                         contains(failure.getMessage(), expected[index],
                                 "缺必需参数的诊断必须定位到 asset 声明");
                     }
+                }
+            }
+        });
+        run("v1.public-parser-declaration-counts", new Body() {
+            public void run() throws Exception {
+                // 没有 params/assets 的合法 v1 文档不受声明数检查影响。
+                PxlParser.parse(currentDocument(1, 1, "[\"FFFFFFFF\"]",
+                        "[{\"op\":\"fill\",\"slot\":1}]").getBytes(UTF8));
+                StringBuilder params = new StringBuilder();
+                for (int index = 0; index < 257; index++) {
+                    if (index > 0) {
+                        params.append(',');
+                    }
+                    params.append("\"p").append(index)
+                            .append("\":{\"type\":\"integer\",\"default\":0}");
+                }
+                String withParams = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                        + "\"encoding\":\"char\",\"palette\":[\"FFFFFFFF\"],"
+                        + "\"params\":{" + params + "},"
+                        + "\"layers\":[{\"name\":\"base\",\"blend\":\"normal\","
+                        + "\"ops\":[{\"op\":\"fill\",\"slot\":1}]}]}";
+                try {
+                    PxlParser.parse(withParams.getBytes(UTF8));
+                    throw new AssertionError("PxlParser.parse must reject 257 params");
+                } catch (PxlFormatException failure) {
+                    equal(Codes.PXL002, failure.code(),
+                            "PxlParser.parse 的 257 个默认参数报 PXL002");
+                    contains(failure.getMessage(), "257", "PXL002 必须给出声明数");
+                }
+                StringBuilder assets = new StringBuilder();
+                for (int index = 0; index < 4097; index++) {
+                    if (index > 0) {
+                        assets.append(',');
+                    }
+                    assets.append("\"a").append(index)
+                            .append("\":{\"kind\":\"pxl\",\"path\":\"x.pxl\"}");
+                }
+                String withAssets = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                        + "\"encoding\":\"char\",\"palette\":[\"FFFFFFFF\"],"
+                        + "\"assets\":{" + assets + "},"
+                        + "\"layers\":[{\"name\":\"base\",\"blend\":\"normal\","
+                        + "\"ops\":[{\"op\":\"fill\",\"slot\":1}]}]}";
+                try {
+                    PxlParser.parse(withAssets.getBytes(UTF8));
+                    throw new AssertionError("PxlParser.parse must reject 4097 assets");
+                } catch (PxlFormatException failure) {
+                    equal(Codes.PXL002, failure.code(),
+                            "PxlParser.parse 的 4097 个未使用 asset 报 PXL002");
+                    contains(failure.getMessage(), "4097", "PXL002 必须给出声明数");
                 }
             }
         });
@@ -1411,7 +1517,7 @@ public final class CompilerTestMain {
      * exit 0；CI 里 grep "COMPILER_UNITS=68" 会把「66 跑 + 2 跳过」和「68 全跑」混为一谈。
      * 断言 executed + SKIPPED == 总数，并限定跳过名单，才让这个数字可信。
      */
-    private static final int EXPECTED_TOTAL = 79;
+    private static final int EXPECTED_TOTAL = 80;
 
     private static final java.util.Set<String> ALLOWED_SKIPS =
             new java.util.HashSet<String>(java.util.Arrays.asList(

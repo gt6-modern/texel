@@ -279,6 +279,10 @@ def parse_assets(node):
                 raise PxlError("PXL001", "asset " + name + " 的 params 必须是对象")
             if kind == "png":
                 raise PxlError("PXL001", "asset " + name + " 是 png,不得有 params")
+            for key, value in params.items():
+                if value is None or isinstance(value, (list, dict)):
+                    raise PxlError("PXL001", 'asset "' + name + '" 的 params 值 "' + key
+                                   + '" 必须是常量或参引')
         result[name] = AssetDecl(name, kind, entry["path"], params or {})
     return result
 
