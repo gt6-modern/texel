@@ -870,6 +870,45 @@ class CppCliJunctionAliasConflictTest(unittest.TestCase):
         self.assertFalse((self.real / "sub").exists(), "拒绝前不得创建 sub 目录")
         self.assertFalse((self.alias / "sub").exists())
 
+    def test_verbatim_alias_output_ancestor_of_deps_is_cli003_and_creates_no_dirs(self):
+        # 已有 CMake 契约(cli_output_probe_tests.cmake):嵌套的输出/清单路径是宿主 I/O
+        # 冲突 CLI003(退出码 4),并且判定必须早于任何建目录。别名只改变拼写,不改变判据。
+        output = self.verbatim(self.alias / "ancestor-out" / "out.png")
+        deps = os.path.abspath(str(self.real / "ancestor-out" / "out.png" / "child.tsv"))
+        completed = self.run_cpp_cli(
+            "compile", "--asset-root", self.root, "-o", output, "--deps", deps, "entry.pxl")
+        stderr = completed.stderr.decode("utf-8", "replace")
+        self.assertEqual(4, completed.returncode, stderr)
+        self.assertIn("CLI003", stderr)
+        self.assertFalse((self.real / "ancestor-out").exists(), "拒绝前不得创建 ancestor-out 目录")
+        self.assertFalse((self.alias / "ancestor-out").exists())
+        self.assertEqual([], sorted(item.name for item in self.real.iterdir()))
+
+    def test_verbatim_alias_output_ancestor_of_deps_leaf_is_cli003(self):
+        # 输出文件本身被 --deps 当作父目录(同一目标的叶子嵌套)。
+        output = self.verbatim(self.alias / "leaf-ancestor.png")
+        deps = os.path.abspath(str(self.real / "leaf-ancestor.png" / "child.tsv"))
+        completed = self.run_cpp_cli(
+            "compile", "--asset-root", self.root, "-o", output, "--deps", deps, "entry.pxl")
+        stderr = completed.stderr.decode("utf-8", "replace")
+        self.assertEqual(4, completed.returncode, stderr)
+        self.assertIn("CLI003", stderr)
+        self.assertFalse((self.real / "leaf-ancestor.png").exists())
+        self.assertFalse((self.alias / "leaf-ancestor.png").exists())
+        self.assertEqual([], sorted(item.name for item in self.real.iterdir()))
+
+    def test_deps_ancestor_of_verbatim_alias_output_is_cli003_and_creates_no_dirs(self):
+        deps = os.path.abspath(str(self.real / "deps-ancestor" / "deps.tsv"))
+        output = self.verbatim(self.alias / "deps-ancestor" / "deps.tsv" / "child.png")
+        completed = self.run_cpp_cli(
+            "compile", "--asset-root", self.root, "-o", output, "--deps", deps, "entry.pxl")
+        stderr = completed.stderr.decode("utf-8", "replace")
+        self.assertEqual(4, completed.returncode, stderr)
+        self.assertIn("CLI003", stderr)
+        self.assertFalse((self.real / "deps-ancestor").exists(), "拒绝前不得创建 deps-ancestor 目录")
+        self.assertFalse((self.alias / "deps-ancestor").exists())
+        self.assertEqual([], sorted(item.name for item in self.real.iterdir()))
+
     def test_non_verbatim_alias_is_cli002(self):
         output = os.path.abspath(str(self.alias / "plain-alias.png"))
         deps = os.path.abspath(str(self.real / "plain-alias.png"))
