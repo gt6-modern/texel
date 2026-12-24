@@ -186,7 +186,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         (member / "expected.pxl").write_text("{}", encoding="utf-8")
         (member / "bindings.json").write_text(
             '{"targets": [{"name": "overlay", "bindings": {}}]}', encoding="utf-8")
-        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (member / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
         self.assertEqual(1, code)
         self.assertIn("expected.overlay.pixels.sha256", out)
@@ -200,7 +200,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         (member / "expected.pxl").write_text(
             '{"encoding": "char", "palette": ["000000FF"]}', encoding="utf-8")
         (member / "input.png").write_bytes(minimal_png(1, 1, bytes([0, 0, 0, 255])))
-        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (member / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"),
                                      "--only", "batch-parent")
         self.assertEqual(1, code)
@@ -213,7 +213,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         case = corpus / "cases" / "single-fill-4x4"
         case.mkdir(parents=True)
         (case / "entry.pxl").write_text("{}", encoding="utf-8")
-        (case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (case / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"),
                                      "--only", "single-fill-4x4")
         self.assertEqual(1, code)
@@ -226,7 +226,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         batch = self.make_batch('batch-struct', ['alpha'])
         member = batch / 'members' / 'alpha'
         (member / 'expected.pxl').write_text('{}', encoding='utf-8')
-        (member / 'expected.pixels.sha256').write_text('0' * 64, encoding='utf-8')
+        (member / 'expected.pixels.sha256').write_text('0' * 64 + '\n', encoding='utf-8')
         self.conformance.CONF = corpus
         self.assertFalse(self.conformance._matches_only('base', member, 'members'))
         self.assertTrue(self.conformance._matches_only('base', member, 'alpha'))
@@ -259,7 +259,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         (member / "expected.pxl").write_text(
             '{"encoding": "char", "palette": ["000000FF"]}', encoding="utf-8")
         (member / "input.png").write_bytes(minimal_png(1, 1, bytes([0, 0, 0, 255])))
-        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (member / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         original = self.conformance.cases
         try:
             self.conformance.cases = lambda suites: [("base", batch, "batch")]
@@ -276,7 +276,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         # deleted must fail, not skip: a copied corpus missing a member's .pxl is broken.
         case = self.tmp / "orphan-single"
         case.mkdir()
-        (case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (case / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         report = self.conformance.Report()
         self.conformance.check_case("no-such-binary", "base", case, "single", report,
                                     self.tmp / "work")
@@ -290,7 +290,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         corpus = self.make_corpus()
         case = corpus / "cases" / "orphan-positive"
         case.mkdir(parents=True)
-        (case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (case / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         self.assertEqual("single", self.conformance.classify(case))
         code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"),
                                      "--only", "orphan-positive")
@@ -304,7 +304,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         corpus = self.make_corpus()
         batch = self.make_batch("batch-orphan", ["alpha"])
         member = batch / "members" / "alpha"
-        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (member / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
         self.assertEqual(1, code)
         self.assertIn("unrunnable batch member", out)
@@ -423,7 +423,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         case = self.tmp / "no-size"
         case.mkdir()
         (case / "entry.pxl").write_text("{}", encoding="utf-8")
-        (case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (case / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         png = minimal_png(4, 2, bytes(4 * 2 * 4))
         (self.tmp / "work").mkdir()
 
@@ -459,7 +459,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
     def test_targets_of_bindings_form_requires_two_targets(self):
         corpus = self.make_corpus()
         (corpus / "v1" / "CASES.tsv").write_text(
-            "case\tform\nbindings-one\tbindings\n", encoding="utf-8")
+            "case\tform\tdefect\texpected\tnotes\nbindings-one\tbindings\t-\tentry.pxl\t-\n", encoding="utf-8")
         case = corpus / "v1" / "cases" / "bindings-one"
         self.write_bindings(case, [{"name": "only", "bindings": {}}])
         old = self.conformance.CONF
@@ -473,7 +473,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
     def test_targets_of_bindings_form_single_target_accepted_without_bindings_form(self):
         corpus = self.make_corpus()
         index = corpus / "v1" / "CASES.tsv"
-        index.write_text("case\tform\nbindings-one\tsingle\n", encoding="utf-8")
+        index.write_text("case\tform\tdefect\texpected\tnotes\nbindings-one\tsingle\t-\tentry.pxl,pixels\t-\n", encoding="utf-8")
         case = corpus / "v1" / "cases" / "bindings-one"
         self.write_bindings(case, [{"name": "only", "bindings": {}}])
         old = self.conformance.CONF
@@ -488,7 +488,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
     def test_targets_of_bindings_form_accepts_two_distinct_targets(self):
         corpus = self.make_corpus()
         (corpus / "v1" / "CASES.tsv").write_text(
-            "case\tform\nbindings-two\tbindings\n", encoding="utf-8")
+            "case\tform\tdefect\texpected\tnotes\nbindings-two\tbindings\t-\tentry.pxl\t-\n", encoding="utf-8")
         case = corpus / "v1" / "cases" / "bindings-two"
         self.write_bindings(case, [{"name": "copper", "bindings": {"base_color": "B87333FF"}},
                                    {"name": "iron", "bindings": {}}])
@@ -504,7 +504,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
     def test_targets_of_bindings_form_rejects_flat_object(self):
         corpus = self.make_corpus()
         index = corpus / "v1" / "CASES.tsv"
-        index.write_text("case\tform\nbindings-flat\tbindings\n", encoding="utf-8")
+        index.write_text("case\tform\tdefect\texpected\tnotes\nbindings-flat\tbindings\t-\tentry.pxl\t-\n", encoding="utf-8")
         case = corpus / "v1" / "cases" / "bindings-flat"
         case.mkdir(parents=True)
         (case / "bindings.json").write_text('{"base_color": "B87333FF"}', encoding="utf-8")
@@ -515,7 +515,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
                 self.conformance.targets_of(case)
             self.assertIn("targets array", str(caught.exception))
             # 非 form=bindings（或未索引）的扁平对象仍按单目标通过。
-            index.write_text("case\tform\nbindings-flat\tsingle\n", encoding="utf-8")
+            index.write_text("case\tform\tdefect\texpected\tnotes\nbindings-flat\tsingle\t-\tentry.pxl,pixels\t-\n", encoding="utf-8")
             self.assertEqual([(None, {"base_color": "B87333FF"})],
                              self.conformance.targets_of(case))
             index.unlink()
@@ -527,7 +527,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
     def test_targets_of_bindings_form_requires_bindings_file(self):
         corpus = self.make_corpus()
         index = corpus / "v1" / "CASES.tsv"
-        index.write_text("case\tform\nbindings-missing\tbindings\n", encoding="utf-8")
+        index.write_text("case\tform\tdefect\texpected\tnotes\nbindings-missing\tbindings\t-\tentry.pxl\t-\n", encoding="utf-8")
         case = corpus / "v1" / "cases" / "bindings-missing"
         case.mkdir(parents=True)
         old = self.conformance.CONF
@@ -536,7 +536,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
             with self.assertRaises(ValueError) as caught:
                 self.conformance.targets_of(case)
             self.assertIn("targets array", str(caught.exception))
-            index.write_text("case\tform\nbindings-missing\tsingle\n", encoding="utf-8")
+            index.write_text("case\tform\tdefect\texpected\tnotes\nbindings-missing\tsingle\t-\tentry.pxl,pixels\t-\n", encoding="utf-8")
             self.assertEqual([(None, {})], self.conformance.targets_of(case))
             index.unlink()
             self.assertEqual([(None, {})], self.conformance.targets_of(case))
@@ -546,7 +546,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
     def test_bindings_form_flat_object_fails_conformance_main(self):
         corpus = self.make_corpus()
         (corpus / "v1" / "CASES.tsv").write_text(
-            "case\tform\nbindings-flat\tbindings\n", encoding="utf-8")
+            "case\tform\tdefect\texpected\tnotes\nbindings-flat\tbindings\t-\tentry.pxl\t-\n", encoding="utf-8")
         case = corpus / "v1" / "cases" / "bindings-flat"
         case.mkdir(parents=True)
         (case / "entry.pxl").write_text("{}", encoding="utf-8")
@@ -566,7 +566,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         graph = corpus / "v1" / "cases" / "graph-asset-names"
         graph.mkdir(parents=True)
         (graph / "entry.pxl").write_text("{}", encoding="utf-8")
-        (graph / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (graph / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         parts = graph / "parts"
         parts.mkdir()
         (parts / "entry.pxl").write_text("{}", encoding="utf-8")
@@ -587,11 +587,11 @@ class ConformanceGateGuardTest(unittest.TestCase):
         batch = self.make_batch("batch-graph", ["alpha"])
         member = batch / "members" / "alpha"
         (member / "expected.pxl").write_text("{}", encoding="utf-8")
-        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (member / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         sub = member / "sub"
         sub.mkdir()
         (sub / "entry.pxl").write_text("{}", encoding="utf-8")
-        (sub / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (sub / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         enumerated = [(case_dir.name, mode)
                       for _suite, case_dir, mode in self.conformance.cases(["base"])]
         self.assertIn(("batch-graph", "batch"), enumerated)
@@ -606,7 +606,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         # down the negative branch and bypass every per-target pixel oracle.
         corpus = self.make_corpus()
         (corpus / "v1" / "CASES.tsv").write_text(
-            "case\tform\nbindings-err\tbindings\n", encoding="utf-8")
+            "case\tform\tdefect\texpected\tnotes\nbindings-err\tbindings\t-\tentry.pxl\t-\n", encoding="utf-8")
         case = corpus / "v1" / "cases" / "bindings-err"
         case.mkdir(parents=True)
         (case / "entry.pxl").write_text("{}", encoding="utf-8")
@@ -630,17 +630,16 @@ class ConformanceGateGuardTest(unittest.TestCase):
     def test_indexed_bindings_case_with_oracles_still_rejects_expected_error(self):
         corpus = self.make_corpus()
         (corpus / "v1" / "CASES.tsv").write_text(
-            "case\tform\nbindings-err-oracles\tbindings\n", encoding="utf-8")
+            "case\tform\tdefect\texpected\tnotes\nbindings-err-oracles\tbindings\t-\tentry.pxl\t-\n", encoding="utf-8")
         case = corpus / "v1" / "cases" / "bindings-err-oracles"
         case.mkdir(parents=True)
         rgba = bytes(4 * 4 * 4)
         (case / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
         (case / "notes.md").write_text("notes\n", encoding="utf-8")
         (case / "expected.error").write_text("PXL012\n", encoding="utf-8")
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         for target in ("copper", "iron"):
-            (case / ("expected." + target + ".pixels.sha256")).write_text(digest,
-                                                                          encoding="utf-8")
+            (case / ("expected." + target + ".pixels.sha256")).write_bytes((digest).encode("utf-8"))
         (case / "bindings.json").write_text(json.dumps({"targets": [
             {"name": "copper", "bindings": {}},
             {"name": "iron", "bindings": {}}]}), encoding="utf-8")
@@ -689,14 +688,14 @@ class ConformanceGateGuardTest(unittest.TestCase):
         corpus = self.make_corpus()
         rgba = bytes(4 * 4 * 4)
         png = minimal_png(4, 4, rgba)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         members = []
         for batch in ("batch-a", "batch-b"):
             case = corpus / "v1" / "cases" / batch / "members" / "overlay"
             case.mkdir(parents=True)
             (case / "expected.pxl").write_text('{"width": 4, "height": 4}',
                                               encoding="utf-8")
-            (case / "expected.pixels.sha256").write_text(digest, encoding="utf-8")
+            (case / "expected.pixels.sha256").write_bytes((digest).encode("utf-8"))
             members.append(case)
         observed = []
         old = self.conformance.CONF
@@ -733,8 +732,8 @@ class ConformanceGateGuardTest(unittest.TestCase):
         v1.mkdir(parents=True)
         rgba = bytes(4 * 4 * 4)
         (v1 / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
-        (v1 / "expected.pixels.sha256").write_text(hashlib.sha256(rgba).hexdigest(),
-                                                   encoding="utf-8")
+        (v1 / "expected.pixels.sha256").write_bytes(
+            (hashlib.sha256(rgba).hexdigest() + "\n").encode("utf-8"))
         old = self.conformance.CONF
         old_run = self.conformance.run
         observed = []
@@ -763,13 +762,13 @@ class ConformanceGateGuardTest(unittest.TestCase):
         corpus = self.make_corpus()
         rgba = bytes(4 * 4 * 4)
         png = minimal_png(4, 4, rgba)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         nested = corpus / "v1" / "cases" / "a" / "b"
         flat = corpus / "v1" / "cases" / "a__b"
         for case in (nested, flat):
             case.mkdir(parents=True)
             (case / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
-            (case / "expected.pixels.sha256").write_text(digest, encoding="utf-8")
+            (case / "expected.pixels.sha256").write_bytes((digest).encode("utf-8"))
         observed = []
         old = self.conformance.CONF
         old_run = self.conformance.run
@@ -808,7 +807,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         # members must not be enumerated as standalone cases.
         corpus = self.make_corpus()
         (corpus / "v1" / "CASES.tsv").write_text(
-            "case\tform\nmasked\tbindings\n", encoding="utf-8")
+            "case\tform\tdefect\texpected\tnotes\nmasked\tbindings\t-\tentry.pxl\t-\n", encoding="utf-8")
         case = corpus / "v1" / "cases" / "masked"
         case.mkdir(parents=True)
         (case / "entry.pxl").write_text("{}", encoding="utf-8")
@@ -821,7 +820,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         member = case / "members" / "ok"
         member.mkdir(parents=True)
         (member / "entry.pxl").write_text("{}", encoding="utf-8")
-        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (member / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         old = self.conformance.CONF
         try:
             self.conformance.CONF = corpus
@@ -838,7 +837,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
     def test_indexed_bindings_dir_with_only_error_detail_is_enumerated_and_fails(self):
         corpus = self.make_corpus()
         (corpus / "v1" / "CASES.tsv").write_text(
-            "case\tform\nbindings-detail\tbindings\n", encoding="utf-8")
+            "case\tform\tdefect\texpected\tnotes\nbindings-detail\tbindings\t-\tentry.pxl\t-\n", encoding="utf-8")
         case = corpus / "v1" / "cases" / "bindings-detail"
         case.mkdir(parents=True)
         (case / "expected.error_detail").write_text("bad signature\n", encoding="utf-8")
@@ -859,7 +858,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
     def test_indexed_bindings_dir_with_manifest_and_oracles_fails(self):
         corpus = self.make_corpus()
         (corpus / "v1" / "CASES.tsv").write_text(
-            "case\tform\nmasked-oracles\tbindings\n", encoding="utf-8")
+            "case\tform\tdefect\texpected\tnotes\nmasked-oracles\tbindings\t-\tentry.pxl\t-\n", encoding="utf-8")
         case = corpus / "v1" / "cases" / "masked-oracles"
         case.mkdir(parents=True)
         (case / "entry.pxl").write_text("{}", encoding="utf-8")
@@ -867,8 +866,8 @@ class ConformanceGateGuardTest(unittest.TestCase):
             {"name": "copper", "bindings": {}},
             {"name": "iron", "bindings": {}}]}), encoding="utf-8")
         for target in ("copper", "iron"):
-            (case / ("expected." + target + ".pixels.sha256")).write_text(
-                "0" * 64, encoding="utf-8")
+            (case / ("expected." + target + ".pixels.sha256")).write_bytes((
+                "0" * 64).encode("utf-8"))
         (case / "manifest.tsv").write_text(
             "member\tinput\tencoding\tcolors\nok\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n", encoding="utf-8")
         code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
@@ -881,7 +880,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         corpus = self.make_corpus()
         rgba = bytes(4 * 4 * 4)
         png = minimal_png(4, 4, rgba)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         cases = []
         for case_name, target in (("foo", "dark-iron"), ("foo-dark", "iron")):
             case = corpus / "v1" / "cases" / case_name
@@ -889,8 +888,8 @@ class ConformanceGateGuardTest(unittest.TestCase):
             (case / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
             (case / "bindings.json").write_text(json.dumps({"targets": [
                 {"name": target, "bindings": {}}]}), encoding="utf-8")
-            (case / ("expected." + target + ".pixels.sha256")).write_text(
-                digest, encoding="utf-8")
+            (case / ("expected." + target + ".pixels.sha256")).write_bytes((
+                digest).encode("utf-8"))
             cases.append((case_name, target, case))
         old_conf = self.conformance.CONF
         old_run = self.conformance.run
@@ -923,7 +922,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         corpus = self.make_corpus()
         rgba = bytes(4 * 4 * 4)
         png = minimal_png(4, 4, rgba)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         long_case = "c" * 120
         long_target = "t" * 131
         case = corpus / "v1" / "cases" / long_case
@@ -931,13 +930,13 @@ class ConformanceGateGuardTest(unittest.TestCase):
         (case / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
         (case / "bindings.json").write_text(json.dumps({"targets": [
             {"name": long_target, "bindings": {}}]}), encoding="utf-8")
-        (case / ("expected." + long_target + ".pixels.sha256")).write_text(
-            digest, encoding="utf-8")
+        (case / ("expected." + long_target + ".pixels.sha256")).write_bytes((
+            digest).encode("utf-8"))
         percent_case = "abc%" * 43
         case2 = corpus / "v1" / "cases" / percent_case
         case2.mkdir(parents=True)
         (case2 / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
-        (case2 / "expected.pixels.sha256").write_text(digest, encoding="utf-8")
+        (case2 / "expected.pixels.sha256").write_bytes((digest).encode("utf-8"))
         old_conf = self.conformance.CONF
         old_run = self.conformance.run
         observed = []
@@ -969,11 +968,11 @@ class ConformanceGateGuardTest(unittest.TestCase):
     def test_v1_descriptive_size_column_does_not_override_document(self):
         corpus = self.make_corpus()
         (corpus / "v1" / "CASES.tsv").write_text(
-            "case\tform\tsize\nsingle-fill-4x4\tsingle\t2x8\n", encoding="utf-8")
+            "case\tform\tdefect\texpected\tnotes\tsize\nsingle-fill-4x4\tsingle\t-\tentry.pxl,pixels\t-\t2x8\n", encoding="utf-8")
         v1 = corpus / "v1" / "cases" / "single-fill-4x4"
         v1.mkdir(parents=True)
         (v1 / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
-        (v1 / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (v1 / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         (corpus / "CASES.tsv").write_text(
             "case\tsize\nbase-4x4\t1x1\n", encoding="utf-8")
         base = corpus / "cases" / "base-4x4"
@@ -998,7 +997,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         main_case.mkdir(parents=True)
         (main_case / "entry.pxl").write_text("{}", encoding="utf-8")
         (main_case / "bindings.json").write_text("[]", encoding="utf-8")
-        (main_case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (main_case / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         code, out, _ = self.run_main("--binary", str(corpus / "no-such-binary"))
         self.assertEqual(1, code)
         self.assertIn("FAIL v1/list-bindings", out)
@@ -1015,7 +1014,7 @@ class ConformanceGateGuardTest(unittest.TestCase):
         (case / "notes.md").write_text("notes\n", encoding="utf-8")
         (case / "bindings.json").write_text(json.dumps({"targets": [
             {"name": "a", "bindings": {"x": []}}]}), encoding="utf-8")
-        (case / "expected.a.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (case / "expected.a.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         old = self.conformance.CONF
         try:
             self.conformance.CONF = corpus
@@ -1108,12 +1107,12 @@ class DeterminismGateGuardTest(unittest.TestCase):
         (corpus / "cases").mkdir(parents=True)
         (corpus / "v1" / "cases").mkdir(parents=True)
         (corpus / "v1" / "CASES.tsv").write_text(
-            "case\tform\nbindings-flat\tbindings\n", encoding="utf-8")
+            "case\tform\tdefect\texpected\tnotes\nbindings-flat\tbindings\t-\tentry.pxl\t-\n", encoding="utf-8")
         case = corpus / "v1" / "cases" / "bindings-flat"
         case.mkdir(parents=True)
         (case / "entry.pxl").write_text("{}", encoding="utf-8")
         (case / "bindings.json").write_text('{"base_color": "B87333FF"}', encoding="utf-8")
-        (case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (case / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         old = self.determinism.corpus.CONF
         try:
             self.determinism.corpus.CONF = corpus
@@ -1184,9 +1183,9 @@ class DeterminismGateGuardTest(unittest.TestCase):
         (parent / "manifest.tsv").write_text(
             "member\tinput\tencoding\tcolors\nm1\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n", encoding="utf-8")
         (parent / "entry.pxl").write_text("{}", encoding="utf-8")
-        (parent / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (parent / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         (member / "expected.pxl").write_text("{}", encoding="utf-8")
-        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (member / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         work = self.tmp / "work"
         work.mkdir()
         seen = []
@@ -1226,7 +1225,7 @@ class DeterminismGateGuardTest(unittest.TestCase):
         case = corpus / "v1" / "cases" / "io-broken"
         case.mkdir(parents=True)
         (case / "entry.pxl").write_text("{}", encoding="utf-8")
-        (case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (case / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         old_conf = self.determinism.corpus.CONF
         old_run = self.determinism.run
         def fake(binary, args, cwd, extra_env=None):
@@ -1322,8 +1321,8 @@ class DeterminismGateGuardTest(unittest.TestCase):
             (case / "entry.pxl").write_text("{}", encoding="utf-8")
             (case / "bindings.json").write_text(json.dumps({"targets": [
                 {"name": target, "bindings": {}}]}), encoding="utf-8")
-            (case / ("expected." + target + ".pixels.sha256")).write_text(
-                "0" * 64, encoding="utf-8")
+            (case / ("expected." + target + ".pixels.sha256")).write_bytes((
+                "0" * 64).encode("utf-8"))
             cases.append(case)
         observed = []
         png = minimal_png(4, 4, bytes(4 * 4 * 4))
@@ -1416,7 +1415,7 @@ class DeterminismOnlyFilterTest(unittest.TestCase):
         member = batch / "members" / "alpha"
         member.mkdir(parents=True)
         (member / "expected.pxl").write_text("{}", encoding="utf-8")
-        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (member / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         (batch / "manifest.tsv").write_text("member\tinput\tencoding\tcolors\nalpha\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n",
                                              encoding="utf-8")
         self.corpus.CONF = self.tmp
@@ -1666,6 +1665,43 @@ class DifferentialOnlyFilterTest(unittest.TestCase):
         self.assertEqual(2, len(calls), calls)
         self.assertTrue(all("entry.pxl" in args for args in calls), calls)
 
+    def test_pixels_success_compares_stderr_too(self):
+        # F11: a successful compile whose stderr differs between implementations is a pixel
+        # comparison mismatch, not a pass on (width, height, sha256, stdout) alone.
+        (self.tmp / "cases").mkdir(parents=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True)
+        case = self.tmp / "v1" / "cases" / "diff-stderr"
+        case.mkdir(parents=True)
+        (case / "expected.pxl").write_text("{}", encoding="utf-8")
+        self.corpus.CONF = self.tmp
+        png = minimal_png(1, 1, bytes(4))
+        calls = []
+
+        def fake(command, args, cwd):
+            calls.append(list(args))
+            if args and args[0] == "compile":
+                Path(args[args.index("-o") + 1]).write_bytes(png)
+                if "cpp" in command[0]:
+                    return 0, b"", b"warning: only cpp prints this\n"
+                return 0, b"", b""
+            return 0, b"", b""
+
+        self.differential.run = fake
+        argv = sys.argv
+        out = io.StringIO()
+        try:
+            sys.argv = ["differential.py", "--cpp", "fake-cpp", "--java", "fake-java",
+                        "--pixels", "--only", "diff-stderr",
+                        "--work-dir", str(self.tmp / "work")]
+            with contextlib.redirect_stdout(out):
+                code = self.differential.main()
+        finally:
+            sys.argv = argv
+        self.assertEqual(1, code, out.getvalue())
+        self.assertIn("pixels compared 1, mismatches 1", out.getvalue())
+        self.assertIn("PIXEL MISMATCH v1/diff-stderr", out.getvalue())
+        self.assertTrue(any("compile" in args for args in calls), calls)
+
 class DefaultBinaryPathTest(unittest.TestCase):
     def setUp(self):
         self.conformance = load("conformance")
@@ -1720,8 +1756,24 @@ class RoundTwelveConformanceTest(unittest.TestCase):
         return self.tmp
 
     def write_index(self, rows):
+        # Extension §13.3.5: every v1 index carries the mandatory case/form/defect/expected/
+        # notes columns; the short two-cell rows below are expanded into that schema.
+        lines = ["case\tform\tdefect\texpected\tnotes"]
+        for row in rows:
+            cells = row.split("\t")
+            if len(cells) == 2:
+                name, form = cells
+                if form == "negative":
+                    cells = [name, form, "structure", "entry.pxl,error", "-"]
+                elif form == "bindings":
+                    cells = [name, form, "-", "entry.pxl", "-"]
+                elif form == "single":
+                    cells = [name, form, "-", "entry.pxl,pixels", "-"]
+                else:
+                    cells = [name, form, "-", "-", "-"]
+            lines.append("\t".join(cells))
         (self.tmp / "v1" / "CASES.tsv").write_text(
-            "case\tform\n" + "".join(row + "\n" for row in rows), encoding="utf-8")
+            "\n".join(lines) + "\n", encoding="utf-8")
 
     def run_conformance(self, *extra):
         argv = sys.argv
@@ -1747,8 +1799,8 @@ class RoundTwelveConformanceTest(unittest.TestCase):
         case.mkdir(parents=True, exist_ok=True)
         (case / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
         (case / "notes.md").write_text("notes\n", encoding="utf-8")
-        (case / "expected.pixels.sha256").write_text(
-            hashlib.sha256(rgba).hexdigest(), encoding="utf-8")
+        (case / "expected.pixels.sha256").write_bytes(
+            (hashlib.sha256(rgba).hexdigest() + "\n").encode("utf-8"))
         return case
 
     def enumerate_v1(self):
@@ -1771,7 +1823,7 @@ class RoundTwelveConformanceTest(unittest.TestCase):
         member = batch / "members" / "alpha"
         member.mkdir(parents=True)
         (member / "expected.pxl").write_text("{}", encoding="utf-8")
-        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (member / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         old = self.conformance.CONF
         try:
             self.conformance.CONF = self.tmp
@@ -1795,7 +1847,7 @@ class RoundTwelveConformanceTest(unittest.TestCase):
         nested = case / "parts" / "alpha"
         nested.mkdir(parents=True)
         (nested / "entry.pxl").write_text("{}", encoding="utf-8")
-        (nested / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (nested / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         self.assertEqual([("single-leaf", "compile")], self.enumerate_v1())
         calls = []
         self.stub_png_run(minimal_png(4, 4, rgba), calls)
@@ -1815,7 +1867,7 @@ class RoundTwelveConformanceTest(unittest.TestCase):
         member = case / "members" / "alpha"
         member.mkdir(parents=True)
         (member / "entry.pxl").write_text("{}", encoding="utf-8")
-        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (member / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         (case / "manifest.tsv").write_text(
             "member\tinput\tencoding\tcolors\nalpha\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n",
             encoding="utf-8")
@@ -1832,7 +1884,7 @@ class RoundTwelveConformanceTest(unittest.TestCase):
         # pixel oracle (§13.3: a form=single row must carry neither).
         (case / "manifest.tsv").unlink()
         shutil.rmtree(str(case / "members"))
-        (case / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (case / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         calls[:] = []
         code, out, _ = self.run_conformance("--binary", "stub")
         self.assertEqual(1, code, out)
@@ -1849,7 +1901,7 @@ class RoundTwelveConformanceTest(unittest.TestCase):
         member = case / "members" / "alpha"
         member.mkdir(parents=True)
         (member / "entry.pxl").write_text("{}", encoding="utf-8")
-        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (member / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         self.assertEqual([("single-stray", "compile")], self.enumerate_v1())
         calls = []
         self.stub_png_run(minimal_png(4, 4, rgba), calls)
@@ -1868,14 +1920,14 @@ class RoundTwelveConformanceTest(unittest.TestCase):
         case = self.tmp / "v1" / "cases" / "bindings-renamed"
         case.mkdir(parents=True)
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         (case / "notes.md").write_text("notes\n", encoding="utf-8")
         (case / "bindings.json").write_text(json.dumps({"targets": [
             {"name": "copper", "bindings": {}},
             {"name": "iron", "bindings": {}}]}), encoding="utf-8")
         for target in ("copper", "iron"):
-            (case / ("expected." + target + ".pixels.sha256")).write_text(
-                digest, encoding="utf-8")
+            (case / ("expected." + target + ".pixels.sha256")).write_bytes((
+                digest).encode("utf-8"))
         (case / "expected.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
         calls = []
         self.stub_png_run(minimal_png(4, 4, rgba), calls)
@@ -1935,8 +1987,8 @@ class RoundTwelveConformanceTest(unittest.TestCase):
         (bad / "entry.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
         (bad / "bindings.json").write_text(
             json.dumps({"x": "a" + chr(0) + "b"}), encoding="utf-8")
-        (bad / "expected.pixels.sha256").write_text(
-            hashlib.sha256(rgba).hexdigest(), encoding="utf-8")
+        (bad / "expected.pixels.sha256").write_bytes(
+            (hashlib.sha256(rgba).hexdigest() + "\n").encode("utf-8"))
         self.write_valid_compile_case("zz-valid", rgba)
         calls = []
         self.stub_png_run(minimal_png(4, 4, rgba), calls)
@@ -2212,7 +2264,7 @@ class RoundThirteenConformanceTest(unittest.TestCase):
             if isinstance(data, bytes):
                 path.write_bytes(data)
             else:
-                path.write_text(data, encoding="utf-8")
+                path.write_bytes(data.encode("utf-8"))
         return base
 
     def run_main(self, *extra):
@@ -2277,17 +2329,19 @@ class RoundThirteenConformanceTest(unittest.TestCase):
 
     def test_indexed_v1_renamed_entry_document_fails_for_single_graph_negative(self):
         self.make_corpus()
-        self.write_index("v1", "case\tform", [
-            "v1-single\tsingle", "v1-graph\tgraph", "v1-neg\tnegative",
-            "v1-input-only\tsingle",
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("v1-single", "single", "entry.pxl,pixels"),
+            self.v1_row("v1-graph", "graph", "entry.pxl,pixels,dependencies"),
+            self.v1_row("v1-neg", "negative", "entry.pxl,error", defect="structure"),
+            self.v1_row("v1-input-only", "single", "entry.pxl,pixels"),
         ])
         self.write_case("v1", "v1-single", {
             "expected.pxl": '{"width": 4, "height": 4}',
-            "expected.pixels.sha256": "0" * 64,
+            "expected.pixels.sha256": "0" * 64 + "\n",
         })
         self.write_case("v1", "v1-graph", {
             "expected.pxl": '{"width": 4, "height": 4}',
-            "expected.pixels.sha256": "0" * 64,
+            "expected.pixels.sha256": "0" * 64 + "\n",
             "expected.dependencies.tsv": "entry\tpxl\tentry.pxl\t" + "0" * 64 + "\n",
         })
         self.write_case("v1", "v1-neg", {
@@ -2296,7 +2350,7 @@ class RoundThirteenConformanceTest(unittest.TestCase):
         })
         self.write_case("v1", "v1-input-only", {
             "input.pxl": '{"width": 4, "height": 4}',
-            "expected.pixels.sha256": "0" * 64,
+            "expected.pixels.sha256": "0" * 64 + "\n",
         })
         calls = []
 
@@ -2328,7 +2382,7 @@ class RoundThirteenConformanceTest(unittest.TestCase):
         self.write_case("v1", "single-extra", {
             "entry.pxl": "{}",
             "notes.md": "notes\n",
-            "expected.pixels.sha256": "0" * 64,
+            "expected.pixels.sha256": "0" * 64 + "\n",
             "expected.error": "PXL012\n",
         })
         self.write_case("v1", "neg-missing", {
@@ -2336,13 +2390,13 @@ class RoundThirteenConformanceTest(unittest.TestCase):
         })
         self.write_case("v1", "graph-nodeps", {
             "entry.pxl": "{}", "notes.md": "notes\n",
-            "expected.pixels.sha256": "0" * 64,
+            "expected.pixels.sha256": "0" * 64 + "\n",
         })
         self.write_case("v1", "single-gone", {"notes.md": "gone\n"})
         self.write_case("v1", "single-detail", {
             "entry.pxl": "{}",
             "notes.md": "notes\n",
-            "expected.pixels.sha256": "0" * 64,
+            "expected.pixels.sha256": "0" * 64 + "\n",
             "expected.error_detail": "bad\n",
         })
         calls = []
@@ -2372,7 +2426,7 @@ class RoundThirteenConformanceTest(unittest.TestCase):
     def test_valid_indexed_v1_single_graph_negative_bindings_pass(self):
         self.make_corpus()
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         png = minimal_png(4, 4, rgba)
         self.write_index("v1", self.V1_HEADER, [
             self.v1_row("single-ok", "single", "entry.pxl,pixels"),
@@ -2433,7 +2487,7 @@ class RoundThirteenConformanceTest(unittest.TestCase):
     def test_pending_case_is_skipped_not_passed_and_shape_checked(self):
         self.make_corpus()
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         png = minimal_png(4, 4, rgba)
         self.write_index("v1", self.V1_HEADER, [
             self.v1_row("pending-one", "single", "-", "pending: waiting"),
@@ -2445,7 +2499,7 @@ class RoundThirteenConformanceTest(unittest.TestCase):
             "notes.md": "pending: waiting for oracle\n",
         })
         self.write_case("v1", "pending-bad", {
-            "entry.pxl": "{}", "expected.pixels.sha256": "0" * 64,
+            "entry.pxl": "{}", "expected.pixels.sha256": "0" * 64 + "\n",
             "notes.md": "pending: waiting for oracle\n",
         })
         self.write_case("v1", "zz-valid", {
@@ -2488,7 +2542,7 @@ class RoundThirteenConformanceTest(unittest.TestCase):
         alpha = batch / "members" / "alpha"
         alpha.mkdir(parents=True)
         (alpha / "expected.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
-        (alpha / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (alpha / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         (alpha / "manifest.tsv").write_text(
             "member\tinput\tencoding\tcolors\ninner\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n",
             encoding="utf-8")
@@ -2503,14 +2557,14 @@ class RoundThirteenConformanceTest(unittest.TestCase):
         manifest_only = self.tmp / "manifest-only"
         manifest_only.mkdir()
         (manifest_only / "entry.pxl").write_text("{}", encoding="utf-8")
-        (manifest_only / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (manifest_only / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         (manifest_only / "manifest.tsv").write_text("member\ninner\n", encoding="utf-8")
         self.assertEqual(message,
                          self.conformance._batch_member_problem(manifest_only, "no-probe"))
         members_only = self.tmp / "members-only"
         members_only.mkdir()
         (members_only / "entry.pxl").write_text("{}", encoding="utf-8")
-        (members_only / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (members_only / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         (members_only / "members" / "inner").mkdir(parents=True)
         self.assertEqual(message,
                          self.conformance._batch_member_problem(members_only, "no-probe"))
@@ -2538,7 +2592,7 @@ class RoundThirteenConformanceTest(unittest.TestCase):
         # asset under it (Extension §13.3.1 resolves asset paths per declaring document).
         self.make_corpus()
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         png = minimal_png(4, 4, rgba)
         self.write_index("v1", self.V1_HEADER, [
             self.v1_row("graph-members", "graph", "entry.pxl,pixels,dependencies"),
@@ -2587,7 +2641,7 @@ class RoundThirteenConformanceTest(unittest.TestCase):
     def test_v1_bindings_members_dir_is_rejected(self):
         self.make_corpus()
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         self.write_index("v1", self.V1_HEADER, [
             self.v1_row("bind-members", "bindings", "entry.pxl"),
         ])
@@ -2642,7 +2696,7 @@ class RoundThirteenConformanceTest(unittest.TestCase):
         self.assertEqual(1, len(report.failures), report.failures)
         self.assertIn("reference cannot decode input.png", report.failures[0])
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         self.write_index("v1", self.V1_HEADER, [
             self.v1_row("bad-out", "single", "entry.pxl,pixels"),
         ])
@@ -2666,12 +2720,12 @@ class RoundThirteenConformanceTest(unittest.TestCase):
     def test_round_trip_input_png_must_match_rendered_output(self):
         self.make_corpus()
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         png = minimal_png(4, 4, rgba)
         case = self.tmp / "rt-case"
         case.mkdir()
         (case / "expected.pxl").write_text('{"width": 4, "height": 4}', encoding="utf-8")
-        (case / "expected.pixels.sha256").write_text(digest, encoding="utf-8")
+        (case / "expected.pixels.sha256").write_bytes((digest).encode("utf-8"))
 
         def fake(binary, argv, workdir):
             Path(argv[argv.index("-o") + 1]).write_bytes(png)
@@ -2743,7 +2797,7 @@ class RoundFourteenConformanceTest(unittest.TestCase):
             if isinstance(data, bytes):
                 path.write_bytes(data)
             else:
-                path.write_text(data, encoding="utf-8")
+                path.write_bytes(data.encode("utf-8"))
         return base
 
     def run_main(self, *extra):
@@ -2761,7 +2815,7 @@ class RoundFourteenConformanceTest(unittest.TestCase):
     def test_v1_graph_input_png_asset_skips_round_trip_but_base_still_checks(self):
         self.make_corpus()
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         png = minimal_png(4, 4, rgba)
         deps_text = "entry\tpxl\tentry.pxl\t" + "0" * 64 + "\n"
         self.write_index("v1", self.V1_HEADER, [
@@ -2808,7 +2862,7 @@ class RoundFourteenConformanceTest(unittest.TestCase):
     def test_truncated_v1_row_fails_and_abbreviated_header_is_allowed(self):
         self.make_corpus()
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         png = minimal_png(4, 4, rgba)
         self.write_index("v1", "case\tform\tdefect\texpected\tnotes", [
             "trunc\tnegative\tstructure",
@@ -2837,7 +2891,8 @@ class RoundFourteenConformanceTest(unittest.TestCase):
         self.assertEqual([], calls)
         shutil.rmtree(str(trunc))
         shutil.rmtree(str(self.tmp / "work"), ignore_errors=True)
-        self.write_index("v1", "case\tform", ["abbrev\tsingle"])
+        self.write_index("v1", self.V1_HEADER,
+                         ["abbrev\tsingle\t-\tentry.pxl,pixels\t-"])
         self.write_case("v1", "abbrev", {
             "entry.pxl": '{"width": 4, "height": 4}',
             "notes.md": "notes\n",
@@ -2851,12 +2906,12 @@ class RoundFourteenConformanceTest(unittest.TestCase):
 
     def test_v1_form_batch_is_a_leaf_and_fails_unsupported_form(self):
         self.make_corpus()
-        self.write_index("v1", "case\tform", ["v1-batch\tbatch"])
+        self.write_index("v1", self.V1_HEADER, ["v1-batch\tbatch\t-\t-\t-"])
         batch = self.tmp / "v1" / "cases" / "v1-batch"
         member = batch / "members" / "alpha"
         member.mkdir(parents=True)
         (member / "entry.pxl").write_text("{}", encoding="utf-8")
-        (member / "expected.pixels.sha256").write_text("0" * 64, encoding="utf-8")
+        (member / "expected.pixels.sha256").write_bytes(("0" * 64 + "\n").encode("utf-8"))
         (batch / "manifest.tsv").write_text(
             "member\tinput\tencoding\tcolors\n"
             "alpha\tsample:item/material_family/copper/chain_overlay.png\tchar\t1\n",
@@ -2882,7 +2937,7 @@ class RoundFourteenConformanceTest(unittest.TestCase):
     def test_pending_bindings_is_classified_pending_and_skipped(self):
         self.make_corpus()
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         png = minimal_png(4, 4, rgba)
         self.write_index("v1", self.V1_HEADER, [
             "bind-pending\tbindings\t-\t-\tpending: waiting for stage 2",
@@ -2932,7 +2987,7 @@ class RoundFourteenConformanceTest(unittest.TestCase):
         single = self.write_case("v1", "single-stray", {
             "entry.pxl": '{"width": 4, "height": 4}',
             "notes.md": "notes\n",
-            "expected.pixels.sha256": "0" * 64,
+            "expected.pixels.sha256": "0" * 64 + "\n",
             "members/bad.png": b"not a png",
         })
         problems = self.conformance.indexed_shape_problems("v1", single)
@@ -3186,7 +3241,7 @@ class RoundFifteenConformanceTest(unittest.TestCase):
             if isinstance(data, bytes):
                 path.write_bytes(data)
             else:
-                path.write_text(data, encoding="utf-8")
+                path.write_bytes(data.encode("utf-8"))
         return base
 
     def v1_row(self, name, form, expected="-", notes="-", defect="-", covers="-"):
@@ -3231,7 +3286,7 @@ class RoundFifteenConformanceTest(unittest.TestCase):
     def test_truncated_v1_row_on_batch_dir_fails_not_metadata_pass(self):
         self.write_index("v1", self.V1_HEADER, ["batch-copy"])
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         pxl = '{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char","palette":["00000000"]}'
         batch = self.write_case("v1", "batch-copy", {
             "notes.md": "## aggregate\n\n- `manifest.tsv` 行数 = 成员目录数 = **1**;\n",
@@ -3269,7 +3324,7 @@ class RoundFifteenConformanceTest(unittest.TestCase):
         })
         self.write_case("base", "pxl-no-png", {
             "expected.pxl": '{"width": 4, "height": 4}',
-            "expected.pixels.sha256": hashlib.sha256(bytes(4 * 4 * 4)).hexdigest(),
+            "expected.pixels.sha256": hashlib.sha256(bytes(4 * 4 * 4)).hexdigest() + "\n",
             "notes.md": "notes\n",
         })
         self.write_case("base", "negative/neg-mutated", {
@@ -3306,7 +3361,7 @@ class RoundFifteenConformanceTest(unittest.TestCase):
             "syn-valid\tsynthetic\tsingle\t4x4\t1\tchar\tplain\tcommitted",
         ])
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         self.write_case("base", "syn-valid", {
             "expected.pxl": '{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char","palette":["00000000"]}',
             "input.png": minimal_png(4, 4, rgba),
@@ -3326,7 +3381,7 @@ class RoundFifteenConformanceTest(unittest.TestCase):
             self.v1_row("graph-input", "graph", "entry.pxl,pixels,dependencies"),
         ])
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         png = minimal_png(4, 4, rgba)
         entry = ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
                  '"palette":["00000000"],"assets":{"img":{"kind":"png","path":"input.png"}},'
@@ -3366,7 +3421,7 @@ class RoundFifteenConformanceTest(unittest.TestCase):
                          "entry.pxl,pixels,dependencies"),
         ])
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         corrupt = bytearray(minimal_png(4, 4, rgba))
         corrupt[-13] ^= 0xFF  # IDAT chunk CRC
         with self.assertRaises(self.conformance.png_ref.PngRefError):
@@ -3395,7 +3450,7 @@ class RoundFifteenConformanceTest(unittest.TestCase):
             "syn-rt\tsynthetic\tsingle\t4x4\t1\tchar\tcovers\tcommitted",
         ])
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         self.write_case("base", "syn-rt", {
             "expected.pxl": '{"width":4,"height":4,"encoding":"char","palette":["00000000"]}',
             "input.png": minimal_png(4, 4, rgba),
@@ -3420,7 +3475,7 @@ class RoundFifteenConformanceTest(unittest.TestCase):
     # D. Batch aggregate and member metadata.
     def make_valid_batch(self, name="batch-valid"):
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         png = minimal_png(4, 4, rgba)
         pxl = '{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char","palette":["00000000"]}'
         batch = self.write_case("base", name, {
@@ -3436,7 +3491,7 @@ class RoundFifteenConformanceTest(unittest.TestCase):
             directory.mkdir(parents=True)
             (directory / "expected.pxl").write_text(pxl, encoding="utf-8")
             (directory / "input.png").write_bytes(png)
-            (directory / "expected.pixels.sha256").write_text(digest, encoding="utf-8")
+            (directory / "expected.pixels.sha256").write_bytes((digest).encode("utf-8"))
             (directory / "notes.md").write_text(
                 "- 来源:`" + self.SAMPLE_REL + "`\n"
                 "- manifest input: " + self.SAMPLE + "\n", encoding="utf-8")
@@ -3607,13 +3662,14 @@ class RoundFifteenConformanceTest(unittest.TestCase):
             self.assertEqual([], self.conformance.indexed_shape_problems("v1", case),
                              spelling)
         self.write_index("v1", self.V1_HEADER, rows)
-        # Malformed JSON uses the tolerant fallback regex and still decodes the escape.
+        # Malformed JSON is skipped by the discovery walk (the compiler reports the negative
+        # PXL error): it must not crash discovery and must not declare members/ either.
         broken = self.write_case("v1", "broken-json", {
             "entry.pxl": '{"assets":{"bad":{"path":"members\\/bad.png",}}, busted',
             "expected.error": "PXL006\n",
             "members/bad.png": b"not a png",
         })
-        self.assertTrue(self.conformance._declares_members_asset(broken))
+        self.assertFalse(self.conformance._declares_members_asset(broken))
         self.assertEqual([], self.conformance.indexed_shape_problems("v1", broken))
         escaping = self.write_case("v1", "escaping", {
             "entry.pxl": '{"assets":{"bad":{"path":"../members/bad.png"}}}',
@@ -3625,7 +3681,7 @@ class RoundFifteenConformanceTest(unittest.TestCase):
             self.v1_row("bind-members-ok", "bindings", "entry.pxl"),
         ])
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         entry = ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
                  '"palette":["00000000"],"assets":{"a":{"kind":"png","path":"members/a.png"}},'
                  '"layers":[]}')
@@ -3745,7 +3801,7 @@ class RoundFifteenConformanceTest(unittest.TestCase):
             "notes.md": "pending: waiting for stage 2\n\nmore later\n",
         })
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         self.write_case("v1", "zz-valid", {
             "entry.pxl": '{"width": 4, "height": 4}',
             "notes.md": "notes\n",
@@ -3806,7 +3862,7 @@ class RoundSixteenConformanceTest(unittest.TestCase):
             if isinstance(data, bytes):
                 path.write_bytes(data)
             else:
-                path.write_text(data, encoding="utf-8")
+                path.write_bytes(data.encode("utf-8"))
         return base
 
     def v1_row(self, name, form, expected="-", notes="-", defect="-", covers="-"):
@@ -3895,13 +3951,13 @@ class RoundSixteenConformanceTest(unittest.TestCase):
         round_trip = self.write_case("base", "syn-rt", {
             "expected.pxl": self.PXL,
             "input.png": png,
-            "expected.pixels.sha256": digest,
+            "expected.pixels.sha256": digest + "\n",
             "notes.md": "round-trip\n",
             "entry.pxl": '{"width":1,"height":1}',
         })
         render = self.write_case("base", "syn-render", {
             "input.pxl": self.PXL,
-            "expected.pixels.sha256": digest,
+            "expected.pixels.sha256": digest + "\n",
             "notes.md": "render-only\n",
             "entry.pxl": '{"width":1,"height":1}',
         })
@@ -4076,7 +4132,7 @@ class RoundSixteenConformanceTest(unittest.TestCase):
     # 3. members/ asset declared transitively in a PXL document; stray members/ rejected.
     def test_transitive_members_asset_allowed_and_stray_members_rejected(self):
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         png = minimal_png(4, 4, rgba)
         self.write_index("v1", self.V1_HEADER, [
             self.v1_row("graph-transitive", "graph", "entry.pxl,pixels,dependencies"),
@@ -4123,7 +4179,7 @@ class RoundSixteenConformanceTest(unittest.TestCase):
     # 3b. A graph asset literally named manifest.tsv is allowed only when declared.
     def test_manifest_tsv_asset_declared_in_pxl_is_accepted(self):
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         self.write_index("v1", self.V1_HEADER, [
             self.v1_row("graph-manifest-asset", "graph", "entry.pxl,pixels,dependencies"),
         ])
@@ -4160,7 +4216,7 @@ class RoundSixteenConformanceTest(unittest.TestCase):
     # 4. Base negative without expected.error fails cleanly; other cases still run.
     def test_base_negative_missing_expected_error_reports_without_traceback(self):
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         png = minimal_png(4, 4, rgba)
         self.write_index("base", self.BASE_HEADER, [
             "negative/neg-noerr\tsynthetic\tsingle\t4x4\t1\tchar\tPXL001(渲染侧): bad\tcommitted",
@@ -4228,7 +4284,7 @@ class RoundSixteenConformanceTest(unittest.TestCase):
     # 8. v1 index metadata: duplicate rows, defect column, notes.md.
     def test_v1_index_duplicate_rows_defect_and_notes_md_are_enforced(self):
         rgba = bytes(4 * 4 * 4)
-        digest = hashlib.sha256(rgba).hexdigest()
+        digest = hashlib.sha256(rgba).hexdigest() + "\n"
         row = self.v1_row("dup-case", "single", "entry.pxl,pixels")
         self.write_index("v1", self.V1_HEADER, [row, row])
         dup = self.write_case("v1", "dup-case", {
@@ -4339,8 +4395,8 @@ class RoundSixteenConformanceTest(unittest.TestCase):
             "bindings.json": json.dumps({"targets": [
                 {"name": "a", "bindings": {"slot": [1, 2]}},
                 {"name": "b", "bindings": {}}]}),
-            "expected.a.pixels.sha256": "0" * 64,
-            "expected.b.pixels.sha256": "0" * 64,
+            "expected.a.pixels.sha256": "0" * 64 + "\n",
+            "expected.b.pixels.sha256": "0" * 64 + "\n",
         })
         pending = self.tmp / "v1" / "cases" / "pending-bad-value"
         problems = self.conformance.indexed_shape_problems("v1", pending)
@@ -4354,18 +4410,19 @@ class RoundSixteenConformanceTest(unittest.TestCase):
         self.assertIn("unsupported binding value", out)
         self.assertEqual([], calls)
 
-    # 10. Pixel digest files are strictly one lowercase hex line (plus optional LF).
+    # 10. Pixel digest files are strictly one lowercase hex line plus one LF.
     def test_pixel_digest_format_is_strict_everywhere(self):
         hex64 = hashlib.sha256(bytes(4 * 4 * 4)).hexdigest()
         path = self.tmp / "digest-probe"
         path.write_bytes(b"")
-        for raw in (hex64.encode("ascii"), (hex64 + "\n").encode("ascii"),
-                    (hex64 + "\r\n").encode("ascii")):
+        # Extension §13.3.3/§13.3.4: exactly ^[0-9a-f]{64}\n$; the terminal LF is mandatory.
+        for raw in ((hex64 + "\n").encode("ascii"),):
             path.write_bytes(raw)
             self.assertEqual(hex64, self.conformance.read_digest(path))
-        for raw in ((hex64 + "\n\n").encode("ascii"), (hex64 + "\n ").encode("ascii"),
-                    (hex64 + "\r").encode("ascii"), hex64.upper().encode("ascii"),
-                    ("0" * 63).encode("ascii"), b"",
+        for raw in (hex64.encode("ascii"), (hex64 + "\r\n").encode("ascii"),
+                    (hex64 + "\n\n").encode("ascii"), (hex64 + "\n ").encode("ascii"),
+                    (hex64 + "\r").encode("ascii"), (hex64.upper() + "\n").encode("ascii"),
+                    ("0" * 63 + "\n").encode("ascii"), b"", b"\n",
                     b"\xef\xbb\xbf" + (hex64 + "\n").encode("ascii")):
             path.write_bytes(raw)
             with self.assertRaises(ValueError, msg=repr(raw)):
@@ -4431,9 +4488,9 @@ class RoundSixteenConformanceTest(unittest.TestCase):
         shared = self.PXL.encode("utf-8")
         notes = "## aggregate\n\n- `manifest.tsv` 行数 = 成员目录数 = **2**;\n"
         batch = self.write_batch("batch-provenance", notes, {
-            "alpha": {"pxl": shared, "digest": base_hex,
+            "alpha": {"pxl": shared, "digest": base_hex + "\n",
                       "notes": "- 来源:`" + self.SAMPLE_REL + "`\n"},
-            "beta": {"pxl": shared, "digest": base_hex,
+            "beta": {"pxl": shared, "digest": base_hex + "\n",
                      "notes": "- 来源:`" + self.SAMPLE_REL + "`\n"},
         })
         self.assertEqual([], self.conformance._batch_manifest_problems(
@@ -4449,6 +4506,514 @@ class RoundSixteenConformanceTest(unittest.TestCase):
         self.assertEqual(1, code, out)
         self.assertIn("member alpha notes.md must declare source", out)
         self.assertNotIn("metadata checks passed", out)
+
+
+class RoundSeventeenConformanceTest(unittest.TestCase):
+    """Round-17 findings: batch member document/artifact agreement, document-graph asset
+    discovery, explicit digest claim groups, defect member code domain, fenced/contradictory
+    aggregate counts, mandatory v1 index columns, bindings carriers on pending non-bindings
+    rows, and strict LF-terminated pixel digests."""
+
+    V1_HEADER = "case\tform\tdefect\texpected\tnotes\tcovers"
+    BASE_HEADER = "case\tsource\tform\tsize\tcolors\tencoding\tcovers\tinput"
+    SAMPLE = "sample:item/material_family/copper/chain_overlay.png"
+    SAMPLE_REL = "item/material_family/copper/chain_overlay.png"
+    PXL = ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
+           '"palette":["00000000"]}')
+    BT = chr(96)
+
+    def setUp(self):
+        self.conformance = load("conformance")
+        shutil.rmtree(str(WORK), ignore_errors=True)
+        self.tmp = WORK / "round17" / str(os.getpid())
+        (self.tmp / "cases").mkdir(parents=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True)
+        self.conformance.CONF = self.tmp
+
+    def tearDown(self):
+        shutil.rmtree(str(self.tmp), ignore_errors=True)
+        shutil.rmtree(str(WORK), ignore_errors=True)
+
+    def write_index(self, suite, header, rows):
+        target = (self.tmp / "CASES.tsv" if suite == "base"
+                  else self.tmp / "v1" / "CASES.tsv")
+        target.write_text(header + "\n" + "".join(row + "\n" for row in rows),
+                          encoding="utf-8")
+
+    def write_case(self, suite, name, files):
+        base = (self.tmp / "cases" if suite == "base"
+                else self.tmp / "v1" / "cases") / name
+        base.mkdir(parents=True, exist_ok=True)
+        for fname, data in files.items():
+            path = base / fname
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(data, bytes):
+                path.write_bytes(data)
+            else:
+                path.write_bytes(data.encode("utf-8"))
+        return base
+
+    def v1_row(self, name, form, expected="-", notes="-", defect="-", covers="-"):
+        return "\t".join([name, form, defect, expected, notes, covers])
+
+    def q(self, text):
+        return self.BT + text + self.BT
+
+    def run_main(self, *extra):
+        argv = sys.argv
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            sys.argv = ["conformance.py", "--conformance-dir", str(self.tmp),
+                        "--work-dir", str(self.tmp / "work")] + list(extra)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = self.conformance.main()
+        finally:
+            sys.argv = argv
+        return code, out.getvalue(), err.getvalue()
+
+    def install_compile_run(self, width=4, height=4, rgba=None):
+        rgba = bytes(width * height * 4) if rgba is None else rgba
+        digest = hashlib.sha256(rgba).hexdigest()
+        png = minimal_png(width, height, rgba)
+        calls = []
+
+        def fake(binary, argv, workdir):
+            calls.append(list(argv))
+            if argv and argv[0] == "decode":
+                return 0, str(width) + " " + str(height) + "\n" + digest + "\n", ""
+            if argv and argv[0] == "compile":
+                Path(argv[argv.index("-o") + 1]).write_bytes(png)
+                if "--deps" in argv:
+                    deps_src = Path(workdir) / "expected.dependencies.tsv"
+                    if deps_src.is_file():
+                        Path(argv[argv.index("--deps") + 1]).write_bytes(
+                            deps_src.read_bytes())
+                return 0, "", ""
+            return 0, "", ""
+
+        self.conformance.run = fake
+        return calls, digest, png
+
+    def write_batch(self, name, notes, members):
+        lines = ["member\tinput\tencoding\tcolors"]
+        for member, spec in members.items():
+            lines.append(member + "\t" + self.SAMPLE + "\t"
+                         + spec.get("encoding", "char") + "\t" + spec.get("colors", "1"))
+        files = {"notes.md": notes, "manifest.tsv": "\n".join(lines) + "\n"}
+        batch = self.write_case("base", name, files)
+        rgba = bytes(4 * 4 * 4)
+        for member, spec in members.items():
+            directory = batch / "members" / member
+            directory.mkdir(parents=True, exist_ok=True)
+            if spec.get("defect"):
+                (directory / "input.png").write_bytes(minimal_png(4, 4, rgba))
+                (directory / "expected.error").write_bytes(
+                    spec.get("error", "PXL006\n").encode("utf-8"))
+            else:
+                (directory / "expected.pxl").write_bytes(
+                    spec.get("pxl", self.PXL.encode("utf-8")))
+                (directory / "input.png").write_bytes(minimal_png(4, 4, rgba))
+                digest = spec.get("digest", hashlib.sha256(rgba).hexdigest() + "\n")
+                (directory / "expected.pixels.sha256").write_bytes(digest.encode("utf-8"))
+            (directory / "notes.md").write_bytes(
+                spec.get("notes", "- 来源:" + self.q(self.SAMPLE_REL) + "\n").encode("utf-8"))
+        self.write_index("base", "case\tform", [name + "\tbatch"])
+        return batch
+
+    def batch_rows(self, batch):
+        lines = (batch / "manifest.tsv").read_text(encoding="utf-8").splitlines()
+        header = lines[0].split("\t")
+        return [dict(zip(header, line.split("\t"))) for line in lines[1:] if line]
+
+    def batch_problems(self, batch):
+        rows = self.batch_rows(batch)
+        return self.conformance._batch_metadata_problems(
+            batch, rows, [row["member"] for row in rows])
+
+    # F2: stray input.pxl/entry.pxl in batch members and the document the member compiles.
+    def test_batch_positive_member_stray_document_artifacts_fail(self):
+        base_hex = hashlib.sha256(bytes(4 * 4 * 4)).hexdigest()
+        shared = self.PXL.encode("utf-8")
+        notes = ("## aggregate\n\n- " + self.q("manifest.tsv")
+                 + " 行数 = 成员目录数 = **2**;\n")
+        batch = self.write_batch("batch-stray-input", notes, {
+            "alpha": {"pxl": shared, "digest": base_hex + "\n"},
+            "beta": {"pxl": shared, "digest": base_hex + "\n"},
+        })
+        self.assertEqual([], self.batch_problems(batch))
+        alpha = batch / "members" / "alpha"
+        # Reproduce the bypass: stray input.pxl holds the original document while the
+        # validated expected.pxl is palette-mutated.
+        (alpha / "input.pxl").write_bytes(shared)
+        (alpha / "expected.pxl").write_bytes(
+            ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
+             '"palette":["FF0000FF"]}').encode("utf-8"))
+        self.assertEqual("expected.pxl", self.conformance.document_of(alpha))
+        problems = self.batch_problems(batch)
+        self.assertTrue(any("positive member alpha must not carry input.pxl" in p
+                            for p in problems), problems)
+        member_problem = self.conformance._batch_member_problem(alpha, "no-probe")
+        self.assertIsNotNone(member_problem)
+        self.assertIn("input.pxl", member_problem)
+        self.install_compile_run()
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL base/batch-stray-input", out)
+        self.assertNotIn("metadata checks passed", out)
+        (alpha / "input.pxl").unlink()
+        (alpha / "entry.pxl").write_bytes(b"{}")
+        problems = self.batch_problems(batch)
+        self.assertTrue(any("positive member alpha must not carry entry.pxl" in p
+                            for p in problems), problems)
+        self.assertIn("entry.pxl",
+                      self.conformance._batch_member_problem(alpha, "no-probe"))
+
+    def test_batch_defect_member_stray_document_artifacts_fail(self):
+        base_hex = hashlib.sha256(bytes(4 * 4 * 4)).hexdigest()
+        shared = self.PXL.encode("utf-8")
+        notes = ("## aggregate\n\n- " + self.q("manifest.tsv")
+                 + " 行数 = 成员目录数 = **2**;\n"
+                 "- 正例成员数 = **1**, 缺陷成员数 = **1**\n")
+        batch = self.write_batch("batch-defect-stray", notes, {
+            "alpha": {"pxl": shared, "digest": base_hex + "\n"},
+            "bad": {"defect": True, "encoding": "-", "colors": "-"},
+        })
+        self.assertEqual([], self.batch_problems(batch))
+        bad = batch / "members" / "bad"
+        for name in ("input.pxl", "entry.pxl", "expected.pxl"):
+            (bad / name).write_bytes(b"{}")
+            problems = self.batch_problems(batch)
+            self.assertTrue(any("defect member bad must not carry " + name in p
+                                for p in problems), problems)
+            member_problem = self.conformance._batch_member_problem(bad, "no-probe")
+            self.assertIsNotNone(member_problem)
+            self.assertIn(name, member_problem)
+
+    # F3: document-graph asset discovery.
+    def test_invalid_utf8_and_deep_json_entry_documents_do_not_crash(self):
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("neg-invalid-utf8", "negative", "entry.pxl,error",
+                        defect="structure"),
+            self.v1_row("neg-deep-json", "negative", "entry.pxl,error",
+                        defect="structure"),
+        ])
+        bad_utf8 = self.write_case("v1", "neg-invalid-utf8", {
+            "entry.pxl": b"\xff\xfe{\xff\xff",
+            "expected.error": "PXL006\n",
+            "notes.md": "notes\n",
+        })
+        deep = self.write_case("v1", "neg-deep-json", {
+            "entry.pxl": "[" * 1100 + "]" * 1100,
+            "expected.error": "PXL006\n",
+            "notes.md": "notes\n",
+        })
+        self.assertEqual([], self.conformance._declared_asset_paths(bad_utf8))
+        self.assertEqual([], self.conformance._declared_asset_paths(deep))
+        self.assertEqual([], self.conformance.indexed_shape_problems("v1", bad_utf8))
+        self.assertEqual([], self.conformance.indexed_shape_problems("v1", deep))
+
+        def fake(binary, argv, workdir):
+            return 3, "", "PXL006: rejected\n"
+
+        self.conformance.run = fake
+        code, out, err = self.run_main("--binary", "stub")
+        self.assertEqual(0, code, out + err)
+        self.assertIn("passed 2, skipped 0, failed 0", out)
+        self.assertNotIn("Traceback", out + err)
+
+    def test_extensionless_pxl_child_and_png_named_pxl_are_handled_by_kind(self):
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("graph-extless", "graph", "entry.pxl,pixels,dependencies"),
+            self.v1_row("single-png-pxl-name", "single", "entry.pxl,pixels"),
+        ])
+        entry = ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
+                 '"palette":["00000000"],"assets":{"blade":{"kind":"pxl","path":"parts/blade"}},'
+                 '"layers":[]}')
+        blade = ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
+                 '"palette":["00000000"],"assets":{"bad":{"kind":"png","path":"../members/bad.png"}},'
+                 '"layers":[]}')
+        deps = ("entry\tpxl\tentry.pxl\t" + "0" * 64 + "\n"
+                + "dependency\tpng\tmembers/bad.png\t" + "1" * 64 + "\n"
+                + "dependency\tpxl\tparts/blade\t" + "2" * 64 + "\n")
+        graph = self.write_case("v1", "graph-extless", {
+            "entry.pxl": entry,
+            "parts/blade": blade,
+            "members/bad.png": minimal_png(4, 4, rgba),
+            "expected.pixels.sha256": digest + "\n",
+            "expected.dependencies.tsv": deps,
+            "notes.md": "notes\n",
+        })
+        self.assertTrue(self.conformance._declares_members_asset(graph))
+        self.assertEqual([], self.conformance.indexed_shape_problems("v1", graph))
+        png_entry = ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
+                     '"palette":["00000000"],"assets":{"pic":{"kind":"png","path":"assets/pic.pxl"}},'
+                     '"layers":[]}')
+        png_case = self.write_case("v1", "single-png-pxl-name", {
+            "entry.pxl": png_entry,
+            "assets/pic.pxl": b"\x89PNG\r\n\x1a\n\xff\xfe\x00binary",
+            "expected.pixels.sha256": digest + "\n",
+            "notes.md": "notes\n",
+        })
+        self.assertEqual(["assets/pic.pxl"],
+                         self.conformance._declared_asset_paths(png_case))
+        self.assertEqual([], self.conformance.indexed_shape_problems("v1", png_case))
+        calls, _d, _p = self.install_compile_run(rgba=rgba)
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(0, code, out)
+        self.assertIn("passed 2, skipped 0, failed 0", out)
+
+    def test_params_path_is_not_an_asset_declaration(self):
+        digest = hashlib.sha256(bytes(4 * 4 * 4)).hexdigest()
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("single-params-path", "single", "entry.pxl,pixels"),
+        ])
+        entry = ('{"format":"PXL","version":1,"width":4,"height":4,"encoding":"char",'
+                 '"palette":["00000000"],"params":{"path":"manifest.tsv"},"layers":[]}')
+        case = self.write_case("v1", "single-params-path", {
+            "entry.pxl": entry,
+            "manifest.tsv": "member\tinput\tencoding\tcolors\n",
+            "expected.pixels.sha256": digest + "\n",
+            "notes.md": "notes\n",
+        })
+        self.assertEqual([], self.conformance._declared_asset_paths(case))
+        problems = self.conformance.indexed_shape_problems("v1", case)
+        self.assertIn("form=single case must not carry batch manifest.tsv", problems)
+        calls, _d, _p = self.install_compile_run()
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/single-params-path: form=single case must not carry batch"
+                      " manifest.tsv", out)
+        self.assertEqual([], calls)
+
+    # F4: explicit digest claims validate their own listed group.
+    def test_explicit_digest_claim_validates_its_own_group(self):
+        base_hex = hashlib.sha256(bytes(4 * 4 * 4)).hexdigest()
+        other_hex = "2" * 64
+        shared = self.PXL.encode("utf-8")
+        notes = ("## aggregate\n\n- " + self.q("manifest.tsv")
+                 + " 行数 = 成员目录数 = **3**;\n"
+                 "- " + self.q("members/alpha/expected.pxl") + " 与 "
+                 + self.q("members/beta/expected.pxl") + " 必须逐字节相同;\n"
+                 "- " + self.q("members/alpha/expected.pixels.sha256") + " 与 "
+                 + self.q("members/gamma/expected.pixels.sha256") + " 也必须逐字节相同\n")
+        batch = self.write_batch("batch-digest-group", notes, {
+            "alpha": {"pxl": shared, "digest": base_hex + "\n"},
+            "beta": {"pxl": shared, "digest": base_hex + "\n"},
+            "gamma": {"pxl": shared, "digest": other_hex + "\n"},
+        })
+        problems = self.batch_problems(batch)
+        self.assertTrue(any("expected.pixels.sha256 files are byte-identical but"
+                            " alpha, gamma differ" in p for p in problems), problems)
+        (batch / "members" / "gamma" / "expected.pixels.sha256").write_bytes(
+            (base_hex + "\n").encode("utf-8"))
+        self.assertEqual([], self.batch_problems(batch))
+        ghost_notes = ("## aggregate\n\n- " + self.q("manifest.tsv")
+                       + " 行数 = 成员目录数 = **3**;\n"
+                       "- " + self.q("members/alpha/expected.pxl") + " 与 "
+                       + self.q("members/beta/expected.pxl") + " 必须逐字节相同;\n"
+                       "- " + self.q("members/alpha/expected.pixels.sha256") + " 与 "
+                       + self.q("members/ghost/expected.pixels.sha256")
+                       + " 也必须逐字节相同\n")
+        (batch / "notes.md").write_bytes(ghost_notes.encode("utf-8"))
+        problems = self.batch_problems(batch)
+        self.assertTrue(any("ghost" in p and "does not list" in p for p in problems),
+                        problems)
+        # Two explicit digest groups are both validated, not just the first.
+        two_notes = ("## aggregate\n\n- " + self.q("manifest.tsv")
+                     + " 行数 = 成员目录数 = **3**;\n\n"
+                     "- " + self.q("members/alpha/expected.pixels.sha256") + " 与 "
+                     + self.q("members/beta/expected.pixels.sha256")
+                     + " 也必须逐字节相同\n\n"
+                     "- " + self.q("members/beta/expected.pixels.sha256") + " 与 "
+                     + self.q("members/gamma/expected.pixels.sha256")
+                     + " 也必须逐字节相同\n")
+        (batch / "members" / "gamma" / "expected.pixels.sha256").write_bytes(
+            (other_hex + "\n").encode("utf-8"))
+        (batch / "notes.md").write_bytes(two_notes.encode("utf-8"))
+        problems = self.batch_problems(batch)
+        self.assertTrue(any("beta, gamma differ" in p for p in problems), problems)
+
+    # F5: defect members are extraction-side, so PXL001-PXL004 cannot be expected.
+    def test_batch_defect_member_render_side_code_fails_metadata(self):
+        base_hex = hashlib.sha256(bytes(4 * 4 * 4)).hexdigest()
+        shared = self.PXL.encode("utf-8")
+        notes = ("## aggregate\n\n- " + self.q("manifest.tsv")
+                 + " 行数 = 成员目录数 = **2**;\n"
+                 "- 正例成员数 = **1**, 缺陷成员数 = **1**\n")
+        batch = self.write_batch("batch-defect-code", notes, {
+            "alpha": {"pxl": shared, "digest": base_hex + "\n"},
+            "bad": {"defect": True, "error": "PXL001\n", "encoding": "-", "colors": "-"},
+        })
+        problems = self.batch_problems(batch)
+        self.assertTrue(any("defect member bad expects only PXL005 or PXL006, not PXL001"
+                            in p for p in problems), problems)
+        self.assertIn("PXL001", self.conformance._batch_member_problem(
+            batch / "members" / "bad", "no-probe"))
+        self.install_compile_run(rgba=bytes(4 * 4 * 4))
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL base/batch-defect-code", out)
+        self.assertIn("expects only PXL005 or PXL006, not PXL001", out)
+        self.assertNotIn("metadata checks passed", out)
+
+    # F6: fenced headings/counts are ignored; contradictory total and split counts fail.
+    def test_aggregate_fences_and_contradictory_counts(self):
+        fence = self.BT * 3
+        self.assertEqual("", self.conformance._aggregate_section(
+            fence + "\n## aggregate\n- " + self.q("manifest.tsv") + " 行数 = 2\n"
+            + fence + "\n"))
+        self.assertEqual("", self.conformance._aggregate_section(
+            "~~~\n## aggregate\n~~~\n"))
+        fenced_section = self.conformance._aggregate_section(
+            "## aggregate\n\n" + fence + "\n## other\n## aggregate\n"
+            "- " + self.q("manifest.tsv") + " 行数 = 99\n" + fence + "\n\n"
+            "- " + self.q("manifest.tsv") + " 行数 = 成员目录数 = **2**\n")
+        self.assertIn("行数 = 成员目录数 = **2**", fenced_section)
+        self.assertEqual([2], self.conformance._member_count_declarations(fenced_section))
+        self.assertEqual([3, 4], self.conformance._member_count_declarations(
+            "## aggregate\n\n- 行数 = 成员目录数 = **3** = **4**;\n"))
+        self.assertEqual([2], self.conformance._member_count_declarations(
+            "## aggregate\n\n- 行数 = 成员目录数\n  = **2**;\n"))
+        base_hex = hashlib.sha256(bytes(4 * 4 * 4)).hexdigest()
+        shared = self.PXL.encode("utf-8")
+        batch = self.write_batch("batch-fence", "## aggregate\n", {
+            "alpha": {"pxl": shared, "digest": base_hex + "\n"},
+            "beta": {"pxl": shared, "digest": base_hex + "\n"},
+        })
+
+        def problems_for(notes):
+            (batch / "notes.md").write_bytes(notes.encode("utf-8"))
+            return self.batch_problems(batch)
+
+        self.assertEqual([], problems_for(
+            fence + "\n## aggregate\n- " + self.q("manifest.tsv")
+            + " 行数 = 成员目录数 = **99**\n" + fence + "\n\n"
+            "## aggregate\n\n- " + self.q("manifest.tsv")
+            + " 行数 = 成员目录数 = **2**\n"))
+        problems = problems_for(
+            "## aggregate\n\n- 行数 = 成员目录数 = **3** = **4**;\n")
+        self.assertTrue(any("does not state member count 2" in p for p in problems),
+                        problems)
+        mixed = self.write_batch("batch-split17", "## aggregate\n", {
+            "alpha": {"pxl": shared, "digest": base_hex + "\n"},
+            "bad": {"defect": True, "encoding": "-", "colors": "-"},
+        })
+
+        def mixed_problems(notes):
+            (mixed / "notes.md").write_bytes(notes.encode("utf-8"))
+            return self.batch_problems(mixed)
+
+        self.assertEqual([], mixed_problems(
+            "## aggregate\n\n- 行数 = 成员目录数 = **2**;\n"
+            "- 正例成员数 = **1**, 缺陷成员数 = **1**\n"))
+        problems = mixed_problems(
+            "## aggregate\n\n- 行数 = 成员目录数 = **2**;\n"
+            "- 正例成员数 = **2**, 缺陷成员数 = **1**\n")
+        self.assertTrue(any("正例 count that disagrees with 1" in p for p in problems),
+                        problems)
+        problems = mixed_problems(
+            "## aggregate\n\n- 行数 = 成员目录数 = **2**;\n"
+            "- 正例成员数 = **1**, 缺陷成员数 = **2**\n")
+        self.assertTrue(any("缺陷 count that disagrees with 1" in p for p in problems),
+                        problems)
+
+    # F7: the v1 index mandatory columns are enforced on every v1 indexed case.
+    def test_v1_index_missing_mandatory_column_fails_every_case(self):
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        self.write_index("v1", "case\tform\texpected\tnotes", [
+            "single-ok\tsingle\tentry.pxl,pixels\t-",
+        ])
+        case = self.write_case("v1", "single-ok", {
+            "entry.pxl": '{"width": 4, "height": 4}',
+            "notes.md": "notes\n",
+            "expected.pixels.sha256": digest + "\n",
+        })
+        problems = self.conformance.indexed_shape_problems("v1", case)
+        self.assertIn("v1 CASES.tsv is missing required column: defect", problems)
+        calls, _d, _p = self.install_compile_run(rgba=rgba)
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/single-ok: v1 CASES.tsv is missing required column: defect",
+                      out)
+        self.assertEqual([], calls)
+        # The base index is unaffected by the v1 schema.
+        self.write_index("base", "case\tform", ["base-ok\tsingle"])
+        base = self.write_case("base", "base-ok", {
+            "expected.pxl": self.PXL,
+            "input.png": minimal_png(4, 4, rgba),
+            "expected.pixels.sha256": digest + "\n",
+            "notes.md": "notes\n",
+        })
+        self.assertEqual([], self.conformance.indexed_shape_problems("base", base))
+
+    # F8: bindings.json is validated on every v1 indexed case, pending non-bindings too.
+    def test_pending_single_with_invalid_bindings_carrier_fails_shape(self):
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("pending-single-bind", "single", "-", "pending: wait"),
+        ])
+        case = self.write_case("v1", "pending-single-bind", {
+            "entry.pxl": "{}",
+            "notes.md": "pending: wait for carrier\n",
+            "bindings.json": json.dumps({"targets": [{"name": "a", "bindings": None}]}),
+        })
+        problems = self.conformance.indexed_shape_problems("v1", case)
+        self.assertTrue(any("pending bindings case is invalid" in p
+                            and "must be an object" in p for p in problems), problems)
+        self.assertEqual("pending", self.conformance.classify(case))
+        calls, _d, _p = self.install_compile_run()
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL v1/pending-single-bind", out)
+        self.assertNotIn("SKIP v1/pending-single-bind", out)
+        self.assertEqual([], calls)
+
+    def test_pending_single_with_valid_bindings_carrier_is_skipped(self):
+        rgba = bytes(4 * 4 * 4)
+        digest = hashlib.sha256(rgba).hexdigest()
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("pending-single-ok", "single", "-", "pending: wait"),
+            self.v1_row("zz-valid", "single", "entry.pxl,pixels"),
+        ])
+        pending = self.write_case("v1", "pending-single-ok", {
+            "entry.pxl": "{}",
+            "notes.md": "pending: wait for carrier\n",
+            "bindings.json": json.dumps({"targets": [
+                {"name": "a", "bindings": {"n": 1}}]}),
+        })
+        self.assertEqual([], self.conformance.indexed_shape_problems("v1", pending))
+        self.write_case("v1", "zz-valid", {
+            "entry.pxl": '{"width": 4, "height": 4}',
+            "notes.md": "notes\n",
+            "expected.pixels.sha256": digest + "\n",
+        })
+        calls, _d, _p = self.install_compile_run(rgba=rgba)
+        code, out, _err = self.run_main("--binary", "stub")
+        self.assertEqual(0, code, out)
+        self.assertIn("passed 1, skipped 1, failed 0", out)
+        self.assertIn("SKIP v1/pending-single-ok", out)
+
+    # F12: the terminal LF is mandatory in a pixel digest.
+    def test_digest_without_terminal_lf_is_rejected(self):
+        hex64 = hashlib.sha256(bytes(4 * 4 * 4)).hexdigest()
+        path = self.tmp / "digest-no-lf"
+        path.write_bytes(hex64.encode("ascii"))
+        with self.assertRaises(ValueError):
+            self.conformance.read_digest(path)
+        path.write_bytes((hex64 + "\n").encode("ascii"))
+        self.assertEqual(hex64, self.conformance.read_digest(path))
+        self.write_index("v1", self.V1_HEADER, [
+            self.v1_row("single-no-lf", "single", "entry.pxl,pixels"),
+        ])
+        case = self.write_case("v1", "single-no-lf", {
+            "entry.pxl": '{"width": 4, "height": 4}',
+            "notes.md": "notes\n",
+            "expected.pixels.sha256": hex64,
+        })
+        problems = self.conformance.indexed_shape_problems("v1", case)
+        self.assertTrue(any("single LF" in p for p in problems), problems)
 
 
 if __name__ == "__main__":

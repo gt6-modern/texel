@@ -146,8 +146,10 @@ def main():
                         continue
                     try:
                         width, height, rgba = corpus.png_ref.decode_rgba8(out_png.read_bytes())
+                        # stderr is part of a successful compile's observable output too: a
+                        # warning one implementation prints and the other does not is a drift.
                         observed.append((width, height, hashlib.sha256(rgba).hexdigest(),
-                                         normalize(out)))
+                                         normalize(out), normalize(err)))
                     except Exception as exc:
                         decode_failures.append((label, tag, str(exc)))
                         observed.append(None)

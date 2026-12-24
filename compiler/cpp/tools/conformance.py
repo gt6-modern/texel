@@ -37,11 +37,11 @@ PIXEL_DIGEST_PATTERN = _re.compile(r"[0-9a-f]{64}")
 
 
 def read_digest(path):
-    """Read one pixel oracle strictly: 64 lowercase hex plus at most one terminal LF.
+    """Read one pixel oracle strictly: exactly 64 lowercase hex plus one terminal LF.
 
-    Core §13.3.4 / Extension §13.3.4: the file is exactly one line. `.strip()` hid an extra
-    trailing newline or space, so a malformed oracle read as valid; only a single terminal
-    newline (optionally preceded by CR) is tolerated here.
+    Core §13.3.4 / Extension §13.3.4: the file is exactly one line, 64 lowercase hex
+    characters plus LF. A missing terminal LF, CRLF, extra whitespace, BOM or a second
+    line is a malformed oracle, not a valid one: `^[0-9a-f]{64}\n$` and nothing else.
     """
     path = Path(path)
     data = path.read_bytes()
@@ -50,14 +50,11 @@ def read_digest(path):
     except UnicodeDecodeError:
         raise ValueError("expected pixel digest must be 64 lowercase hex + single LF: "
                          + str(path))
-    if text.endswith("\r\n"):
-        text = text[:-2]
-    elif text.endswith("\n"):
-        text = text[:-1]
-    if PIXEL_DIGEST_PATTERN.fullmatch(text) is None:
+    if (len(text) != 65 or not text.endswith("\n")
+            or PIXEL_DIGEST_PATTERN.fullmatch(text[:-1]) is None):
         raise ValueError("expected pixel digest must be 64 lowercase hex + single LF: "
                          + str(path))
-    return text
+    return text[:-1]
 
 
 def expected_code(path):
@@ -439,9 +436,6 @@ def _v1_indexed_form(case_dir):
     return row.get("form") or ""
 
 
-ASSET_PATH_PATTERN = _re.compile(r'"path"\s*:\s*"((?:[^"\\]|\\.)*)"')
-
-
 def _normalized_logical_path(base_dir, candidate):
     """Resolve `candidate` against logical directory `base_dir`; None when escaping root."""
     parts = []
@@ -458,61 +452,81 @@ def _normalized_logical_path(base_dir, candidate):
     return "/".join(parts)
 
 
-def _declared_asset_paths(case_dir):
-    """Every asset path declared by PXL documents under one case directory, normalized.
+def _case_asset_file(case_dir, logical):
+    """The regular file at normalized logical path `logical` inside `case_dir`, or None.
 
-    Extension §13.3.1/§7: an asset path is resolved relative to the document that declares
-    it, so `parts/blade.pxl` declaring `../members/bad.png` records `members/bad.png`.
-    Every .pxl under the case directory is scanned (transitive documents included), with a
-    tolerant `"path"` regex fallback for malformed JSON. Documents that themselves live under
-    members/ do not count as declarers: a stray copy of a batch member tree must not be able
-    to legitimize its own members/ directory.
+    The resolved target must stay inside the case directory (a junction, symlink, drive
+    letter or backslash segment must not redirect the walk outside it).
+    """
+    if not logical:
+        return None
+    segments = logical.split("/")
+    if any(segment in ("", ".", "..") for segment in segments):
+        return None
+    if any("\\" in segment or ":" in segment or "\x00" in segment for segment in segments):
+        return None
+    root = case_dir.resolve()
+    try:
+        resolved = root.joinpath(*segments).resolve()
+        resolved.relative_to(root)
+    except (OSError, ValueError):
+        return None
+    if not resolved.is_file():
+        return None
+    return resolved
+
+
+def _declared_asset_paths(case_dir):
+    """Every asset path declared by the case document graph, normalized relative to the case.
+
+    Extension §13.3.1/§7: only declarations in a document's `assets` map count, and each is
+    resolved relative to the document that declares it (`parts/blade.pxl` declaring
+    `../members/bad.png` records `members/bad.png`). The walk starts at document_of(case_dir)
+    and follows every `kind: "pxl"` asset transitively (regardless of extension), with a
+    visited set breaking cycles. Arbitrary nested `path` strings (params.path, palette, …)
+    are not asset declarations. A document that cannot be read or parsed (invalid UTF-8,
+    deeply nested JSON, malformed JSON) is skipped: the compiler reports its negative PXL
+    error, discovery must not crash.
     """
     case_dir = Path(case_dir)
+    start = document_of(case_dir)
+    if start is None:
+        return []
     declared = []
-    try:
-        documents = sorted(path for path in case_dir.rglob("*.pxl") if path.is_file())
-    except OSError:
-        documents = []
-    for document in documents:
-        try:
-            relative = document.relative_to(case_dir).as_posix()
-        except ValueError:
+    visited = set()
+    pending = [_normalized_logical_path("", start)]
+    while pending:
+        logical = pending.pop(0)
+        if logical is None or logical in visited:
             continue
-        if relative == "members" or relative.startswith("members/"):
+        visited.add(logical)
+        document = _case_asset_file(case_dir, logical)
+        if document is None:
             continue
-        logical_dir = relative.rsplit("/", 1)[0] if "/" in relative else ""
         try:
-            text = document.read_text(encoding="utf-8-sig")
-        except OSError:
-            continue
-        candidates = []
-        try:
+            data = document.read_bytes()
+            text = data.decode("utf-8-sig")
             parsed = json.loads(text)
-        except ValueError:
-            candidates = [match.group(1) for match in ASSET_PATH_PATTERN.finditer(text)]
-        else:
-            def collect(node):
-                if isinstance(node, dict):
-                    for key, value in node.items():
-                        if key == "path" and isinstance(value, str):
-                            candidates.append(value)
-                        collect(value)
-                elif isinstance(node, list):
-                    for item in node:
-                        collect(item)
-            collect(parsed)
-        for candidate in candidates:
-            decoded = candidate
-            try:
-                unescaped = json.loads('"' + decoded + '"')
-            except (TypeError, ValueError):
-                unescaped = decoded
-            if isinstance(unescaped, str):
-                decoded = unescaped
-            normalized = _normalized_logical_path(logical_dir, decoded)
-            if normalized is not None:
-                declared.append(normalized)
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        assets = parsed.get("assets")
+        if not isinstance(assets, dict):
+            continue
+        logical_dir = logical.rsplit("/", 1)[0] if "/" in logical else ""
+        for value in assets.values():
+            if not isinstance(value, dict):
+                continue
+            candidate = value.get("path")
+            if not isinstance(candidate, str):
+                continue
+            target = _normalized_logical_path(logical_dir, candidate)
+            if target is None:
+                continue
+            declared.append(target)
+            if value.get("kind") == "pxl" and _case_asset_file(case_dir, target) is not None:
+                pending.append(target)
     return declared
 
 
@@ -599,6 +613,7 @@ CURRENT_SUITE_FORMS = ("single", "graph", "bindings", "negative")
 EXPECTED_COLUMN_TOKENS = ("entry.pxl", "pixels", "dependencies", "error")
 DEFECT_CATEGORIES = ("structure", "params", "version", "path", "dependency",
                      "cycle", "budget", "png", "render", "priority")
+V1_INDEX_COLUMNS = ("case", "form", "defect", "expected", "notes")
 # Core §13.1: input.png only -> extraction side (PXL005 palette overflow / PXL006 bitmap);
 # input.pxl only -> render side (PXL001-PXL005 plus extension document codes PXL007-PXL012).
 EXTRACTION_SIDE_CODES = ("PXL005", "PXL006")
@@ -620,6 +635,14 @@ def indexed_shape_problems(suite, case_dir):
         return []
     form = row.get("form") or ""
     problems = []
+    if suite == "v1":
+        # Extension §13.3.5: the v1 index mandatory columns are case/form/defect/expected/
+        # notes. A header that drops one must fail every v1 indexed case, not silently skip
+        # the validation that column carries. The base index has its own schema and is
+        # unaffected.
+        for column in V1_INDEX_COLUMNS:
+            if column not in row:
+                problems.append("v1 CASES.tsv is missing required column: " + column)
     base_batch = suite == "base" and form == "batch"
     declared_assets = _declared_asset_paths(case_dir) if suite != "base" else []
     if not base_batch:
@@ -732,6 +755,9 @@ def indexed_shape_problems(suite, case_dir):
                             + repr(row.get("defect")))
     if form not in CURRENT_SUITE_FORMS:
         problems.append("unsupported current-suite form: " + form)
+    if form == "bindings" and (case_dir / "expected.error").exists():
+        problems.append("form=bindings case must not carry expected.error; every target"
+                        " needs expected.<name>.pixels.sha256")
     if not (case_dir / "entry.pxl").is_file():
         problems.append("form=" + form + " case has no entry.pxl"
                         " (current-suite entry logical path is always entry.pxl)")
@@ -762,6 +788,19 @@ def indexed_shape_problems(suite, case_dir):
             read_digest(case_dir / oracle)
         except (OSError, ValueError) as error:
             problems.append(str(error))
+    if form == "bindings" or (case_dir / "bindings.json").exists():
+        # Extension §13.3.3: bindings.json is a typed carrier in any form, pending or ready;
+        # form=bindings additionally requires the carrier to exist with >= 2 targets.
+        # targets_of + bind_args validate every target's bindings; a pending row must fail
+        # shape validation rather than be skipped when its carrier is invalid.
+        try:
+            targets_of(case_dir)
+        except (OSError, ValueError) as error:
+            pending_row = ((row.get("expected") is not None)
+                           and (row.get("expected") or "").strip() == "-")
+            prefix = ("pending bindings case is invalid: " if pending_row
+                      else "bindings.json is invalid: ")
+            problems.append(prefix + str(error))
     if row.get("expected") is not None:
         cell = (row.get("expected") or "").strip()
         if cell == "-":
@@ -784,11 +823,6 @@ def indexed_shape_problems(suite, case_dir):
                     first = _re.split(r"\r?\n[ \t]*\r?\n", notes_text, maxsplit=1)[0].strip()
                     if not first:
                         problems.append("pending case notes.md must explain the blocker")
-            if form == "bindings":
-                try:
-                    targets_of(case_dir)
-                except (OSError, ValueError) as error:
-                    problems.append("pending bindings case is invalid: " + str(error))
             return problems
         tokens = [token.strip() for token in cell.split(",")]
         declared = set(tokens)
@@ -868,13 +902,21 @@ def document_of(case_dir):
     """
     case_dir = Path(case_dir)
     suite = _suite_of(case_dir)
+    if suite == "v1" and _v1_indexed_form(case_dir) is not None:
+        return "entry.pxl"
     if suite == "base":
+        # Core §13.2a: a round-trip case (input.png + expected.pxl) compiles expected.pxl,
+        # even when a stray input.pxl sits beside it. A render-only case (input.pxl with no
+        # input.png/expected.pxl) keeps compiling input.pxl.
+        if ((case_dir / "input.png").is_file()
+                and (case_dir / "expected.pxl").is_file()):
+            return "expected.pxl"
         for name in ("input.pxl", "expected.pxl"):
             if (case_dir / name).exists():
                 return name
         return None
-    if suite == "v1" and _v1_indexed_form(case_dir) is not None:
-        return "entry.pxl"
+    # Unindexed fallback keeps the historical priority: entry.pxl > expected.pxl > input.pxl
+    # (so a directory containing input.png + expected.pxl already prefers expected.pxl).
     for name in DOCUMENT_NAMES:
         if (case_dir / name).exists():
             return name
@@ -1099,41 +1141,74 @@ BYTE_IDENTITY_PATTERN = _re.compile(r"逐字节相同|byte[-\s]?identical|identi
 MEMBER_PXL_PATTERN = _re.compile(r"members/([^/\s`]+)/expected\.pxl(?![A-Za-z0-9._-])")
 MEMBER_DIGEST_PATTERN = _re.compile(
     r"members/([^/\s`]+)/expected\.pixels\.sha256(?![A-Za-z0-9._-])")
-MEMBER_COUNT_PATTERN = _re.compile(
-    r"(?:成员目录数|行数)\s*[=:：＝]\s*\*{0,2}(\d+)\*{0,2}")
-SPLIT_COUNT_TEMPLATE = (r"%s\s*(?:成员)?\s*(?:(?:[=:：＝]|为|是)\s*)?"
-                        r"(?:共|数量|数|合计)?\s*\*{0,2}(\d+)\*{0,2}\s*个")
+TOTAL_COUNT_KEYWORD_PATTERN = _re.compile(
+    r"行数|成员目录数|(?<!正例)(?<!缺陷)(?:总成员|成员总数|成员数)")
+ATTACHED_COUNT_PATTERN = _re.compile(
+    r"(?:[=＝:：]|为|是)\s*\*{0,2}(\d+)\*{0,2}\s*个?")
+CLAUSE_SPLIT_PATTERN = _re.compile(r"[,，;；]")
+SPLIT_COUNT_TEMPLATE = (r"%s(?:成员)?(?:数|成员数|数量)?"
+                        r"\s*(?:(?:[=:：＝]|为|是)\s*)?(?:共|数量|数|合计)?\s*"
+                        r"\*{0,2}(\d+)\*{0,2}\s*个?")
+
+
+def _fenced_lines(lines):
+    """Per-line flag: True for a backtick/tilde fence delimiter or a line inside one."""
+    mask = []
+    fence = None
+    for line in lines:
+        body = line.lstrip(" ")
+        indent = len(line) - len(body)
+        if fence is None:
+            match = _re.match(r"(`{3,}|~{3,})", body) if indent <= 3 else None
+            if match is not None:
+                fence = (match.group(1)[0], len(match.group(1)))
+                mask.append(True)
+            else:
+                mask.append(False)
+        else:
+            closing = (_re.match(r"(" + _re.escape(fence[0]) + r"{3,})[ \t]*$", body)
+                       if indent <= 3 else None)
+            if closing is not None and len(closing.group(1)) >= fence[1]:
+                fence = None
+            mask.append(True)
+    return mask
 
 
 def _aggregate_section(text):
     """Return the `## aggregate` section of notes.md, up to the next `## ` heading.
 
-    The heading must be a real Markdown level-2 heading on its own line; a prose line that
-    merely quotes the string `## aggregate` does not open a section.
+    The heading must be a real Markdown level-2 heading on its own line outside any fenced
+    code block; a prose line that merely quotes the string `## aggregate`, or a heading
+    shown inside a ``` / ~~~ fence, does not open a section. The section ends at the next
+    level-2 heading outside fences.
     """
     lines = text.splitlines()
+    mask = _fenced_lines(lines)
     start = None
     for index, line in enumerate(lines):
-        if AGGREGATE_HEADING_PATTERN.match(line):
+        if not mask[index] and AGGREGATE_HEADING_PATTERN.match(line):
             start = index
             break
     if start is None:
         return ""
     section = [lines[start]]
-    for line in lines[start + 1:]:
-        if _re.match(r"^##\s", line):
+    for index in range(start + 1, len(lines)):
+        if not mask[index] and _re.match(r"^##\s", lines[index]):
             break
-        section.append(line)
+        section.append(lines[index])
     return "\n".join(section)
 
 
 def _logical_lines(section):
-    """Collapse soft-wrapped Markdown source lines into logical lines.
+    """Collapse soft-wrapped Markdown source lines into logical lines, skipping fences.
 
     Consecutive non-empty lines of one paragraph are joined with a single space, so a count
     declaration wrapped as `行数 = 成员目录数` / `  = **2**` is still one declaration. Blank
-    lines, headings and table rows keep their boundaries.
+    lines, headings and table rows keep their boundaries. Fenced code blocks are ignored
+    entirely: example text inside a fence is not a count declaration.
     """
+    raw_lines = section.split("\n")
+    mask = _fenced_lines(raw_lines)
     out = []
     current = []
 
@@ -1142,7 +1217,14 @@ def _logical_lines(section):
             out.append(" ".join(current))
             del current[:]
 
-    for raw in section.split("\n"):
+    in_fence = False
+    for index, raw in enumerate(raw_lines):
+        if mask[index]:
+            if not in_fence:
+                flush()
+                in_fence = True
+            continue
+        in_fence = False
         line = raw.strip()
         if not line:
             flush()
@@ -1157,15 +1239,24 @@ def _logical_lines(section):
 
 
 def _member_count_declarations(section):
-    """Every number the aggregate attaches to 行数 / 成员目录数 with = or :."""
+    """Every total member-count number the aggregate declares, clause by clause.
+
+    A clause mentioning 行数 / 成员目录数 / 总成员 / 成员总数 / 成员数 collects ALL numbers
+    attached to it with = / : / 为 / 是 (optional ** and 个), so a contradictory
+    `行数 = 成员目录数 = **3** = **4**` yields both 3 and 4 and fails validation.
+    """
     values = []
     for line in _logical_lines(section):
-        values.extend(int(match.group(1)) for match in MEMBER_COUNT_PATTERN.finditer(line))
+        for clause in CLAUSE_SPLIT_PATTERN.split(line):
+            if TOTAL_COUNT_KEYWORD_PATTERN.search(clause) is None:
+                continue
+            values.extend(int(match.group(1))
+                          for match in ATTACHED_COUNT_PATTERN.finditer(clause))
     return values
 
 
 def _split_count_declarations(section, label):
-    """Every number the aggregate attaches to `label ... N 个` (optional ** around N)."""
+    """Every 正例/缺陷 count the aggregate declares (with or without 个, optional **)."""
     pattern = _re.compile(SPLIT_COUNT_TEMPLATE % label)
     values = []
     for line in _logical_lines(section):
@@ -1300,6 +1391,9 @@ def _batch_metadata_problems(case_dir, rows, listed):
             defect += 1
             if not (member_dir / "input.png").is_file():
                 problems.append("defect member " + member + " is missing input.png")
+            for name in ("input.pxl", "entry.pxl"):
+                if (member_dir / name).exists():
+                    problems.append("defect member " + member + " must not carry " + name)
             if (member_dir / "expected.pxl").exists():
                 problems.append("defect member " + member + " must not carry expected.pxl")
             if (member_dir / "expected.pixels.sha256").exists():
@@ -1308,12 +1402,27 @@ def _batch_metadata_problems(case_dir, rows, listed):
             if encoding != "-" or colors != "-":
                 problems.append("defect member " + member
                                 + " manifest encoding/colors must be `-`")
+            # Core §13.1: defect members carry input.png and no PXL document, so they are
+            # extraction-side negatives; only PXL005 / PXL006 are possible there. A render-side
+            # code such as PXL001 in expected.error must fail metadata, not SKIP the member.
+            try:
+                code = expected_code(member_dir / "expected.error")
+            except (OSError, ValueError) as error:
+                problems.append("defect member " + member + " expected.error invalid: "
+                                + str(error))
+            else:
+                if code not in EXTRACTION_SIDE_CODES:
+                    problems.append("defect member " + member
+                                    + " expects only PXL005 or PXL006, not " + code)
         else:
             positive += 1
             positive_members.append(member)
             for name in ("input.png", "expected.pxl", "expected.pixels.sha256"):
                 if not (member_dir / name).is_file():
                     problems.append("positive member " + member + " is missing " + name)
+            for name in ("input.pxl", "entry.pxl"):
+                if (member_dir / name).exists():
+                    problems.append("positive member " + member + " must not carry " + name)
             for oracle in pixel_oracle_names({path.name for path in member_dir.iterdir()
                                               if path.is_file()}):
                 oracle_path = member_dir / oracle
@@ -1419,42 +1528,50 @@ def _batch_metadata_problems(case_dir, rows, listed):
             problems.append("## aggregate claims expected.pxl files are byte-identical but "
                             + ", ".join(names) + " differ byte for byte")
     digest_claims = [line for line in claims if "expected.pixels.sha256" in line]
-    if digest_claims:
-        group = []
-        for names in pxl_groups:
-            for member in names:
-                if member not in group:
-                    group.append(member)
-        if len(group) < 2:
-            for line in digest_claims:
-                for match in MEMBER_DIGEST_PATTERN.finditer(line):
-                    if match.group(1) not in group:
-                        group.append(match.group(1))
+    inherited_group = []
+    for names in pxl_groups:
+        for member in names:
+            if member not in inherited_group:
+                inherited_group.append(member)
+    validated_digest_groups = set()
+    for line in digest_claims:
+        # Extension §13.7 dedupe claims: an explicit digest group names its own members and
+        # is validated independently of any PXL group; a claim that names fewer than 2
+        # digest paths inherits the PXL group. Every explicit digest group is validated.
+        names = []
+        for match in MEMBER_DIGEST_PATTERN.finditer(line):
+            if match.group(1) not in names:
+                names.append(match.group(1))
+        group = names if len(names) >= 2 else list(inherited_group)
         if len(group) < 2:
             problems.append("## aggregate claims expected.pixels.sha256 files are"
                             " byte-identical but lists no group of at least 2 members")
-        else:
-            group_digests = {}
-            complete = True
-            for member in group:
-                if member not in listed:
-                    problems.append("## aggregate byte-identical expected.pixels.sha256 group"
-                                    " lists " + member + " which manifest.tsv does not list")
-                    complete = False
-                elif member not in positive_members:
-                    problems.append("## aggregate byte-identical expected.pixels.sha256 group"
-                                    " lists " + member + " which is not a positive member")
-                    complete = False
-                elif member not in digest_payloads:
-                    problems.append("## aggregate byte-identical expected.pixels.sha256 group"
-                                    " member " + member + " has no readable"
-                                    " expected.pixels.sha256")
-                    complete = False
-                else:
-                    group_digests[member] = digest_payloads[member]
-            if complete and len(set(group_digests.values())) != 1:
-                problems.append("## aggregate claims expected.pixels.sha256 files are"
-                                " byte-identical but " + ", ".join(group) + " differ")
+            continue
+        key = tuple(group)
+        if key in validated_digest_groups:
+            continue
+        validated_digest_groups.add(key)
+        group_digests = {}
+        complete = True
+        for member in group:
+            if member not in listed:
+                problems.append("## aggregate byte-identical expected.pixels.sha256 group"
+                                " lists " + member + " which manifest.tsv does not list")
+                complete = False
+            elif member not in positive_members:
+                problems.append("## aggregate byte-identical expected.pixels.sha256 group"
+                                " lists " + member + " which is not a positive member")
+                complete = False
+            elif member not in digest_payloads:
+                problems.append("## aggregate byte-identical expected.pixels.sha256 group"
+                                " member " + member + " has no readable"
+                                " expected.pixels.sha256")
+                complete = False
+            else:
+                group_digests[member] = digest_payloads[member]
+        if complete and len(set(group_digests.values())) != 1:
+            problems.append("## aggregate claims expected.pixels.sha256 files are"
+                            " byte-identical but " + ", ".join(group) + " differ")
     return problems
 
 
@@ -1471,10 +1588,35 @@ def _batch_member_problem(member_dir, probe):
     if ((member_dir / "manifest.tsv").exists()
             or (member_dir / "members").is_dir()):
         return "batch member must not contain batch metadata (manifest.tsv or members/)"
+    if (member_dir / "expected.error").exists():
+        # Defect member: input.png + expected.error (extraction-side PXL005/PXL006), no PXL
+        # document. Batch metadata validates member SHAPE and oracle presence only: PXL005
+        # palette overflow is a valid PNG and PXL006's unknown-critical case is accepted by
+        # the permissive reference decoder, so the png_probe/reference assertions belong to
+        # the member's own run when selected, never to the parent's metadata check. Extra
+        # document artifacts (or render-side codes) make the member unrunnable here too.
+        extras = [name for name in ("input.pxl", "entry.pxl", "expected.pxl")
+                  if (member_dir / name).exists()]
+        if extras:
+            return "defect member must not carry " + ", ".join(extras)
+        if (member_dir / "expected.pixels.sha256").exists():
+            return "defect member must not carry expected.pixels.sha256"
+        if not (member_dir / "input.png").is_file():
+            return "defect member is missing input.png"
+        try:
+            code = expected_code(member_dir / "expected.error")
+        except (OSError, ValueError) as error:
+            return "member expected.error invalid: " + str(error)
+        if code not in EXTRACTION_SIDE_CODES:
+            return "member expected.error expects only PXL005 or PXL006, not " + code
+        return None
+    extras = [name for name in ("input.pxl", "entry.pxl")
+              if (member_dir / name).exists()]
+    if extras:
+        # A positive batch member compiles expected.pxl; an extra input.pxl/entry.pxl would
+        # let the member validate one document and compile another.
+        return "batch member must not carry " + ", ".join(extras)
     if document_of(member_dir) is not None:
-        if (member_dir / "expected.error").exists():
-            # Negative member: expected.error is its oracle.
-            return None
         try:
             targets = targets_of(member_dir)
         except (OSError, ValueError, SystemExit) as error:
@@ -1487,17 +1629,6 @@ def _batch_member_problem(member_dir, probe):
             if not digest.is_file():
                 return ("member target " + ("<default>" if target is None else str(target))
                         + " has no oracle " + digest.name)
-        return None
-    if (member_dir / "expected.error").exists() and (member_dir / "input.png").is_file():
-        # Importer-side member (for example a PNG the importer must reject with PXL005 or
-        # PXL006). Batch metadata validates member SHAPE and oracle presence only: PXL005
-        # palette overflow is a valid PNG and PXL006's unknown-critical case is accepted by
-        # the permissive reference decoder, so the png_probe/reference assertions belong to
-        # the member's own run when selected, never to the parent's metadata check.
-        try:
-            expected_code(member_dir / "expected.error")
-        except (OSError, ValueError) as error:
-            return "member expected.error invalid: " + str(error)
         return None
     if (pixel_oracle_names({path.name for path in member_dir.iterdir() if path.is_file()})
             or (member_dir / "bindings.json").exists()):
