@@ -16,6 +16,47 @@ from texel_compiler import resolver  # noqa: E402
 WORK = REPO / "tests" / "_tmp" / "resolver_case"
 
 
+def _extended_path(path):
+    """Windows 扩展长度路径；其他平台原样返回。"""
+    text = str(path)
+    if os.name != "nt":
+        return text
+    if text.startswith("\\\\?\\"):
+        return text
+    return "\\\\?\\" + os.path.abspath(text)
+
+
+def _remove_tree(base):
+    try:
+        if os.name == "nt":
+            extended = _extended_path(base)
+            if os.path.isdir(extended):
+                shutil.rmtree(extended)
+        elif base.exists():
+            shutil.rmtree(base)
+    except OSError:
+        pass
+    if base.exists():
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def _write_verbatim(root, name, data):
+    """按原样目录项创建文件（Windows 走 \\\\?\\，保留尾随点/空格）。"""
+    base = _extended_path(root)
+    target = base + os.sep + name.replace("/", os.sep)
+    parent = os.path.dirname(target)
+    try:
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent)
+        with open(target, "wb") as handle:
+            handle.write(data)
+        names = os.listdir(os.path.dirname(target))
+    except OSError as failure:
+        raise unittest.SkipTest("宿主不能创建尾随点/空格目录项: " + str(failure))
+    if os.path.basename(target) not in names:
+        raise unittest.SkipTest("宿主文件系统改写了目录项拼写: " + name)
+
+
 class CaseMismatchScopeTest(unittest.TestCase):
     def setUp(self):
         if WORK.exists():
@@ -179,6 +220,73 @@ class AsciiCaseFoldingTest(unittest.TestCase):
             self.assertEqual(resolver.CASE_MISMATCH, resolver_.fetch("k.pxl")[0])
         finally:
             shutil.rmtree(base, ignore_errors=True)
+
+
+class TrailingDotVerbatimTest(unittest.TestCase):
+    """Round-20 P2：Windows 普通路径会把尾随点吃掉，必须用 \\\\?\\ 扩展路径访问。
+
+    三个复现：
+      - 只有 C.PXL. 时请求 c.pxl. 必须是 CASE_MISMATCH（不是 MISSING）；
+      - 只有 b.pxl. 时请求 b.pxl. 必须 OK 并读回该文件字节；
+      - a.pxl 与 a.pxl. 并存时请求 a.pxl. 必须读到带点的那个。
+    """
+
+    def _make_root(self, name):
+        base = WORK / name
+        _remove_tree(base)
+        root = base / "root"
+        root.mkdir(parents=True)
+        self.addCleanup(_remove_tree, base)
+        return root
+
+    def test_only_trailing_dot_upper_name_requested_lower_is_case_mismatch(self):
+        root = self._make_root("verbatim_case_mismatch")
+        _write_verbatim(root, "C.PXL.", b"upper")
+        resolver_ = resolver.FileSystemResolver(root)
+        status, payload = resolver_.fetch("c.pxl.")
+        self.assertEqual(resolver.CASE_MISMATCH, status)
+        self.assertIsNone(payload)
+
+    def test_only_trailing_dot_exact_name_is_ok_with_bytes(self):
+        root = self._make_root("verbatim_exact_ok")
+        _write_verbatim(root, "b.pxl.", b"dotted-bytes")
+        resolver_ = resolver.FileSystemResolver(root)
+        status, payload = resolver_.fetch("b.pxl.")
+        self.assertEqual(resolver.OK, status)
+        self.assertEqual(b"dotted-bytes", payload)
+
+    def test_trailing_dot_request_reads_dotted_sibling_not_undotted(self):
+        root = self._make_root("verbatim_siblings")
+        _write_verbatim(root, "a.pxl", b"undotted")
+        _write_verbatim(root, "a.pxl.", b"dotted")
+        resolver_ = resolver.FileSystemResolver(root)
+        self.assertEqual((resolver.OK, b"dotted"), resolver_.fetch("a.pxl."))
+        self.assertEqual((resolver.OK, b"undotted"), resolver_.fetch("a.pxl"))
+
+    def test_ordinary_names_and_case_folding_still_work(self):
+        root = self._make_root("verbatim_ordinary")
+        _write_verbatim(root, "Plain.pxl", b"plain")
+        _write_verbatim(root, "other.pxl", b"other")
+        resolver_ = resolver.FileSystemResolver(root)
+        self.assertEqual((resolver.OK, b"plain"), resolver_.fetch("Plain.pxl"))
+        self.assertEqual((resolver.CASE_MISMATCH, None), resolver_.fetch("plain.pxl"))
+        self.assertEqual((resolver.MISSING, None), resolver_.fetch("missing.pxl"))
+        self.assertEqual((resolver.OK, b"other"), resolver_.fetch("other.pxl"))
+
+    def test_trailing_dot_directory_segment_is_verbatim(self):
+        root = self._make_root("verbatim_directory")
+        _write_verbatim(root, "parts./blade.pxl.", b"nested")
+        resolver_ = resolver.FileSystemResolver(root)
+        self.assertEqual((resolver.OK, b"nested"), resolver_.fetch("parts./blade.pxl."))
+        self.assertEqual((resolver.CASE_MISMATCH, None), resolver_.fetch("Parts./blade.pxl."))
+
+    def test_extended_root_passed_by_caller_is_preserved(self):
+        root = self._make_root("verbatim_extended_root")
+        _write_verbatim(root, "x.pxl.", b"x")
+        extended_root = Path(_extended_path(root))
+        resolver_ = resolver.FileSystemResolver(extended_root)
+        self.assertEqual((resolver.OK, b"x"), resolver_.fetch("x.pxl."))
+        self.assertEqual((resolver.CASE_MISMATCH, None), resolver_.fetch("X.pxl."))
 
 
 if __name__ == "__main__":

@@ -104,19 +104,29 @@ class _SearchFrame(object):
 
 
 class FileSystemResolver(object):
-    """标准文件系统 resolver(平台测试用,不进语言语料)。
+    r"""标准文件系统 resolver(平台测试用,不进语言语料)。
 
     权限、锁和其它宿主 I/O 故障按 §8.4 原样抛 OSError，由 CLI 分类。
+
+    Windows 上从扩展长度（``\\?\``）绝对路径开始遍历：普通 Win32 路径规范化会把
+    尾随点/空格吃掉，``C.PXL.`` 与 ``C.PXL`` 会被当成同一个名字（round-20 P2）。
+    ``self.root`` 保持调用方传入的原样；``self._container`` 是实际遍历与包含性
+    判断使用的根（Windows 绝对 root 存在时为扩展路径，否则退回原路径）。
     """
 
     def __init__(self, root):
         self.root = Path(root)
+        self._container = self.root
+        if os.name == "nt" and os.path.isabs(str(self.root)):
+            extended = _extended(self.root)
+            if os.path.isdir(extended):
+                self._container = Path(extended)
 
     def fetch(self, logical_path):
         segments = [part for part in logical_path.split("/") if part]
         if not segments:
             return ESCAPE, None
-        return self._fetch_from(self.root, segments, 0, False, {})
+        return self._fetch_from(self._container, segments, 0, False, {})
 
     @staticmethod
     def _directory_identity(path):
@@ -160,7 +170,7 @@ class FileSystemResolver(object):
                     name, needs_fold = frame.candidates[frame.pos]
                     frame.pos += 1
                     nxt = frame.current / name
-                    if _escapes(nxt, self.root):
+                    if _escapes(nxt, self._container):
                         frame.escaped = True
                         continue
                     stack.append(_SearchFrame(
@@ -197,7 +207,7 @@ class FileSystemResolver(object):
                         break
                     if len(candidates) == 1:
                         nxt = frame.current / candidates[0][0]
-                        if _escapes(nxt, self.root):
+                        if _escapes(nxt, self._container):
                             result = (ESCAPE, None)
                             break
                         frame.current = nxt
@@ -226,7 +236,7 @@ class FileSystemResolver(object):
     def _fetch_terminal(self, current, folded):
         """终点（段已走完）：校验落点在 root 内且是常规文件，再按折叠标志给结果。"""
         try:
-            real_root = self.root.resolve(strict=True)
+            real_root = self._container.resolve(strict=True)
             real_target = current.resolve(strict=True)
         except RecursionError:
             raise
@@ -235,7 +245,7 @@ class FileSystemResolver(object):
                 if _file_type(current, follow_symlinks=False) == 0o120000:
                     link = Path(os.readlink(str(current)))
                     resolved = link if link.is_absolute() else (current.parent / link)
-                    root_now = self.root.resolve(strict=False)
+                    root_now = self._container.resolve(strict=False)
                     if not _is_inside(resolved.resolve(strict=False), root_now):
                         return ESCAPE, None
             except RecursionError:
@@ -259,17 +269,38 @@ class FileSystemResolver(object):
 #: Windows 扩展路径前缀：两个反斜杠 + 问号 + 反斜杠。
 EXTENDED_PREFIX = chr(92) * 2 + chr(63) + chr(92)
 
+
+def _extended(path):
+    """Windows 扩展长度路径：保留尾随点/空格，不做 Win32 名字规范化。"""
+    text = str(path)
+    if text.startswith(EXTENDED_PREFIX):
+        return text
+    absolute = os.path.abspath(text)
+    if absolute.startswith(EXTENDED_PREFIX):
+        return absolute
+    if absolute.startswith(chr(92) * 2):
+        # UNC 路径必须写成 \\?\UNC\server\share\... 而不是 \\?\\\server\...
+        return EXTENDED_PREFIX + "UNC" + chr(92) + absolute[2:]
+    return EXTENDED_PREFIX + absolute
+
+
 def _plain(path):
     """把路径规范化成可比较的字符串。
 
     Windows 上 resolve() 会给出带扩展前缀的形式（两个反斜杠 + 问号 + 反斜杠），
     普通路径则不带；两者直接 relative_to 会抛 ValueError，于是 root 内的路径被误判
     成 ESCAPE（发布态复核 P2：Windows 3.12/3.14 复现）。这里去掉 4 字符前缀并做
-    大小写归一。
+    大小写归一。扩展路径本身已经是绝对且规范化的，不能再交给 ntpath.abspath：
+    它会剥掉末段的尾随点/空格（``C.PXL.`` -> ``C.PXL``），碰巧会把不同目录项
+    混成同一个字符串，破坏 root 含尾随点时的包含性比较。
     """
-    text = os.path.abspath(str(path))
-    if text.startswith(EXTENDED_PREFIX):
+    text = str(path)
+    if text.startswith(EXTENDED_PREFIX + "UNC" + chr(92)):
+        text = chr(92) * 2 + text[8:]
+    elif text.startswith(EXTENDED_PREFIX):
         text = text[4:]
+    else:
+        text = os.path.abspath(text)
     return os.path.normcase(text)
 
 def _is_inside(target, root):

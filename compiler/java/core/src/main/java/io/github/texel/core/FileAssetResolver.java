@@ -2,6 +2,8 @@ package io.github.texel.core;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.io.File;
+import java.io.FileInputStream;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.NotDirectoryException;
 import java.nio.file.DirectoryStream;
@@ -28,6 +30,10 @@ import java.util.List;
  */
 public final class FileAssetResolver implements AssetResolver {
 
+    private static final boolean WINDOWS = System.getProperty("os.name", "")
+            .toLowerCase(java.util.Locale.ROOT).startsWith("windows");
+    private static final String VERBATIM_PREFIX = "\\\\?\\";
+
     private final Path root;
 
     private FileAssetResolver(Path root) {
@@ -43,7 +49,23 @@ public final class FileAssetResolver implements AssetResolver {
         if (root == null) {
             throw new NullPointerException("root");
         }
+        String rootText = root.toString();
+        if (isWindowsDefault(root) && (rootText.startsWith(VERBATIM_PREFIX)
+                || rootText.startsWith("//?/"))) {
+            // 调用方已经给了 \\?\ 逐字形式：原样保留，不能再去规范化（会削掉末尾的点）。
+            if (!new File(rootText).isDirectory()) {
+                throw new IOException("asset root 不是目录: " + root);
+            }
+            return new FileAssetResolver(root);
+        }
         Path absolute = root.toAbsolutePath().normalize();
+        if (needsExtended(absolute)) {
+            // 末尾带点的 root 不能走普通 Win32 规范化（会削掉点），只能用扩展路径判目录。
+            if (!extendedFile(absolute).isDirectory()) {
+                throw new IOException("asset root 不是目录: " + absolute);
+            }
+            return new FileAssetResolver(absolute);
+        }
         if (!Files.isDirectory(absolute)) {
             throw new IOException("asset root 不是目录: " + absolute);
         }
@@ -237,6 +259,10 @@ public final class FileAssetResolver implements AssetResolver {
 
     /** 目录身份（fileKey）；不可得时返回 null，此时不记忆、行为与未优化一致。 */
     private static Object directoryKey(Path path) {
+        if (needsExtended(path)) {
+            // 扩展路径的目录身份不能经 NIO 取得；只是不做记忆，判定行为不变。
+            return null;
+        }
         try {
             return Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class)
                     .fileKey();
@@ -280,6 +306,9 @@ public final class FileAssetResolver implements AssetResolver {
 
 
     private Result resolveLeaf(Path current, boolean foldedAny, String expectedKind) {
+        if (needsExtended(current)) {
+            return resolveExtendedLeaf(current, foldedAny, expectedKind);
+        }
         // 跟随最后一级链接，但不能用会把权限错误吞成 false 的存在性检查。
         // 真正缺失与宿主属性读取失败必须保留不同的错误类别（§8.4）。
         try {
@@ -330,6 +359,10 @@ public final class FileAssetResolver implements AssetResolver {
 
     /** 悬垂的符号链接是否指向 root 之外（按链接文本做**词法**判断，不需要目标存在）。 */
     private boolean danglingEscapes(Path path) {
+        if (needsExtended(path)) {
+            // java.io.File 没有 readSymbolicLink；扩展路径的悬垂链接无法按链接文本判定。
+            return false;
+        }
         try {
             if (!Files.isSymbolicLink(path)) {
                 return false;
@@ -361,8 +394,27 @@ public final class FileAssetResolver implements AssetResolver {
             return java.util.Arrays.equals(head, signature);
         }
     }
+    /** 只读前 8 字节判 PNG 签名（扩展路径 / java.io.File 版）。 */
+    private static boolean looksLikePngFile(File file) throws IOException {
+        try (FileInputStream in = new FileInputStream(file)) {
+            byte[] head = new byte[8];
+            int read = 0;
+            while (read < head.length) {
+                int step = in.read(head, read, head.length - read);
+                if (step < 0) {
+                    return false;
+                }
+                read += step;
+            }
+            byte[] signature = {(byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+            return java.util.Arrays.equals(head, signature);
+        }
+    }
     /** 该路径的真实落点是否已经离开 asset root。 */
     private boolean escapesRoot(Path path) {
+        if (needsExtended(path)) {
+            return !extendedWithinRoot(path);
+        }
         try {
             return !path.toRealPath().startsWith(root);
         } catch (IOException missing) {
@@ -370,6 +422,17 @@ public final class FileAssetResolver implements AssetResolver {
         }
     }
     private static List<String> list(Path directory) {
+        if (needsExtended(directory)) {
+            List<String> out = new ArrayList<String>();
+            String[] names = extendedFile(directory).list();
+            if (names != null) {
+                for (String name : names) {
+                    out.add(name);
+                }
+            }
+            java.util.Collections.sort(out);
+            return out;
+        }
         List<String> out = new ArrayList<String>();
         DirectoryStream<Path> stream = null;
         try {
@@ -398,5 +461,143 @@ public final class FileAssetResolver implements AssetResolver {
         }
         java.util.Collections.sort(out);
         return out;
+    }
+
+    /** 是否是 Windows 默认文件系统（ZipFS 等其它 provider 不走扩展路径）。 */
+    private static boolean isWindowsDefault(Path path) {
+        return WINDOWS && path.getFileSystem() == java.nio.file.FileSystems.getDefault();
+    }
+
+    /**
+     * 路径是否需要走 Win32 扩展前缀。
+     *
+     * <p>JDK 的 {@code WindowsPath} 解析时会丢掉 {@code \\?\} 前缀，而且只在路径长度超过
+     * 260 时才给 Win32 调用补前缀、并且要经过 {@code GetFullPathName}——它会把分量末尾的
+     * 点削掉。因此只要任一分量以 {@code .}（或空格）结尾，就必须改用 {@code java.io.File}
+     * 的 {@code \\?\} 形式访问；普通路径维持 NIO 原路（符号链接、记忆化、深层 DFS 不变）。
+     */
+    private static boolean needsExtended(Path path) {
+        if (!isWindowsDefault(path)) {
+            return false;
+        }
+        String text = path.toString();
+        if (text.startsWith(VERBATIM_PREFIX) || text.startsWith("//?/")) {
+            return true;
+        }
+        Path abs = path.isAbsolute() ? path : path.toAbsolutePath();
+        String s = abs.toString();
+        Path rootPath = abs.getRoot();
+        String rootText = rootPath == null ? "" : rootPath.toString();
+        String rest = s.startsWith(rootText) ? s.substring(rootText.length()) : s;
+        for (String part : rest.split("\\\\")) {
+            if (part.isEmpty()) {
+                continue;
+            }
+            if (part.endsWith(".") || part.endsWith(" ")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 给绝对路径加 {@code \\?\} 前缀（UNC 用 {@code \\?\UNC\}）。 */
+    private static String extendedText(String absolute) {
+        if (absolute.startsWith(VERBATIM_PREFIX)) {
+            return absolute;
+        }
+        if (absolute.startsWith("\\\\")) {
+            return "\\\\?\\UNC" + absolute.substring(1);
+        }
+        return VERBATIM_PREFIX + absolute;
+    }
+
+    /** 同一路径的 {@code \\?\} 逐字 File 形式（保留末尾的点）。 */
+    private static File extendedFile(Path path) {
+        String text = path.toString();
+        if (text.startsWith(VERBATIM_PREFIX)) {
+            return new File(text);
+        }
+        Path abs = path.isAbsolute() ? path : path.toAbsolutePath();
+        return new File(extendedText(abs.toString()));
+    }
+
+    /**
+     * 扩展路径的包含性检查：先在词法上确认在 root 之下，再把最近的普通前缀目录解析成
+     * 真实路径比对（普通前缀上的 symlink/junction 逃逸仍会被抓住）。
+     */
+    private boolean extendedWithinRoot(Path path) {
+        Path abs = path.toAbsolutePath();
+        if (!abs.startsWith(root)) {
+            return false;
+        }
+        Path probe = abs;
+        while (probe != null && needsExtended(probe)) {
+            probe = probe.getParent();
+        }
+        Path rootBase = root;
+        while (rootBase != null && needsExtended(rootBase)) {
+            rootBase = rootBase.getParent();
+        }
+        if (probe == null || rootBase == null) {
+            return false;
+        }
+        try {
+            return probe.toRealPath().startsWith(rootBase.toRealPath());
+        } catch (IOException failure) {
+            return false;
+        }
+    }
+
+    /** 读一个末尾带点（Win32 普通 API 会削点）的常规文件；顺序与 NIO 版 resolveLeaf 一致。 */
+    private Result resolveExtendedLeaf(Path current, boolean foldedAny, String expectedKind) {
+        File file = extendedFile(current);
+        try {
+            if (!file.exists() || !file.isFile()) {
+                return Result.of(Status.MISSING);
+            }
+            if (!extendedWithinRoot(current)) {
+                return Result.of(Status.ESCAPE);
+            }
+            if (foldedAny) {
+                return Result.of(Status.CASE_MISMATCH);
+            }
+            long length = file.length();
+            if (length > Validator.MAX_DOC_BYTES) {
+                boolean png = looksLikePngFile(file);
+                if ("pxl".equals(expectedKind) && png) {
+                    return Result.tooLarge(true);
+                }
+                if ("png".equals(expectedKind) && !png) {
+                    return Result.tooLarge(false);
+                }
+                if (!png) {
+                    return Result.tooLarge(false);
+                }
+            }
+            return Result.ok(readAllBytes(file));
+        } catch (java.io.FileNotFoundException missing) {
+            if (!file.exists()) {
+                return Result.of(Status.MISSING);
+            }
+            throw new UncheckedIOException(missing);
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
+    }
+
+    private static byte[] readAllBytes(File file) throws IOException {
+        long length = file.length();
+        int initial = length > 0 && length <= 64L * 1024L * 1024L ? (int) length : 4096;
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(initial);
+        try (FileInputStream in = new FileInputStream(file)) {
+            byte[] buffer = new byte[8192];
+            int step;
+            while ((step = in.read(buffer)) >= 0) {
+                if (step > 0) {
+                    out.write(buffer, 0, step);
+                }
+            }
+        }
+        return out.toByteArray();
     }
 }
