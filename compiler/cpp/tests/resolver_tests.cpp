@@ -531,8 +531,12 @@ int main() {
       parent = exact;
     }
     fs::path leaf = parent / "e.pxl";
+    // leaf_attempted 在打开之前就置位：打开成功但写入/关闭失败时，盘上仍可能留下
+    // 一个空文件；清理必须照样删掉它，否则上层目录删不掉，remove_all 会抛异常。
+    bool leaf_attempted = false;
     bool leaf_written = false;
     if (!failed) {
+      leaf_attempted = true;
 #ifdef _WIN32
       std::ofstream out(deep_extended_path(leaf), std::ios::binary);
 #else
@@ -560,9 +564,10 @@ int main() {
       std::printf("SKIP deep path fixture: %s\n", skip_reason.c_str());
     }
     // 清理必须自己从最深处向根逐层删：Windows 上普通路径超过 MAX_PATH，remove_all 也未必
-    // 处理超长链；逐层使用扩展拼写最稳。
+    // 处理超长链；逐层使用扩展拼写最稳。全程走 error_code 重载，清理永远不抛异常——
+    // 夹具写失败已经由上面的 check(false, ...) 记为失败，不能让清理把它变成 terminate。
     std::error_code ignored;
-    if (leaf_written) {
+    if (leaf_attempted) {
 #ifdef _WIN32
       fs::remove(deep_extended_path(leaf), ignored);
 #else
@@ -571,14 +576,15 @@ int main() {
     }
     for (auto it = created.rbegin(); it != created.rend(); ++it) {
 #ifdef _WIN32
-      RemoveDirectoryW(deep_extended_path(*it).c_str());
+      fs::remove(deep_extended_path(*it), ignored);
 #else
-      ::rmdir(it->c_str());
+      fs::remove(*it, ignored);
 #endif
     }
   }
 
-  fs::remove_all(sandbox);
+  std::error_code cleanup_error;
+  fs::remove_all(sandbox, cleanup_error);
   if (g_failures != 0) {
     std::printf("%d resolver checks failed\n", g_failures);
     return 1;
