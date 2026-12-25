@@ -371,6 +371,13 @@ public final class PxlCompiler {
         Node loadGraph(String logicalPath, boolean entry, Map<String, String> bindings,
                 Map<String, Json.Value> typedBindings, Map<String, String> sourceKinds)
                 throws PxlFormatException {
+            return loadGraph(logicalPath, entry, bindings, typedBindings, sourceKinds, null);
+        }
+
+        /** 同上；{@code assetName} 非 null 时缺必需参数的诊断定位到该 asset 声明。 */
+        Node loadGraph(String logicalPath, boolean entry, Map<String, String> bindings,
+                Map<String, Json.Value> typedBindings, Map<String, String> sourceKinds,
+                String assetName) throws PxlFormatException {
             if (stack.size() >= MAX_DEPTH) {
                 // 印**实际进到第几篇**（= 祖先数 + 1），与 Python 侧的措辞口径一致；
                 // 只写"超过 64"会让 66 层的链与 65 层的链报出同一句话。
@@ -399,7 +406,7 @@ public final class PxlCompiler {
             }
             stack.add(logicalPath);
             try {
-                return loadNode(logicalPath, entry, bindings, typedBindings, sourceKinds);
+                return loadNode(logicalPath, entry, bindings, typedBindings, sourceKinds, assetName);
             } catch (PxlFormatException failure) {
                 // §9.3：被引用文档**原样传播上来的码**（PXL001..PXL012 都算）也要带
                 // 「入口 -> … -> 失败文件」。首见即定型：内层已经补过就原样抛。
@@ -427,6 +434,12 @@ public final class PxlCompiler {
         private Node loadNode(String logicalPath, boolean entry, Map<String, String> bindings,
                 Map<String, Json.Value> typedBindings, Map<String, String> sourceKinds)
                 throws PxlFormatException {
+            return loadNode(logicalPath, entry, bindings, typedBindings, sourceKinds, null);
+        }
+
+        private Node loadNode(String logicalPath, boolean entry, Map<String, String> bindings,
+                Map<String, Json.Value> typedBindings, Map<String, String> sourceKinds,
+                String assetName) throws PxlFormatException {
             // asset 名 -> 参数名 -> 来源参数的声明类型；由 substitute 填，供子节点绑定校验。
             Map<String, Map<String, String>> forwarded =
                     new LinkedHashMap<String, Map<String, String>>();
@@ -447,38 +460,41 @@ public final class PxlCompiler {
             }
 
             Json.Value root = Json.parse(raw);
-        if (!root.isObject()) {
-            // 顶层不是对象：此前会在这里 ClassCastException / NPE（发布态复核旧账 D）。
-            throw fail(Codes.PXL001, "顶层必须是 JSON 对象");
-        }
-        Json.Value formatValue = root.members.get("format");
-        if (formatValue == null || !formatValue.isString() || !"PXL".equals(formatValue.text)) {
-            // §11.2：format 先于 version 判定。此前 format 错 + 版本不支持时先报 PXL007，
-            // 而 Python 一直是 PXL001（发布态复核 F06 残余）。
-            throw fail(Codes.PXL001, "format 必须是字符串 PXL");
-        }
+            if (!root.isObject()) {
+                // 顶层不是对象：此前会在这里 ClassCastException / NPE（发布态复核旧账 D）。
+                throw fail(Codes.PXL001, "顶层必须是 JSON 对象");
+            }
+            Json.Value formatValue = root.members.get("format");
+            if (formatValue == null || !formatValue.isString() || !"PXL".equals(formatValue.text)) {
+                // §11.2：format 先于 version 判定。此前 format 错 + 版本不支持时先报 PXL007，
+                // 而 Python 一直是 PXL001（发布态复核 F06 残余）。
+                throw fail(Codes.PXL001, "format 必须是字符串 PXL");
+            }
             int version = versionOf(root);
             Doc doc;
             Map<String, Json.Value> canonical = Collections.<String, Json.Value>emptyMap();
             if (version == 1) {
                 // 阶段 P：声明 → bindings → 替换。替换后的**具体文档**才进入 v0 阶段 3 起的校验。
-                Map<String, Params.Decl> declarations = Params.parse(root);
-        Params.scanReferences(root);
-        Params.validateSymbolDefaults(declarations, root.members.get("assets"),
-                root.members.get("sprites"));
+                // 规范 §11.2 行 3（参引禁令 PXL012）先于行 4（params 成员/名字语法 PXL001）。
+                Params.requireParamsObject(root);
+                Params.validateDefaultTypes(root);
+                Params.scanReferences(root);
+                Map<String, Params.Decl> declarations = Params.lenientDeclarations(root);
+                Params.validateSymbolDefaults(declarations, root.members.get("assets"),
+                        root.members.get("sprites"));
                 canonical = typedBindings != null
-                    ? Params.bindTyped(declarations, typedBindings, sourceKinds)
+                    ? Params.bindTyped(declarations, typedBindings, sourceKinds, assetName)
                     : Params.bind(declarations, bindings);
                 Params.validateSymbolValues(canonical, declarations,
                         root.members.get("assets"), root.members.get("sprites"));
-                // 声明数上限属于文档级数值域（阶段表第 7 行）：要在 encoding（第 5 行）之后、
-                // op 名（第 9 行）之前报。encoding 非法时交给 Validator 报 PXL003；否则这里先报
-                // PXL002，避免被阶段 9 的 PXL004 抢先（发布态复核 F2）。
-                if (validEncoding(root)) {
-                    Params.validateDeclarationCounts(root);
-                }
                 Json.Value concrete = Params.substitute(root, canonical, declarations, forwarded);
-                doc = Validator.validate(raw, concrete, true, logicalPath);
+                // 阶段 P 全部通过后，才做阶段 4 的严格参数声明校验（名字/成员/类型域 PXL001）。
+                Params.parse(root);
+                // 声明数上限属于阶段 6，必须排在阶段 3（结构）与阶段 4（encoding 取值）之后：
+                // 在这里提前判会让「257 个 params + 未定义顶层字段」报 PXL002 而不是 PXL001。
+                // 所以把它交给 Validator 在正确阶段执行，并把**替换前**的 root 传进去——
+                // concrete 里已经没有 params 成员，Validator 数不出来。
+                doc = Validator.validate(raw, concrete, true, logicalPath, root);
             } else {
                 throw fail(Codes.PXL007, "不支持的文档版本 " + version + ": " + logicalPath);
             }
@@ -674,7 +690,8 @@ public final class PxlCompiler {
                         Node child = loadGraph(childPath, false,
                         new java.util.LinkedHashMap<String, String>(),
                         childTypedBindings(decl.params),
-                        forwarded == null ? null : forwarded.get(op.asset));
+                        forwarded == null ? null : forwarded.get(op.asset),
+                        op.asset);
                 node.subtree.addAll(child.subtree);
                 // 键必须是**渲染节点身份**（路径 + 规范化 bindings）：同一文件的 deep/short 两次
                 // 绑定是两个节点，只用路径会让后者覆盖前者（发布态复核 F1）。
@@ -722,10 +739,8 @@ public final class PxlCompiler {
          *   <li><b>有签名但结构非法</b>——v0 §8.5 的任何一条：{@code PXL006}（与 Importer 同一 decoder）。</li>
          * </ul>
          *
-         * <p>预算口径（§10.2 / §10.3）：像素数在**读到 IHDR 时**就计入并即时判断，超限即**不再
-         * 解码**后续 PNG——否则"累计 PNG 解码像素数"只约束了内存里的唯一文件数，不约束解码工作量
-         * （审查 R4-02：32 张 2048² 会全部解完才报错，4096 张先 OOM）。判读仍在相位 B（§11.2
-         * R4），所以「依赖缺失」（PXL009）依旧优先于本预算。
+         * <p>像素数在读到 IHDR 时计入；任一会话预算超限后，后续 PNG 只检查签名，不再解析结构（§11.2）。
+         * 预算错误仍在相位 B（R4）报告，依赖缺失和类型不符（PXL009）依旧优先。
          */
         private Ref loadPng(String childPath) throws PxlFormatException {
             try {
@@ -734,11 +749,14 @@ public final class PxlCompiler {
                     // §11.1：PXL009 含「声明类型与实际资源不符」。链由外层 withChain 补。
                     throw fail(Codes.PXL009, "asset 声明为 png，但实际字节不是 PNG: " + childPath);
                 }
+                if (nodeBudget.exceeded() || fileBudget.exceeded() || byteBudget.exceeded()
+                        || pixelBudget.exceeded() || rasterBudget.exceeded()) {
+                    return new Ref(null, null, 0, 0);
+                }
                 PngReader.Header header = PngReader.readHeader(png);
                 pixelBudget.add((long) header.width * (long) header.height, childPath,
                         chainOf(childPath));
                 if (pixelBudget.exceeded()) {
-                    // 已超预算:后面的 PNG 一律不再解码(仍继续解析,让 R2 的 PXL009/PXL008 优先)。
                     // 光栅化只在相位 B 通过后才发生,所以这里不需要像素;
                     // 万一走到相位 C,attachAssets 会以 IllegalStateException 暴露这条不变量被破坏。
                     return new Ref(null, null, header.width, header.height);

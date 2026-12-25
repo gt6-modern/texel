@@ -1,0 +1,1 @@
+{"format":"PXL","version":1,"width":2,"height":2,"encoding":"char","palette":["FF0000FF"],"assets":{"img":{"kind":"png","path":"bad.png"}},"layers":[{"name":"a","blend":"normal","ops":[{"op":"stamp","asset":"img","x":0,"y":0}]}]}

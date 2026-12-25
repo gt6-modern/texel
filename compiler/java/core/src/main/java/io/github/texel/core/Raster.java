@@ -70,8 +70,11 @@ final class Raster {
             case "stamp":
                 if (op.assetRgba != null) {
                     drawAssetStamp(buffer, width, height, op);
-                } else {
+                } else if (op.sprite != null) {
                     drawStamp(buffer, width, height, doc, op, spriteCache);
+                } else {
+                    throw new IllegalStateException("stamp 引用了未解析的外部资产 \"" + op.asset
+                            + "\"：assetRgba 与 sprite 均为 null");
                 }
                 break;
             default:

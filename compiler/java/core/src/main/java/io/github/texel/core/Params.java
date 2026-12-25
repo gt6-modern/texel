@@ -35,11 +35,22 @@ final class Params {
         final String name;
         final String type;
         final Json.Value fallback;
+        /**
+         * 是否属于**严格必需**参数：只有形状合法的声明（名字匹配 [a-z][a-z0-9_]{0,63}、
+         * 成员是 {"type","default"} 的子集且含 "type"）且没有 default 才是必需。
+         * 畸形声明（非法名字/多余成员）缺绑定时不报 PXL012，留给阶段 4 的严格 {@link Params#parse} 报 PXL001。
+         */
+        final boolean required;
 
         Decl(String name, String type, Json.Value fallback) {
+            this(name, type, fallback, fallback == null);
+        }
+
+        Decl(String name, String type, Json.Value fallback, boolean required) {
             this.name = name;
             this.type = type;
             this.fallback = fallback;
+            this.required = required;
         }
     }
 
@@ -54,7 +65,7 @@ final class Params {
             return declarations;
         }
         if (!params.isObject()) {
-            throw fail(Codes.PXL001, "\"params\" 必须是对象");
+            throw fail(Codes.PXL001, "params 必须是对象");
         }
         // 声明数上限属于 v1 §10.1 的**文档级数值域**（阶段表第 7 行），不能在这里判：
         // 否则与 encoding（第 5 行 PXL003）并存时会抢先报 PXL002（发布态复核 LP1/LA1）。
@@ -93,6 +104,79 @@ final class Params {
     }
 
     /**
+     * 阶段 P 前置条件：写了 {@code params} 却不是对象（null/数组/标量）一律 PXL001，
+     * 必须先于任何参引扫描（规范 §11.2 阶段表）。
+     */
+    static void requireParamsObject(Json.Value root) throws PxlFormatException {
+        Json.Value params = root.members.get("params");
+        if (params != null && !params.isObject()) {
+            throw fail(Codes.PXL001, "params 必须是对象");
+        }
+    }
+
+    /**
+     * 阶段 P1：对每个「声明是对象且 type 是五种已知类型之一」的 params 条目，
+     * 只要有 {@code default}，就先按既有强类型字面量规则校验。必须在阶段 4 的
+     * 参数名/成员集合检查之前扫完全部条目：非法参数名不能抢在后续默认值类型错之前。
+     */
+    static void validateDefaultTypes(Json.Value root) throws PxlFormatException {
+        Json.Value params = root.members.get("params");
+        if (params == null || !params.isObject()) {
+            return;
+        }
+        for (Map.Entry<String, Json.Value> entry : params.members.entrySet()) {
+            Json.Value value = entry.getValue();
+            if (!value.isObject()) {
+                continue;
+            }
+            Json.Value type = value.members.get("type");
+            if (type == null || !type.isString() || !isType(type.text)) {
+                continue;
+            }
+            Json.Value fallback = value.members.get("default");
+            if (fallback != null) {
+                checkKind(entry.getKey(), type.text, fallback);
+            }
+        }
+    }
+
+    /**
+     * 阶段 P 的**宽容声明表**：对象且 type 是五种已知类型之一的条目都收进来，
+     * 包括名字非法的（如 {@code B}）和带多余成员的——这样阶段 P 的默认值、符号、
+     * 绑定与替换检查可以完整跑完，再交给阶段 4 的严格 {@link #parse} 报 PXL001。
+     */
+    static Map<String, Decl> lenientDeclarations(Json.Value root) {
+        Map<String, Decl> declarations = new LinkedHashMap<String, Decl>();
+        Json.Value params = root.members.get("params");
+        if (params == null || !params.isObject()) {
+            return declarations;
+        }
+        for (Map.Entry<String, Json.Value> entry : params.members.entrySet()) {
+            Json.Value value = entry.getValue();
+            if (!value.isObject()) {
+                continue;
+            }
+            Json.Value type = value.members.get("type");
+            if (type == null || !type.isString() || !isType(type.text)) {
+                continue;
+            }
+            Json.Value fallback = value.members.get("default");
+            boolean strictShape = isName(entry.getKey());
+            if (strictShape) {
+                for (String member : value.members.keySet()) {
+                    if (!"type".equals(member) && !"default".equals(member)) {
+                        strictShape = false;
+                        break;
+                    }
+                }
+            }
+            declarations.put(entry.getKey(), new Decl(entry.getKey(), type.text, fallback,
+                    strictShape && fallback == null));
+        }
+        return declarations;
+    }
+
+    /**
      * 校验 bindings 并补默认值，返回**规范 bindings**（按参数名 ASCII 升序的强类型映射）。
      *
      * @param bindings 调用方给的绑定（字符串形式，来自 CLI 或子文档映射）
@@ -111,10 +195,14 @@ final class Params {
             Decl declaration = declarations.get(name);
             String given = bindings.get(name);
             if (given == null) {
-                if (declaration.fallback == null) {
+                if (declaration.fallback != null) {
+                    canonical.put(name, declaration.fallback);
+                    continue;
+                }
+                if (declaration.required) {
                     throw fail(Codes.PXL012, "缺少必需参数: \"" + name + "\"");
                 }
-                canonical.put(name, declaration.fallback);
+                // 形状非法的声明缺值：不插入 canonical，留给阶段 4 的严格校验报 PXL001。
                 continue;
             }
             canonical.put(name, literal(declaration.name, declaration.type, given));
@@ -137,6 +225,16 @@ final class Params {
     static Map<String, Json.Value> bindTyped(Map<String, Decl> declarations,
             Map<String, Json.Value> given, Map<String, String> sourceKinds)
             throws PxlFormatException {
+        return bindTyped(declarations, given, sourceKinds, null);
+    }
+
+    /**
+     * 同上，并带上子文档的 asset 名：缺必需参数时定位到 {@code assets.<asset>.params.<name>}。
+     * 入口绑定（无 asset 上下文）传 {@code null}，沿用带引号的名字形式。
+     */
+    static Map<String, Json.Value> bindTyped(Map<String, Decl> declarations,
+            Map<String, Json.Value> given, Map<String, String> sourceKinds, String assetName)
+            throws PxlFormatException {
         for (String name : given.keySet()) {
             if (!declarations.containsKey(name)) {
                 throw fail(Codes.PXL012, "绑定了未声明的参数");
@@ -149,10 +247,18 @@ final class Params {
             Decl declaration = declarations.get(name);
             Json.Value value = given.get(name);
             if (value == null) {
-                if (declaration.fallback == null) {
-                    throw fail(Codes.PXL012, "缺少必需参数");
+                if (declaration.fallback != null) {
+                    canonical.put(name, declaration.fallback);
+                    continue;
                 }
-                canonical.put(name, declaration.fallback);
+                if (declaration.required) {
+                    if (assetName != null) {
+                        throw fail(Codes.PXL012,
+                                "缺少必需参数: assets." + assetName + ".params." + name);
+                    }
+                    throw fail(Codes.PXL012, "缺少必需参数: \"" + name + "\"");
+                }
+                // 形状非法的声明缺值：不插入 canonical，留给阶段 4 的严格校验报 PXL001。
                 continue;
             }
             checkKind(name, declaration.type, value);
@@ -694,7 +800,7 @@ final class Params {
             throws PxlFormatException {
         if ("color".equals(type)) {
             if (!fallback.isString() || !fallback.text.matches("[0-9A-F]{8}")) {
-                throw fail(Codes.PXL012, "参数 \"" + name + "\" 的默认值必须是八位大写十七进制");
+                throw fail(Codes.PXL012, "参数 \"" + name + "\" 的默认值必须是八位大写十六进制");
             }
         } else if ("integer".equals(type)) {
             if (!fallback.isNumber()) {

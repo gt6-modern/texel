@@ -6,6 +6,26 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 ## [Unreleased]
 
 ### Added
+- `compiler/cpp/`: a third independent implementation — a C++17 compiler, an `extern "C"` ABI
+  (`compiler/cpp/include/texel.h`) and a CLI — written entirely in-tree with no third-party
+  source: the PNG codec (inflate, fixed-Huffman deflate, CRC), the JSON reader and SHA-256 are
+  hand-written. It exists so an Unreal or Unity build machine needs neither a JVM nor a Python
+  interpreter: the CLI serves each engine's pre-build step and the library serves in-process
+  callers through the C ABI. Two gates back it: `compiler/cpp/tools/conformance.py` classifies
+  corpus directories by their artifacts and index `form`. Index rows are reconciled against
+  the directories the walk discovers, so an indexed directory that is missing fails instead of
+  vanishing; present indexed current-suite cases have their declared `form`, `entry.pxl` and
+  `expected` files checked before any dispatch. Compile and negative cases are validated
+  against their declared oracles (the index `expected` column for current-suite cases, the
+  dependency manifest format, and single-line `expected.error` / non-empty
+  `expected.error_detail` where present); PNG-importer negatives run through a synthetic asset
+  document except `neg-png-bad-signature`, which runs against `png_probe` directly; standalone
+  accepted-input decode directories compare `png_probe` against the reference decoder without
+  an `expected.*` file; batch manifests are validated for the four-column schema, `sample:`
+  provenance and agreement with members' `notes.md`; and importer-only directories are skipped
+  explicitly. `compiler/cpp/tools/determinism.py` proves two runs of each compile target (each
+  bindings target with its own bindings) produce byte-identical output. `AGENTS.md` contract 7
+  now covers C++ as well.
 - `expected.error_detail`: an optional negative-case file (Core §13.1, §13.2c; Extension §13.3.4)
   holding one substring per line. When present, a failing implementation must match at least one
   line, so "rejected with the right code for the wrong reason" no longer passes. Applied to the

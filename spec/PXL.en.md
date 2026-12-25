@@ -57,7 +57,7 @@ The canvas is row-major RGBA8. Layers render in listed order. Each layer has a u
 
 The eight operations are `fill`, `rect`, `pixel`, `line`, `grid`, `mirror`, `erase`, and `stamp`. Operations write whole pixels only and never anti-alias. `rect` uses half-open bounds. `line` is the specified inclusive integer Bresenham walk. Drawing is clipped to the canvas; clipping must not overflow. `mirror` reads a snapshot of already rendered content so overlapping source and destination are deterministic. `erase` writes transparent RGBA. `stamp` copies an internal sprite or an Extension asset, with the declared flips and clipping.
 
-Unknown operations are `PXL004`. Invalid tokens or palette slots are `PXL005`. Structural errors are `PXL001`; numeric/resource bounds use `PXL002` or `PXL003` according to the normative phase table.
+Unknown operations are `PXL004`. Invalid tokens or palette slots are `PXL005`. Structural errors are `PXL001`; numeric/resource bounds use `PXL002` or `PXL003` according to the normative phase table. The per-document declaration counts of Extension §10.1 are document-level numeric bounds and are therefore phase 6, after structure (phase 3) and the `encoding` value (phase 4).
 
 ## Core §4 Integer blending and transparency
 
@@ -93,7 +93,7 @@ Portable names use the normative lowercase ASCII grammar and are unique in their
 
 ## Extension §5 External assets
 
-An asset declaration has `kind` (`pxl` or `png`), a logical `path`, and optional `params` only for PXL children. A `stamp` selects exactly one internal sprite or external asset. Only selected assets are resolved. A PXL child is compiled with its mapped typed parameters; a PNG child is decoded under Core §5. Declared kind and actual bytes must agree.
+An asset declaration has `kind` (`pxl` or `png`), a logical `path`, and optional `params` only for PXL children. A `stamp` selects exactly one internal sprite or external asset. Only selected assets are resolved. A PXL child is compiled with its mapped typed parameters; a PNG child is decoded under Core §5. Declared kind and actual bytes must agree. Mapping values that are JSON null, arrays, or objects are structural errors `PXL001`, decided at the structural phase without loading the child; scalars are constants or `$name` references.
 
 ## Extension §6 Parameters and bindings
 
@@ -101,13 +101,15 @@ Parameters have one of the normative types (`color`, `integer`, `boolean`, `spri
 
 Validation order is declaration syntax, reference syntax, binding presence/name/type, default symbol validation, substitution, then validation of the resulting concrete document. Substitution occurs only at the whitelist positions and cannot manufacture object member names or arbitrary JSON.
 
+Only declarations whose shape is valid — the parameter name matches the declared-name grammar, the member set is a subset of {type, default} containing type, and type is one of the five recognized types — participate in the missing-required-binding PXL012 check; a malformed declaration without a default does not itself trigger the missing-required-parameter error and is left to phase-4 structural validation (PXL001), unless another phase-P error occurs earlier, while a structurally valid declaration without a default still requires a binding (PXL012).
+
 ## Extension §7 Logical paths
 
 Logical paths are relative, slash-separated, lowercase portable paths. Empty segments, `.`/`..`, backslashes, absolute paths, drives, UNC forms, NUL, forbidden characters, overlong segments, and root escape are `PXL008`. A child path is resolved relative to the declaring PXL document's logical directory and normalized before resolver access.
 
 ## Extension §8 Asset root and resolver
 
-Compilation receives one entry logical path, one explicit asset resolver/root, and entry bindings. Resolver results distinguish `OK`, `MISSING`, `CASE_MISMATCH`, and `ESCAPE`. Host I/O failures are not language-format errors and are mapped to stable CLI errors. The filesystem resolver must prevent symlink, junction, hardlink, case-folding, and canonical-path escapes without relying on directory traversal order.
+Compilation receives one entry logical path, one explicit asset resolver/root, and entry bindings. Resolver results distinguish `OK`, `MISSING`, `CASE_MISMATCH`, and `ESCAPE`. Host I/O failures are not language-format errors and are mapped to stable CLI errors. The filesystem resolver must prevent symlink, junction, and other reparse-point escapes, and must still spell-check every logical path segment on a case-insensitive filesystem, without relying on directory traversal order. Hardlinks are deliberately outside this rule: they do not create a path divergence, so a containment test cannot see them (see the normative text for the same statement). Case folding is ASCII-only (`A`–`Z` <-> `a`–`z`); logical path segments are ASCII, so a non-ASCII on-disk name such as U+212A KELVIN SIGN is never a folded match and classifies as `MISSING`; locale or Unicode case tables must not be used.
 
 ## Extension §9 Dependency graph and manifest
 

@@ -4,7 +4,7 @@ core 只依赖抽象 resolver,不直接搜索文件系统。resolver 对逻辑�
 OK / MISSING / CASE_MISMATCH / ESCAPE。
 
 * MemoryResolver:conformance 用。以逻辑路径为键存字节,**同时保存每个路径段的原始拼写**;
-  完全一致才 OK,仅大小写折叠后相等即 CASE_MISMATCH。它让大小写规则在平台无关的语料里
+  完全一致才 OK,仅 ASCII 大小写折叠后相等即 CASE_MISMATCH。它让大小写规则在平台无关的语料里
   可判定(§13.3.2),不依赖宿主文件系统是否大小写敏感。
 * FileSystemResolver:CLI 用。逐段枚举真实目录并按 ASCII 精确比较拼写,用路径段关系判断
   是否落在 root 内(不做字符串前缀判断),拒绝经 symlink/junction 逃出 root 的目标。
@@ -19,6 +19,21 @@ CASE_MISMATCH = "CASE_MISMATCH"
 ESCAPE = "ESCAPE"
 
 
+def _ascii_fold(text):
+    """只折叠 ASCII A-Z -> a-z（Extension §8.2）：非 ASCII 字符原样保留。
+
+    逻辑路径段只含 ASCII（Extension §7）；磁盘上非 ASCII 的名字（如 U+212A）
+    与任何 ASCII 段都不构成折叠相等，不得使用 str.lower 等 Unicode 折叠原语。
+    """
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if 65 <= code <= 90:
+            code += 32
+        out.append(chr(code))
+    return "".join(out)
+
+
 class MemoryResolver(object):
     """以逻辑路径为键的内存 resolver。"""
 
@@ -29,7 +44,7 @@ class MemoryResolver(object):
         self.spelling = dict(spelling or {})
         folded = {}
         for key in sorted(self.files):
-            folded.setdefault(key.lower(), []).append(key)
+            folded.setdefault(_ascii_fold(key), []).append(key)
         self._folded = folded
 
     def fetch(self, logical_path):
@@ -38,7 +53,7 @@ class MemoryResolver(object):
             if actual == logical_path:
                 return OK, self.files[actual]
             return CASE_MISMATCH, None
-        if self._folded.get(logical_path.lower()):
+        if self._folded.get(_ascii_fold(logical_path)):
             return CASE_MISMATCH, None
         return MISSING, None
 
@@ -48,6 +63,8 @@ def _escapes(path, root):
     try:
         resolved = path.resolve()
         base = Path(root).resolve()
+    except RecursionError:
+        raise
     except (FileNotFoundError, NotADirectoryError, RuntimeError):
         return False
     # 不能按字符串前缀判：root-sibling 会以 root 的字符串开头（发布态复核 F4）。
@@ -61,57 +78,186 @@ def _file_type(path, follow_symlinks=True):
     """Read type bits without predicates that can suppress host I/O failures."""
     try:
         info = path.stat() if follow_symlinks else path.lstat()
+    except RecursionError:
+        raise
     except (FileNotFoundError, NotADirectoryError, RuntimeError):
         return 0
     # POSIX type bits are also used by Python on Windows; no extra module needed.
     return info.st_mode & 0o170000
 
 
+class _SearchFrame(object):
+    """显式 DFS 栈帧：对应迭代化之前一次 _fetch_from 递归调用。"""
+
+    __slots__ = ("current", "index", "folded", "key", "entered",
+                 "candidates", "pos", "escaped")
+
+    def __init__(self, current, index, folded):
+        self.current = current
+        self.index = index
+        self.folded = folded
+        self.key = None
+        self.entered = False
+        self.candidates = None
+        self.pos = 0
+        self.escaped = False
+
+
 class FileSystemResolver(object):
-    """标准文件系统 resolver(平台测试用,不进语言语料)。
+    r"""标准文件系统 resolver(平台测试用,不进语言语料)。
 
     权限、锁和其它宿主 I/O 故障按 §8.4 原样抛 OSError，由 CLI 分类。
+
+    Windows 上从扩展长度（``\\?\``）绝对路径开始遍历：普通 Win32 路径规范化会把
+    尾随点/空格吃掉，``C.PXL.`` 与 ``C.PXL`` 会被当成同一个名字（round-20 P2）。
+    相对 root（``--asset-root .`` / ``--asset-root root``）同样先解析成**词法**绝对路径
+    （``os.getcwd()`` + ``normpath``，不经过会剥掉尾随点的 ``abspath``/``GetFullPathName``）
+    再扩展到 ``\\?\``，否则普通 Win32 路径会绕开扩展前缀（round-21 P2-1）。
+    ``self.root`` 保持调用方传入的原样；``self._container`` 是实际遍历与包含性
+    判断使用的根（Windows root 存在时为扩展路径，否则退回原路径）。
     """
 
     def __init__(self, root):
         self.root = Path(root)
+        self._container = self.root
+        if os.name == "nt":
+            text = str(self.root)
+            if os.path.isabs(text):
+                absolute = os.path.normpath(text)
+            else:
+                absolute = os.path.normpath(os.path.join(os.getcwd(), text))
+            extended = _extended(absolute)
+            if os.path.isdir(extended):
+                self._container = Path(extended)
 
     def fetch(self, logical_path):
         segments = [part for part in logical_path.split("/") if part]
         if not segments:
             return ESCAPE, None
-        current = self.root
-        for segment in segments:
-            if _file_type(current) != 0o040000:
-                return MISSING, None
-            try:
-                names = sorted(entry.name for entry in current.iterdir())
-            except (FileNotFoundError, NotADirectoryError, RuntimeError):
-                return MISSING, None
-            if segment not in names:
-                folded = segment.lower()
-                for name in names:
-                    if name.lower() == folded:
-                        return CASE_MISMATCH, None
-                return MISSING, None
-            current = current / segment
-            # 越界必须在枚举下一段之前判掉（A2）：否则外部目录项的存在性会泄露成 PXL009。
-            if _escapes(current, self.root):
-                return ESCAPE, None
+        return self._fetch_from(self._container, segments, 0, False, {})
+
+    @staticmethod
+    def _directory_identity(path):
+        """目录身份（(st_dev, st_ino)）；不可得或退化值时返回 None，此时不记忆。"""
         try:
-            real_root = self.root.resolve(strict=True)
-            real_target = current.resolve(strict=True)
+            info = os.stat(str(path))
+        except RecursionError:
+            raise
         except (FileNotFoundError, NotADirectoryError, RuntimeError):
-            # 悬垂链接：目标不存在。若它**指向 root 之外**，判 ESCAPE —— 否则错误码取决于
-            # 「root 外那个文件恰好存不存在」，而且会与 Java 分叉（发布态复核 F-R7-03）。
+            return None
+        if info.st_ino == 0:
+            return None
+        return (info.st_dev, info.st_ino)
+
+    def _fetch_from(self, current, segments, index, folded_any, memo):
+        """带记忆的入口：把失败（MISSING / ESCAPE）的子树搜索按「目录身份 + 剩余路径起点」
+        记下，同一目录经不同大小写别名再次到达时直接复用，避免歧义分支沿别名指数级重复
+        搜索（契约 2）。成功分支直接返回，不缓存；包含/逃逸检查每次进入前照常执行。
+
+        歧义段（精确项 + 折叠兄弟项）用显式栈做深度优先搜索，不再消耗 Python 调用栈：
+        每段两个候选的 600 段合法路径不会耗尽递归预算（P3-13）。每个栈帧对应旧实现的
+        一次递归调用：栈顶帧沿无歧义段前进，遇到歧义段把候选逐个压栈；子帧返回
+        MISSING/ESCAPE 时退回父帧试下一个候选，返回 OK/CASE_MISMATCH 时直接结束
+        整次搜索——与递归版的短路顺序逐条一致。
+        """
+        stack = [_SearchFrame(current, index, folded_any)]
+        while stack:
+            frame = stack[-1]
+            result = None
+            if not frame.entered:
+                frame.entered = True
+                if frame.index < len(segments):
+                    identity = self._directory_identity(frame.current)
+                    if identity is not None:
+                        frame.key = (identity, frame.index)
+                        if frame.key in memo:
+                            result = memo[frame.key]
+            if result is None and frame.candidates is not None:
+                # 歧义段：按候选顺序逐支深度优先（精确项在前，折叠兄弟项按名字排序在后）。
+                if frame.pos < len(frame.candidates):
+                    name, needs_fold = frame.candidates[frame.pos]
+                    frame.pos += 1
+                    nxt = frame.current / name
+                    if _escapes(nxt, self._container):
+                        frame.escaped = True
+                        continue
+                    stack.append(_SearchFrame(
+                        nxt, frame.index + 1, frame.folded or needs_fold))
+                    continue
+                result = (ESCAPE, None) if frame.escaped else (MISSING, None)
+            if result is None:
+                # 无歧义段沿唯一候选一路前进；遇到歧义段收集候选后回到上面的分支循环。
+                while frame.index < len(segments):
+                    segment = segments[frame.index]
+                    if _file_type(frame.current) != 0o040000:
+                        result = (MISSING, None)
+                        break
+                    try:
+                        names = sorted(entry.name for entry in frame.current.iterdir())
+                    except RecursionError:
+                        raise
+                    except (FileNotFoundError, NotADirectoryError, RuntimeError):
+                        result = (MISSING, None)
+                        break
+                    # 精确项（若有）排第一：整条路径逐字节一致优先于任何折叠分支。精确分支在后续段
+                    # 走不通或终点不是常规文件时，仍要按排序顺序试本段的折叠兄弟项——否则区分大小写
+                    # 的文件系统上存在一个无关的空目录项（root/parts/ 与 root/Parts/blade.pxl 并存）
+                    # 就会把 CASE_MISMATCH 变成 MISSING（与 C++ resolver.cpp 的候选列表一致）。
+                    folded_segment = _ascii_fold(segment)
+                    candidates = []
+                    if segment in names:
+                        candidates.append((segment, False))
+                    candidates.extend(
+                        (name, True) for name in names
+                        if name != segment and _ascii_fold(name) == folded_segment)
+                    if not candidates:
+                        result = (MISSING, None)
+                        break
+                    if len(candidates) == 1:
+                        nxt = frame.current / candidates[0][0]
+                        if _escapes(nxt, self._container):
+                            result = (ESCAPE, None)
+                            break
+                        frame.current = nxt
+                        frame.folded = frame.folded or candidates[0][1]
+                        frame.index += 1
+                        continue
+                    frame.candidates = candidates
+                    frame.pos = 0
+                    frame.escaped = False
+                    break
+                if result is None and frame.candidates is None:
+                    result = self._fetch_terminal(frame.current, frame.folded)
+                if result is None:
+                    continue
+            # 帧结束：失败记入 memo（成功不缓存）；成功或栈空立即返回，
+            # 失败退回父帧（仍在分支循环里）继续下一个候选。
+            stack.pop()
+            if frame.key is not None and result[0] in (MISSING, ESCAPE):
+                memo[frame.key] = result
+            if result[0] in (OK, CASE_MISMATCH) or not stack:
+                return result
+            if result[0] == ESCAPE:
+                stack[-1].escaped = True
+        return MISSING, None
+
+    def _fetch_terminal(self, current, folded):
+        """终点（段已走完）：校验落点在 root 内且是常规文件，再按折叠标志给结果。"""
+        try:
+            real_root = self._container.resolve(strict=True)
+            real_target = current.resolve(strict=True)
+        except RecursionError:
+            raise
+        except (FileNotFoundError, NotADirectoryError, RuntimeError):
             try:
                 if _file_type(current, follow_symlinks=False) == 0o120000:
-                    # Path.readlink() 是 3.9+；3.8 上会抛 AttributeError（发布态复核 P2）。
                     link = Path(os.readlink(str(current)))
                     resolved = link if link.is_absolute() else (current.parent / link)
-                    root_now = self.root.resolve(strict=False)
+                    root_now = self._container.resolve(strict=False)
                     if not _is_inside(resolved.resolve(strict=False), root_now):
                         return ESCAPE, None
+            except RecursionError:
+                raise
             except (FileNotFoundError, NotADirectoryError, RuntimeError):
                 pass
             return MISSING, None
@@ -119,13 +265,42 @@ class FileSystemResolver(object):
             return ESCAPE, None
         if _file_type(real_target) != 0o100000:
             return MISSING, None
+        if folded:
+            return CASE_MISMATCH, None
         try:
             return OK, real_target.read_bytes()
+        except RecursionError:
+            raise
         except (FileNotFoundError, NotADirectoryError, RuntimeError):
             return MISSING, None
 
 #: Windows 扩展路径前缀：两个反斜杠 + 问号 + 反斜杠。
 EXTENDED_PREFIX = chr(92) * 2 + chr(63) + chr(92)
+
+
+def _extended(path):
+    """Windows 扩展长度路径：保留尾随点/空格，不做 Win32 名字规范化。
+
+    绝对路径只做词法 ``normpath``：``os.path.abspath`` 走 Win32 ``GetFullPathNameW``，
+    会把末段的尾随点/空格剥掉（``root.`` -> ``root``），root 自身含尾随点时同样会读到
+    错误的目录项。
+    """
+    text = str(path)
+    if text.startswith(EXTENDED_PREFIX):
+        return text
+    drive, _ = os.path.splitdrive(text)
+    if os.path.isabs(text) and (drive or text.startswith(chr(92) * 2)):
+        absolute = os.path.normpath(text)
+    else:
+        # 相对路径与「只有根分隔符」的盘符相对路径（``\foo``）都拼上 cwd 再词法规范化。
+        absolute = os.path.normpath(os.path.join(os.getcwd(), text))
+    if absolute.startswith(EXTENDED_PREFIX):
+        return absolute
+    if absolute.startswith(chr(92) * 2):
+        # UNC 路径必须写成 \\?\UNC\server\share\... 而不是 \\?\\\server\...
+        return EXTENDED_PREFIX + "UNC" + chr(92) + absolute[2:]
+    return EXTENDED_PREFIX + absolute
+
 
 def _plain(path):
     """把路径规范化成可比较的字符串。
@@ -133,11 +308,17 @@ def _plain(path):
     Windows 上 resolve() 会给出带扩展前缀的形式（两个反斜杠 + 问号 + 反斜杠），
     普通路径则不带；两者直接 relative_to 会抛 ValueError，于是 root 内的路径被误判
     成 ESCAPE（发布态复核 P2：Windows 3.12/3.14 复现）。这里去掉 4 字符前缀并做
-    大小写归一。
+    大小写归一。扩展路径本身已经是绝对且规范化的，不能再交给 ntpath.abspath：
+    它会剥掉末段的尾随点/空格（``C.PXL.`` -> ``C.PXL``），碰巧会把不同目录项
+    混成同一个字符串，破坏 root 含尾随点时的包含性比较。
     """
-    text = os.path.abspath(str(path))
-    if text.startswith(EXTENDED_PREFIX):
+    text = str(path)
+    if text.startswith(EXTENDED_PREFIX + "UNC" + chr(92)):
+        text = chr(92) * 2 + text[8:]
+    elif text.startswith(EXTENDED_PREFIX):
         text = text[4:]
+    else:
+        text = os.path.abspath(text)
     return os.path.normcase(text)
 
 def _is_inside(target, root):

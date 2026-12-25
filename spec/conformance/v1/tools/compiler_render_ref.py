@@ -8,6 +8,7 @@ budgets here. It never imports compiler production code.
 Use ``--selftest`` for version/error dispatch checks, or pass an entry document.
 """
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -56,9 +57,8 @@ def _generic_object_check(data):
 def _read_format(document):
     """阶段 D 后半:读出 format。
 
-    **只读出、不判值。** 'format' 的取值校验属阶段表第 4 行(= base stage 3),
-    而分派发生在它之前的阶段 D;在这里顺手判值会让“format 错 + version 不支持”的文档
-    的报错码取决于实现把检查写在哪一步。返回值目前只用于调试输出。
+    只读出、不判值;取值校验由 dispatch 在版本分派之前完成(与三套生产编译器一致:
+    format 非字符串 PXL 一律先报 PXL001,即使 version 本身不受支持)。
     """
     value = document.get("format")
     return value if isinstance(value, str) else None
@@ -92,7 +92,8 @@ def dispatch(data):
     本函数是 v1 oracle 唯一“新的判定逻辑”,也是**骨架的唯一实质内容**。
     """
     document = _generic_object_check(data)
-    _read_format(document)
+    if _read_format(document) != "PXL":
+        _fail("PXL001", "format 必须是字符串 PXL")
     return _read_version(document), document
 
 
@@ -101,7 +102,8 @@ def dispatch(data):
 # --------------------------------------------------------------------------
 
 #: 当前这次渲染的 resolver 与基准目录(单线程 oracle,调用 render_entry 时设置)。
-_CURRENT = {"resolver": None, "base": None, "bindings": None}
+_CURRENT = {"resolver": None, "base": None, "bindings": None, "raster": 0,
+            "nodes": set()}
 
 
 def _render_version_1(data, document):
@@ -163,10 +165,20 @@ class _DirResolver(object):
 
     def __init__(self, base_dir):
         self.base = Path(base_dir)
+        self.spelling = {}
+        spelling_path = self.base / "spelling.tsv"
+        if spelling_path.is_file():
+            for line in spelling_path.read_text(encoding="utf-8").splitlines():
+                if line and "\t" in line:
+                    logical_name, actual_name = line.split("\t", 1)
+                    self.spelling[logical_name] = actual_name
 
     def read(self, logical):
-        target = self.base.joinpath(*logical.split("/"))
+        actual = self.spelling.get(logical, logical)
+        target = self.base.joinpath(*actual.split("/"))
         if target.is_file():
+            if actual != logical:
+                _fail("PXL008", "依赖的实际拼写与逻辑路径不符: %s" % logical)
             return target.read_bytes()
         parent = target.parent
         if parent.is_dir():
@@ -177,31 +189,68 @@ class _DirResolver(object):
 
 
 _TYPE_NAMES = ("color", "integer", "boolean", "asset", "sprite")
+_TOP_LEVEL_MEMBERS = ("format", "version", "width", "height", "encoding",
+                      "palette", "layers", "sprites", "assets", "params")
+_LAYER_MEMBERS = ("name", "blend", "ops")
+_BLEND_NAMES = ("normal", "multiply", "mask")
+_OP_NAMES = ("fill", "rect", "pixel", "line", "grid", "mirror", "erase", "stamp")
+_OP_INT_FIELDS = {
+    "fill": ("slot",),
+    "rect": ("x", "y", "w", "h", "slot"),
+    "pixel": ("x", "y", "slot"),
+    "line": ("x0", "y0", "x1", "y1", "slot"),
+    "grid": ("x", "y"),
+    "erase": ("x", "y", "w", "h"),
+    "stamp": ("x", "y"),
+}
+_OP_REQUIRED = {
+    "fill": ("op", "slot"),
+    "rect": ("op", "x", "y", "w", "h", "slot"),
+    "pixel": ("op", "x", "y", "slot"),
+    "line": ("op", "x0", "y0", "x1", "y1", "slot"),
+    "grid": ("op", "x", "y", "grid"),
+    "erase": ("op", "x", "y", "w", "h"),
+    "stamp": ("op", "x", "y"),
+}
+_OP_OPTIONAL = {
+    "fill": (), "rect": (), "pixel": (), "line": (), "grid": (), "erase": (),
+    "stamp": ("flipX", "flipY", "sprite", "asset"),
+}
+_MIRROR_FROM = ("x", "y", "w", "h")
+_MIRROR_TO = ("x", "y")
+_CHAR_TOKENS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy"
+_HEX_DIGITS = "0123456789ABCDEF"
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
-def _params_parse(document):
-    params = document.get("params")
-    if params is None:
-        return {}
-    if not isinstance(params, dict):
-        _fail("PXL001", "params 必须是对象")
-    if len(params) > 256:
-        _fail("PXL002", "params 声明数 %d 超过上限 256" % len(params))
-    out = {}
-    for name, decl in params.items():
-        if not _is_name(name):
-            _fail("PXL001", "参数名不匹配 [a-z][a-z0-9_]{0,63}: %r" % name)
-        if not isinstance(decl, dict):
-            _fail("PXL001", "参数 %r 的声明必须是对象" % name)
-        for member in decl:
-            if member not in ("type", "default"):
-                _fail("PXL001", "参数 %r 出现未定义字段: %r" % (name, member))
-        if "type" not in decl:
-            _fail("PXL001", "参数 %r 缺少 type" % name)
-        if decl["type"] not in _TYPE_NAMES:
-            _fail("PXL001", "参数 %r 的 type 取值非法: %r" % (name, decl["type"]))
-        out[name] = decl
-    return out
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _canonical_text(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    return value
+
+
+def _identity_key(bound):
+    """规范 bindings 的稳定表示(渲染节点身份,§9.2)。"""
+    parts = []
+    for name in sorted(bound):
+        parts.append(name + "=" + _canonical_text(bound[name]))
+    return ";".join(parts)
+
+
+class _Forwarded(object):
+    """父文档参引转发进子文档参数映射时保留来源声明类型(§6.3 转发类型一致)。"""
+
+    __slots__ = ("value", "type_name")
+
+    def __init__(self, value, type_name):
+        self.value = value
+        self.type_name = type_name
 
 
 def _is_name(text):
@@ -212,139 +261,589 @@ def _is_name(text):
     return all(("a" <= ch <= "z") or ("0" <= ch <= "9") or ch == "_" for ch in text[1:])
 
 
-def _params_bind(declarations, bindings):
-    for name in bindings:
-        if name not in declarations:
-            _fail("PXL012", "绑定了未声明的参数: %r" % name)
-    values = {}
-    for name in sorted(declarations):
-        decl = declarations[name]
-        if name not in bindings:
-            if "default" not in decl:
-                _fail("PXL012", "缺少必需参数: %r" % name)
-            values[name] = decl["default"]
+def _is_symbol_name(text):
+    if not isinstance(text, str) or not text:
+        return False
+    if not ("a" <= text[0] <= "z"):
+        return False
+    return all(("a" <= ch <= "z") or ("0" <= ch <= "9") or ch in "_-" for ch in text[1:])
+
+
+def _declared_names(document):
+    if "params" not in document:
+        return {}
+    params = document["params"]
+    # 顶层 params 存在时必须先是对象:先于任何参引扫描/替换报 PXL001(显式 null 不是缺字段)。
+    if not isinstance(params, dict):
+        _fail("PXL001", "params 必须是对象(显式 null 不是缺字段)")
+    return params
+
+
+def _declared_types(params):
+    out = {}
+    for name, decl in params.items():
+        if isinstance(decl, dict) and decl.get("type") in _TYPE_NAMES:
+            out[name] = decl["type"]
+    return out
+
+
+def _check_default(name, type_name, value, document):
+    if type_name == "color":
+        if not isinstance(value, str) or not re.match(r"^[0-9A-F]{8}$", value):
+            _fail("PXL012", "参数 %r 的默认颜色必须是八位大写 RGBA 十六进制" % (name,))
+        return
+    if type_name == "integer":
+        if not _is_int(value):
+            _fail("PXL012", "参数 %r 的默认值不是整数" % (name,))
+        return
+    if type_name == "boolean":
+        if not isinstance(value, bool):
+            _fail("PXL012", "参数 %r 的默认值不是布尔" % (name,))
+        return
+    table = document.get("assets") if type_name == "asset" else document.get("sprites")
+    # 生产实现(三套编译器)在阶段 P 只查「是不是本文档已声明的名字」,不套参数名规则:
+    # sprite 名允许连字符;声明名本身的语法由阶段 4 结构检查按各自语法判(PXL001)。
+    if not isinstance(value, str) or not isinstance(table, dict) or value not in table:
+        _fail("PXL012", "参数 %r 的默认 %s 名字未在本文件声明: %r"
+              % (name, type_name, value))
+
+
+def _check_no_reference(value, where):
+    if isinstance(value, str):
+        if value.startswith("$"):
+            _fail("PXL012", "参引出现在白名单之外的字段: %r" % (where,))
+        return
+    if isinstance(value, list):
+        for item in value:
+            _check_no_reference(item, where)
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            _check_no_reference(item, where)
+
+
+def _sub_ref(values, params, declared_types, value, expected_type, where):
+    if isinstance(value, str):
+        if not value.startswith("$"):
+            return value
+        name = value[1:]
+        if not _is_name(name):
+            _fail("PXL012", "参引语法非法: %r(%s)" % (value, where))
+        if name not in params:
+            _fail("PXL012", "引用了未声明的参数: %r" % (name,))
+        if name not in values:
+            # 形状非法的声明(多余成员/非法 type)在阶段 P 被跳过;仍显式参引它时
+            # 没有可替换的值,与三套生产编译器同为 PXL012。
+            _fail("PXL012", "引用了未声明的参数: %r" % (name,))
+        if declared_types[name] != expected_type:
+            _fail("PXL012", "参数 %r 的类型与该位置不符(需要 %s): %s"
+                  % (name, expected_type, where))
+        return values[name]
+    if isinstance(value, (list, dict)):
+        _check_no_reference(value, where)
+    return value
+
+
+def _json_kind(value):
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, str):
+        return "string"
+    return "number"
+
+
+def _sub_forward(values, params, declared_types, value, where):
+    if isinstance(value, str):
+        if not value.startswith("$"):
+            return _Forwarded(value, "string")
+        name = value[1:]
+        if not _is_name(name):
+            _fail("PXL012", "参引语法非法: %r(%s)" % (value, where))
+        if name not in params:
+            _fail("PXL012", "引用了未声明的参数: %r" % (name,))
+        if name not in values:
+            _fail("PXL012", "引用了未声明的参数: %r" % (name,))
+        return _Forwarded(values[name], declared_types[name])
+    if isinstance(value, (list, dict)):
+        _check_no_reference(value, where)
+        return value
+    return _Forwarded(value, _json_kind(value))
+
+
+def _sub_assets(values, params, declared_types, assets):
+    out = {}
+    for name, decl in assets.items():
+        if not isinstance(decl, dict):
+            _check_no_reference(decl, name)
+            out[name] = decl
             continue
-        raw_value = bindings[name]
-        # bindings.json 里的值可能是 JSON 数字/布尔;统一成规范字面量再按类型解析。
-        if isinstance(raw_value, bool):
-            raw_value = "true" if raw_value else "false"
-        elif isinstance(raw_value, int):
-            raw_value = str(raw_value)
-        values[name] = _literal(name, decl["type"], raw_value)
-    return values
+        new_decl = {}
+        for member, member_value in decl.items():
+            if member == "params" and isinstance(member_value, dict):
+                new_params = {}
+                for key, item in member_value.items():
+                    new_params[key] = _sub_forward(
+                        values, params, declared_types, item,
+                        "assets.%s.params.%s" % (name, key))
+                new_decl[member] = new_params
+            else:
+                _check_no_reference(member_value, "assets.%s.%s" % (name, member))
+                new_decl[member] = member_value
+        out[name] = new_decl
+    return out
 
 
-def _literal(name, type_name, text):
-    import re
+def _sub_op(values, params, declared_types, op):
+    if not isinstance(op, dict):
+        _check_no_reference(op, "op")
+        return op
+    kind = op.get("op")
+    if not isinstance(kind, str):
+        kind = None
+    integers = _OP_INT_FIELDS.get(kind, ())
+    out = {}
+    for member, member_value in op.items():
+        where = "%s.%s" % (kind, member)
+        if member == "op":
+            _check_no_reference(member_value, where)
+            out[member] = member_value
+        elif member in integers:
+            out[member] = _sub_ref(values, params, declared_types, member_value,
+                                   "integer", where)
+        elif kind == "stamp" and member in ("flipX", "flipY"):
+            out[member] = _sub_ref(values, params, declared_types, member_value,
+                                   "boolean", where)
+        elif kind == "stamp" and member == "asset":
+            out[member] = _sub_ref(values, params, declared_types, member_value,
+                                   "asset", where)
+        elif kind == "stamp" and member == "sprite":
+            out[member] = _sub_ref(values, params, declared_types, member_value,
+                                   "sprite", where)
+        elif (kind == "mirror" and member in ("from", "to")
+              and isinstance(member_value, dict)):
+            allowed = _MIRROR_FROM if member == "from" else _MIRROR_TO
+            point = {}
+            for point_member, point_value in member_value.items():
+                point_where = "mirror.%s.%s" % (member, point_member)
+                if point_member in allowed:
+                    point[point_member] = _sub_ref(
+                        values, params, declared_types, point_value,
+                        "integer", point_where)
+                else:
+                    _check_no_reference(point_value, point_where)
+                    point[point_member] = point_value
+            out[member] = point
+        else:
+            _check_no_reference(member_value, where)
+            out[member] = member_value
+    return out
+
+
+def _sub_layer(values, params, declared_types, layer):
+    if not isinstance(layer, dict):
+        _check_no_reference(layer, "layer")
+        return layer
+    out = {}
+    for member, member_value in layer.items():
+        if member == "ops" and isinstance(member_value, list):
+            out[member] = [_sub_op(values, params, declared_types, op)
+                           for op in member_value]
+        else:
+            _check_no_reference(member_value, "layer.%s" % (member,))
+            out[member] = member_value
+    return out
+
+
+def _params_and_substitute(document, bindings):
+    """阶段 P(§11.2 第 3 行):默认值、bindings、参引语法/白名单/类型,并完成替换。"""
+    params = _declared_names(document)
+    declared_types = _declared_types(params)
+    values = {}
+    for name in bindings:
+        if name not in params:
+            _fail("PXL012", "绑定了未声明的参数: %r" % (name,))
+    for name in sorted(params):
+        decl = params[name]
+        if not isinstance(decl, dict) or decl.get("type") not in _TYPE_NAMES:
+            continue  # 声明语法错 -> 阶段 4 PXL001
+        type_name = decl["type"]
+        # 只有名字合法、成员集合恰好是 {type, default?} 的声明才在阶段 P 按必需参数处理;
+        # 形状非法的条目(非法名字/多余成员)留给阶段 4 的 PXL001。
+        strict_shape = _is_name(name) and all(
+            member in ("type", "default") for member in decl)
+        if "default" in decl:
+            _check_default(name, type_name, decl["default"], document)
+            values[name] = decl["default"]
+        if name in bindings:
+            raw_value = bindings[name]
+            if isinstance(raw_value, _Forwarded):
+                kind = raw_value.type_name
+                if kind != type_name and not (kind == "string" and type_name in
+                                              ("color", "asset", "sprite")):
+                    _fail("PXL012", "参数 %r 的转发值类型 %s 与声明类型 %s 不符"
+                          % (name, kind, type_name))
+                raw_value = raw_value.value
+            if isinstance(raw_value, bool):
+                if type_name != "boolean":
+                    _fail("PXL012", "参数 %r 的绑定值类型不是 %s" % (name, type_name))
+                raw = "true" if raw_value else "false"
+            elif isinstance(raw_value, int):
+                if type_name != "integer":
+                    _fail("PXL012", "参数 %r 的绑定值类型不是 %s" % (name, type_name))
+                raw = str(raw_value)
+            elif isinstance(raw_value, str):
+                raw = raw_value
+            else:
+                _fail("PXL012", "参数 %r 的绑定值类型非法" % (name,))
+            values[name] = _literal(name, type_name, raw, document)
+        elif "default" not in decl:
+            if not strict_shape:
+                continue  # 形状非法且无 default -> 阶段 4 PXL001
+            _fail("PXL012", "缺少必需参数: %r" % name)
+    out = {}
+    for name, value in document.items():
+        if name == "params":
+            # 参引白名单不覆盖参数声明:default 与未知成员里的 '$' 字符串一律阶段 P 报 PXL012。
+            _check_no_reference(value, "params")
+            out[name] = value
+        elif name == "palette" and isinstance(value, list):
+            out[name] = [_sub_ref(values, params, declared_types, item,
+                                  "color", "palette[%d]" % index)
+                         for index, item in enumerate(value)]
+        elif name == "layers" and isinstance(value, list):
+            out[name] = [_sub_layer(values, params, declared_types, layer)
+                         for layer in value]
+        elif name == "assets" and isinstance(value, dict):
+            out[name] = _sub_assets(values, params, declared_types, value)
+        else:
+            _check_no_reference(value, name)
+            out[name] = value
+    return out, values
+
+
+def _literal(name, type_name, text, document):
     if type_name == "color":
         if not re.match(r"^[0-9A-F]{8}$", text):
             _fail("PXL012", "参数 %r 的颜色必须是八位大写 RGBA 十六进制: %s" % (name, text))
         return text
     if type_name == "integer":
-        if not re.match(r"^-?(0|[1-9][0-9]{0,15})$", text):
+        if not re.match(r"^-?(0|[1-9][0-9]*)$", text):
             _fail("PXL012", "参数 %r 的整数形式非法: %s" % (name, text))
         return int(text)
     if type_name == "boolean":
         if text not in ("true", "false"):
             _fail("PXL012", "参数 %r 的布尔值只能是 true/false: %s" % (name, text))
         return text == "true"
-    if not _is_name(text):
-        _fail("PXL012", "参数 %r 的 %s 值不是合法名字: %s" % (name, type_name, text))
+    # asset / sprite 的绑定值只查「是不是本文档已声明的名字」:生产实现不套参数名规则,
+    # sprite 名允许连字符;声明名本身的语法由阶段 4 的结构检查判(PXL001)。
+    table = document.get("assets" if type_name == "asset" else "sprites")
+    if not isinstance(table, dict) or text not in table:
+        _fail("PXL012", "参数 %r 引用了未声明的 %s: %s" % (name, type_name, text))
     return text
 
 
-def _is_reference(value):
-    return isinstance(value, str) and len(value) > 1 and value[0] == "$" and _is_name(value[1:])
+def _row_array_shape(value, where):
+    if not isinstance(value, list) or not value:
+        _fail("PXL001", "%s 行数组必须非空" % (where,))
+    length = None
+    for row in value:
+        if not isinstance(row, str) or not row:
+            _fail("PXL001", "%s 的每一行必须是非空字符串" % (where,))
+        if length is None:
+            length = len(row)
+        elif len(row) != length:
+            _fail("PXL001", "%s 的各行长度必须相等" % (where,))
 
 
-def _require(values, reference, type_name, where):
-    name = reference[1:]
-    if name not in values:
-        _fail("PXL012", "引用了未声明的参数: %r" % name)
-    bound = values[name]
-    if type_name == "boolean":
-        ok = isinstance(bound, bool)
-    elif type_name == "integer":
-        ok = isinstance(bound, int) and not isinstance(bound, bool)
+def _is_number(value):
+    return base._is_number(value)
+
+
+def _validate_structure(document):
+    """阶段 4(core 阶段 3):成员集合、类型类别、format/version、params 名字/成员/type 域。"""
+    for member in document:
+        if member not in _TOP_LEVEL_MEMBERS:
+            _fail("PXL001", "未定义的顶层成员: %r" % (member,))
+    if document.get("format") != "PXL":
+        _fail("PXL001", "format 必须等于 PXL")
+    if document.get("version") != 1:
+        _fail("PXL001", "version 必须等于 1")
+    for side in ("width", "height"):
+        if not _is_number(document.get(side)):
+            _fail("PXL001", "%s 的类型必须是数字" % (side,))
+    if not isinstance(document.get("encoding"), str):
+        _fail("PXL001", "encoding 必须是字符串")
+    layers = document.get("layers")
+    if not isinstance(layers, list) or not layers:
+        _fail("PXL001", "layers 必须是非空数组")
+    if "palette" in document:
+        palette = document["palette"]
+        if not isinstance(palette, list):
+            _fail("PXL001", "palette 必须是数组")
+        for item in palette:
+            if not isinstance(item, str):
+                _fail("PXL001", "palette 项必须是字符串")
+    if "params" in document:
+        params = document["params"]
+        if not isinstance(params, dict):
+            _fail("PXL001", "params 必须是对象(显式 null 不是缺字段)")
+        for name, decl in params.items():
+            if not _is_name(name):
+                _fail("PXL001", "参数名不匹配 [a-z][a-z0-9_]{0,63}: %r" % (name,))
+            if not isinstance(decl, dict):
+                _fail("PXL001", "参数 %r 的声明必须是对象" % (name,))
+            for member in decl:
+                if member not in ("type", "default"):
+                    _fail("PXL001", "参数 %r 出现未定义字段: %r" % (name, member))
+            if "type" not in decl or decl["type"] not in _TYPE_NAMES:
+                _fail("PXL001", "参数 %r 的 type 取值非法或缺失" % (name,))
+    if "assets" in document:
+        assets = document["assets"]
+        if not isinstance(assets, dict):
+            _fail("PXL001", "assets 必须是对象(显式 null 不是缺字段)")
+        for name, decl in assets.items():
+            if not _is_name(name):
+                _fail("PXL001", "asset 名不匹配 [a-z][a-z0-9_]{0,63}: %r" % (name,))
+            if not isinstance(decl, dict):
+                _fail("PXL001", "asset %r 的声明必须是对象" % (name,))
+            for member in decl:
+                if member not in ("kind", "path", "params"):
+                    _fail("PXL001", "asset %r 出现未定义字段: %r" % (name, member))
+            if decl.get("kind") not in ("pxl", "png"):
+                _fail("PXL001", "asset %r 的 kind 缺失或非法: %r"
+                      % (name, decl.get("kind")))
+            if not isinstance(decl.get("path"), str):
+                _fail("PXL001", "asset %r 缺少字符串 path" % (name,))
+            if "params" in decl:
+                if decl["kind"] == "png":
+                    _fail("PXL001", "kind: png 的 asset 不得出现 params")
+                if not isinstance(decl["params"], dict):
+                    _fail("PXL001", "asset %r 的 params 必须是对象" % (name,))
+                for key, value in decl["params"].items():
+                    if value is None or isinstance(value, (list, dict)):
+                        _fail("PXL001", "asset %r 的参数 %r 映射值必须是标量"
+                              % (name, key))
+    if "sprites" in document:
+        sprites = document["sprites"]
+        if not isinstance(sprites, dict):
+            _fail("PXL001", "sprites 必须是对象")
+        for name, rows in sprites.items():
+            if not _is_symbol_name(name):
+                _fail("PXL001", "sprite 名非法: %r" % (name,))
+            _row_array_shape(rows, "sprites.%s" % (name,))
+    seen_names = set()
+    for layer in layers:
+        if not isinstance(layer, dict):
+            _fail("PXL001", "图层必须是对象")
+        for member in layer:
+            if member not in _LAYER_MEMBERS:
+                _fail("PXL001", "图层出现未定义字段: %r" % (member,))
+        name = layer.get("name")
+        if not _is_symbol_name(name):
+            _fail("PXL001", "图层 name 缺失或非法: %r" % (name,))
+        if name in seen_names:
+            _fail("PXL001", "图层名重复: %r" % (name,))
+        seen_names.add(name)
+        if layer.get("blend") not in _BLEND_NAMES:
+            _fail("PXL001", "blend 缺失或非法: %r" % (layer.get("blend"),))
+        ops = layer.get("ops")
+        if not isinstance(ops, list):
+            _fail("PXL001", "layers[].ops 必须是数组")
+        for op in ops:
+            if not isinstance(op, dict):
+                _fail("PXL001", "op 必须是对象")
+            kind = op.get("op")
+            if not isinstance(kind, str):
+                _fail("PXL001", "op 缺失或不是字符串: %r" % (kind,))
+            if kind not in _OP_NAMES:
+                continue  # 未知 op 的专属检查留到阶段 9 PXL004
+            keys = set(op.keys())
+            if kind == "stamp":
+                has_sprite = "sprite" in keys
+                has_asset = "asset" in keys
+                if has_sprite == has_asset:
+                    _fail("PXL001", "stamp 必须恰好出现 sprite/asset 之一")
+            if kind == "mirror":
+                required = set(("op", "from", "to"))
+                allowed = required | set(("flipX", "flipY"))
+                if not required <= keys or not keys <= allowed:
+                    _fail("PXL001", "mirror 的成员集合不符合参数集合")
+                for point_name, point_keys in (("from", _MIRROR_FROM), ("to", _MIRROR_TO)):
+                    point = op[point_name]
+                    if not isinstance(point, dict) or set(point.keys()) != set(point_keys):
+                        _fail("PXL001", "mirror.%s 的成员集合不符合定义" % (point_name,))
+                    for point_member in point_keys:
+                        if not _is_number(point[point_member]):
+                            _fail("PXL001", "mirror.%s.%s 的类型必须是数字"
+                                  % (point_name, point_member))
+                for flip in ("flipX", "flipY"):
+                    if flip in op and not isinstance(op[flip], bool):
+                        _fail("PXL001", "mirror.%s 必须是布尔" % (flip,))
+                continue
+            required = set(_OP_REQUIRED[kind])
+            allowed = required | set(_OP_OPTIONAL.get(kind, ()))
+            if not required <= keys or not keys <= allowed:
+                _fail("PXL001", "%s 的成员集合不符合参数集合: %r" % (kind, sorted(keys)))
+            for member in _OP_INT_FIELDS.get(kind, ()):
+                if not _is_number(op[member]):
+                    _fail("PXL001", "%s.%s 的类型必须是数字" % (kind, member))
+            if kind == "grid":
+                _row_array_shape(op["grid"], "grid.grid")
+            if kind == "stamp":
+                for flip in ("flipX", "flipY"):
+                    if flip in op and not isinstance(op[flip], bool):
+                        _fail("PXL001", "stamp.%s 必须是布尔" % (flip,))
+                source = "asset" if "asset" in op else "sprite"
+                if not isinstance(op[source], str):
+                    _fail("PXL001", "stamp.%s 必须是字符串" % (source,))
+
+
+def _validate_encoding(document):
+    """阶段 5:encoding 取值。"""
+    if document["encoding"] not in ("char", "index", "index4"):
+        _fail("PXL003", "encoding 取值非法: %r" % (document["encoding"],))
+
+
+def _check_token_rows(rows, encoding):
+    if encoding == "char":
+        allowed = set(_CHAR_TOKENS) | set(".")
+        for row in rows:
+            for ch in row:
+                if ch not in allowed:
+                    _fail("PXL001", "char 档 token 字符非法: %r" % (ch,))
+        return
+    width = 2 if encoding == "index" else 4
+    allowed = set(_HEX_DIGITS)
+    for row in rows:
+        if len(row) % width != 0:
+            _fail("PXL001", "行字符数不是 token 宽度的正整数倍: %r" % (row,))
+        for ch in row:
+            if ch not in allowed:
+                _fail("PXL001", "%s 档 token 含非法字符: %r" % (encoding, ch))
+
+
+def _validate_tokens(document):
+    """阶段 6:依赖 token 宽度的行字符数与字符集检查。"""
+    encoding = document["encoding"]
+    for layer in document["layers"]:
+        for op in layer["ops"]:
+            if op.get("op") == "grid":
+                _check_token_rows(op["grid"], encoding)
+    sprites = document.get("sprites")
+    if isinstance(sprites, dict):
+        for rows in sprites.values():
+            _check_token_rows(rows, encoding)
+
+
+def _validate_numeric(document):
+    """阶段 7:数值域(文档级声明数上限 + 已知 op 整数域)。"""
+    for side in ("width", "height"):
+        value = base._as_int(document.get(side), side)
+        if value < 1 or value > 65536:
+            _fail("PXL002", "%s 越出 1..65536: %d" % (side, value))
+        document[side] = value
+    params = document.get("params")
+    if isinstance(params, dict) and len(params) > 256:
+        _fail("PXL002", "params 声明数 %d 超过上限 256" % len(params))
+    assets = document.get("assets")
+    if isinstance(assets, dict) and len(assets) > 4096:
+        _fail("PXL002", "assets 声明数 %d 超过上限 4096" % len(assets))
+    for layer in document["layers"]:
+        for op in layer["ops"]:
+            kind = op["op"]
+            if kind not in _OP_NAMES:
+                continue  # 未知 op 的数值域不检查 -> 阶段 9 PXL004
+            if kind == "mirror":
+                for point_name, point_keys in (("from", _MIRROR_FROM), ("to", _MIRROR_TO)):
+                    point = op[point_name]
+                    for point_member in point_keys:
+                        where = "mirror.%s.%s" % (point_name, point_member)
+                        value = base._as_int(point[point_member], where)
+                        if point_member in ("w", "h"):
+                            if value < 0 or value > 65536:
+                                _fail("PXL002", "%s 越出 0..65536: %d" % (where, value))
+                        elif value < -65536 or value > 65536:
+                            _fail("PXL002", "%s 越出 -65536..65536: %d" % (where, value))
+                        point[point_member] = value
+                continue
+            for member in _OP_INT_FIELDS.get(kind, ()):
+                where = "%s.%s" % (kind, member)
+                value = base._as_int(op[member], where)
+                if member in ("x", "y", "x0", "y0", "x1", "y1"):
+                    if value < -65536 or value > 65536:
+                        _fail("PXL002", "%s 越出 -65536..65536: %d" % (where, value))
+                elif member in ("w", "h"):
+                    if value < 0 or value > 65536:
+                        _fail("PXL002", "%s 越出 0..65536: %d" % (where, value))
+                elif member == "slot":
+                    if value < 0 or value > 65535:
+                        _fail("PXL002", "%s 越出 0..65535: %d" % (where, value))
+                op[member] = value
+    work = _internal_work(document, document["width"], document["height"])
+    if work > (1 << 22):
+        _fail("PXL002", "光栅工作 %d 超过 2^22" % work)
+
+
+def _validate_encoding_consistency(document):
+    """阶段 7:声明的 encoding 必须等于 palette 长度派生出的最小档位(§3 档位表)。"""
+    count = len(document.get("palette") or [])
+    if count >= 65536:
+        return  # 无档位可派生,留给容量阶段
+    if count <= 61:
+        derived = "char"
+    elif count <= 255:
+        derived = "index"
     else:
-        ok = isinstance(bound, str)
-    if not ok:
-        _fail("PXL012", "参数 %r 的类型与该位置不符(需要 %s): %s" % (name, type_name, where))
-    return bound
+        derived = "index4"
+    if document["encoding"] != derived:
+        _fail("PXL003", "palette 长度 %d 应派生 %s,文档声明 %s"
+              % (count, derived, document["encoding"]))
 
 
-_OP_INTEGERS = {
-    "fill": ["slot"], "rect": ["x", "y", "w", "h", "slot"],
-    "pixel": ["x", "y", "slot"], "line": ["x0", "y0", "x1", "y1", "slot"],
-    "grid": ["x", "y"], "erase": ["x", "y", "w", "h"], "stamp": ["x", "y"],
-}
+def _validate_op_names(document):
+    """阶段 9:op 名是否在八条之内。"""
+    for layer in document["layers"]:
+        for op in layer["ops"]:
+            if op["op"] not in _OP_NAMES:
+                _fail("PXL004", "未知 op: %r" % (op["op"],))
 
 
-def _substitute(document, values):
-    out = {}
-    for name, value in document.items():
-        if name == "params":
-            continue
-        if name == "palette" and isinstance(value, list):
-            out[name] = [_require(values, item, "color", "palette") if _is_reference(item) else item
-                         for item in value]
-            continue
-        if name == "layers" and isinstance(value, list):
-            layers = []
-            for layer in value:
-                layer_out = {}
-                for member, member_value in layer.items():
-                    if member == "ops" and isinstance(member_value, list):
-                        layer_out["ops"] = [_substitute_op(op, values) for op in member_value]
-                    else:
-                        _reject_reference(member_value, member)
-                        layer_out[member] = member_value
-                layers.append(layer_out)
-            out[name] = layers
-            continue
-        _reject_reference(value, name)
-        out[name] = value
-    return out
-
-
-def _substitute_op(op, values):
-    if not isinstance(op, dict):
-        return op
-    kind = op.get("op")
-    integers = _OP_INTEGERS.get(kind, [])
-    out = {}
-    for name, value in op.items():
-        if name in integers and _is_reference(value):
-            out[name] = _require(values, value, "integer", "%s.%s" % (kind, name))
-            continue
-        if kind == "stamp" and name in ("flipX", "flipY") and _is_reference(value):
-            out[name] = _require(values, value, "boolean", "%s.%s" % (kind, name))
-            continue
-        if kind == "stamp" and name in ("asset", "sprite") and _is_reference(value):
-            bound = values.get(value[1:])
-            if not isinstance(bound, str):
-                _fail("PXL012", "stamp 的 %s 绑定的参数类型不符: %s" % (name, value))
-            out[name] = bound
-            continue
-        if kind == "mirror" and name in ("from", "to") and isinstance(value, dict):
-            point = {}
-            for member, member_value in value.items():
-                if member in ("x", "y", "w", "h") and _is_reference(member_value):
-                    point[member] = _require(values, member_value, "integer",
-                                            "mirror.%s.%s" % (name, member))
+def _validate_capacity(document):
+    """阶段 10:palette 格式、数值 slot 容量、stamp 名字存在性。"""
+    palette = document.get("palette") or []
+    if len(palette) > 65535:
+        _fail("PXL005", "palette 长度 %d 超过 65535" % len(palette))
+    for item in palette:
+        if not re.match(r"^[0-9A-F]{8}$", item):
+            _fail("PXL005", "palette 项格式非法: %r" % (item,))
+    sprites = document.get("sprites")
+    assets = document.get("assets") or {}
+    for layer in document["layers"]:
+        for op in layer["ops"]:
+            kind = op["op"]
+            if kind in ("fill", "rect", "pixel", "line"):
+                if op["slot"] > len(palette):
+                    _fail("PXL005", "slot = %d 越过 palette 长度 %d"
+                          % (op["slot"], len(palette)))
+            elif kind == "stamp":
+                if "asset" in op:
+                    if not isinstance(assets, dict) or op["asset"] not in assets:
+                        _fail("PXL005", "stamp 引用了未声明的 asset: %r" % (op["asset"],))
                 else:
-                    _reject_reference(member_value, member)
-                    point[member] = member_value
-            out[name] = point
-            continue
-        _reject_reference(value, name)
-        out[name] = value
-    return out
+                    if not isinstance(sprites, dict) or op["sprite"] not in sprites:
+                        _fail("PXL005", "stamp 引用了不存在的 sprite: %r" % (op["sprite"],))
 
 
-def _reject_reference(value, where):
-    if _is_reference(value):
-        _fail("PXL012", "参引出现在白名单之外的字段: %r" % where)
+def _validate_asset_paths(document, logical):
+    """阶段 R1:每个 asset 声明的逻辑路径语法与规范化(即使未被选中)。"""
+    assets = document.get("assets")
+    if not isinstance(assets, dict):
+        return
+    for name, decl in assets.items():
+        if isinstance(decl, dict) and isinstance(decl.get("path"), str):
+            _resolve_path(logical, decl["path"])
 
 
 def _slot_color(palette, slot):
@@ -355,44 +854,146 @@ def _slot_color(palette, slot):
     return base._tuple(palette[slot - 1])
 
 
+def _clip_area(width, height, x, y, w, h):
+    x0 = max(0, x)
+    y0 = max(0, y)
+    x1 = min(width, x + w)
+    y1 = min(height, y + h)
+    if x1 <= x0 or y1 <= y0:
+        return 0
+    return (x1 - x0) * (y1 - y0)
+
+
+def _token_width(encoding):
+    if encoding == "char":
+        return 1
+    if encoding == "index":
+        return 2
+    return 4
+
+
+def _internal_work(document, width, height):
+    """单个渲染节点的内部 op 光栅工作(§10.3):只按该节点自己的文档计一次。"""
+    token = _token_width(document["encoding"])
+    sprites = document.get("sprites")
+    if not isinstance(sprites, dict):
+        sprites = {}
+    total = 0
+    for layer in document["layers"]:
+        for op in layer["ops"]:
+            kind = op["op"]
+            if kind == "fill":
+                total += width * height
+            elif kind in ("rect", "erase"):
+                total += _clip_area(width, height, op["x"], op["y"], op["w"], op["h"])
+            elif kind == "pixel":
+                if 0 <= op["x"] < width and 0 <= op["y"] < height:
+                    total += 1
+            elif kind == "line":
+                total += max(abs(op["x0"] - op["x1"]),
+                             abs(op["y0"] - op["y1"])) + 1
+            elif kind == "grid":
+                rows = op["grid"]
+                columns = len(rows[0]) // token
+                total += _clip_area(width, height, op["x"], op["y"],
+                                    columns, len(rows))
+            elif kind == "mirror":
+                point = op["from"]
+                to = op["to"]
+                total += _clip_area(width, height, to["x"], to["y"],
+                                    point["w"], point["h"])
+            elif kind == "stamp" and "asset" not in op:
+                rows = sprites.get(op["sprite"])
+                if rows:
+                    columns = len(rows[0]) // token
+                    total += _clip_area(width, height, op["x"], op["y"],
+                                        columns, len(rows))
+    return total
+
+
 def _render_pxl(raw, resolver, logical, stack, bindings):
-    if logical in stack:
-        _fail("PXL010", "循环引用: %s" % " -> ".join(stack + [logical]))
+    # §10.4 第 3 条:深度守卫在进入更深一层之前判定,先于循环判定。
     if len(stack) >= 64:
         _fail("PXL011", "PXL 引用深度超过 64: %s" % " -> ".join(stack + [logical]))
+    if logical in stack:
+        _fail("PXL010", "循环引用: %s" % " -> ".join(stack + [logical]))
     version, document = dispatch(raw)
     if version != 1:
         _fail("PXL007", "不支持的文档版本 %d: %s" % (version, logical))
-    values = _params_bind(_params_parse(document), bindings)
-    concrete = _substitute(document, values)
+    concrete, values = _params_and_substitute(document, bindings)   # 阶段 P
+    _validate_structure(concrete)                           # 阶段 4
+    _validate_encoding(concrete)                            # 阶段 5
+    _validate_tokens(concrete)                              # 阶段 6
+    _validate_numeric(concrete)                             # 阶段 7
+    _validate_encoding_consistency(concrete)                # 阶段 7:派生档位
+    _validate_op_names(concrete)                            # 阶段 9
+    _validate_capacity(concrete)                            # 阶段 10
+    _validate_asset_paths(concrete, logical)                # 阶段 R1
     assets = concrete.pop("assets", {}) or {}
     width = concrete["width"]
     height = concrete["height"]
     palette = concrete.get("palette") or []
+    # §10.3:同一渲染节点(逻辑路径 + 规范 bindings)的内部工作只计一次;
+    # 每次 stamp 的裁剪目标写入面积仍由父节点按其出现次数计入。
+    node_key = (logical, _identity_key(values))
+    nodes = _CURRENT["nodes"]
+    if nodes is None:
+        nodes = set()
+        _CURRENT["nodes"] = nodes
+    first_evaluation = node_key not in nodes
+    if first_evaluation:
+        nodes.add(node_key)
+        _charge_raster(_internal_work(concrete, width, height))
     accumulator = bytearray(4 * width * height)
     for layer in concrete["layers"]:
         buffer = bytearray(4 * width * height)
         for op in layer["ops"]:
             _apply_v1_op(buffer, width, height, op, palette, assets, resolver, logical,
-                         stack + [logical])
+                         stack + [logical], first_evaluation)
         base._blend_layer(accumulator, buffer, layer.get("blend", "normal"))
     return width, height, bytes(accumulator)
 
 
-def _apply_v1_op(buffer, width, height, op, palette, assets, resolver, logical, stack):
+def _charge_raster(units):
+    """§10.3 全局光栅工作:每个渲染节点的内部 op 工作与每次 asset stamp 写入面积。"""
+    _CURRENT["raster"] = (_CURRENT["raster"] or 0) + units
+    if _CURRENT["raster"] > (1 << 24):
+        _fail("PXL011", "全局光栅工作超过 2^24")
+
+
+def _apply_v1_op(buffer, width, height, op, palette, assets, resolver, logical, stack,
+                 charge_stamps):
     kind = op["op"]
     if kind == "stamp" and "asset" in op:
         decl = assets.get(op["asset"])
         if decl is None:
             _fail("PXL005", "stamp 引用了未声明的 asset: %r" % op["asset"])
-        if decl.get("kind") != "pxl":
-            raise NotImplementedError(
-                "PNG asset 的解码在 importer 侧的 decoder 上;本 oracle 目前只判 PXL asset")
         child_path = _resolve_path(logical, decl["path"])
         child_raw = resolver.read(child_path)
-        child_bindings = dict((k, str(v)) for k, v in (decl.get("params") or {}).items())
+        if decl.get("kind") == "png":
+            if not child_raw.startswith(_PNG_SIGNATURE):
+                _fail("PXL009", "声明 kind=png 但实际字节不是 PNG: %r" % op["asset"])
+            raise NotImplementedError(
+                "PNG asset 的解码在 importer 侧的 decoder 上;本 oracle 目前只判 PXL asset")
+        if child_raw.startswith(_PNG_SIGNATURE):
+            _fail("PXL009", "声明 kind=pxl 但实际字节是 PNG: %r" % op["asset"])
+        child_bindings = {}
+        for key, value in (decl.get("params") or {}).items():
+            if isinstance(value, _Forwarded):
+                child_bindings[key] = value
+            else:
+                child_bindings[key] = _canonical_text(value)
         cw, ch, crgba = _render_pxl(child_raw, resolver, child_path, stack, child_bindings)
         _draw_bitmap(buffer, width, height, op, cw, ch, crgba)
+        x0 = max(0, op["x"])
+        y0 = max(0, op["y"])
+        x1 = min(width, op["x"] + cw)
+        y1 = min(height, op["y"] + ch)
+        # §10.3:当前节点自己的 asset stamp 目标写入只在首次求值(对应生产「建节点」
+        # 一次)时计入;复用节点的递归重放不再重复计费。父节点对它的 stamp 仍由
+        # 父节点本次求值计。
+        if charge_stamps and x1 > x0 and y1 > y0:
+            _charge_raster((x1 - x0) * (y1 - y0))
         return
     if kind == "fill":
         slot = op["slot"]
@@ -428,6 +1029,8 @@ def render_entry(base_dir, entry="entry.pxl", bindings=None):
     _CURRENT["resolver"] = resolver
     _CURRENT["base"] = entry
     _CURRENT["bindings"] = bindings or {}
+    _CURRENT["raster"] = 0
+    _CURRENT["nodes"] = set()
     try:
         raw = resolver.read(entry)
         return _render_pxl(raw, resolver, entry, [], bindings or {})
@@ -435,6 +1038,8 @@ def render_entry(base_dir, entry="entry.pxl", bindings=None):
         _CURRENT["resolver"] = None
         _CURRENT["base"] = None
         _CURRENT["bindings"] = {}
+        _CURRENT["raster"] = 0
+        _CURRENT["nodes"] = set()
 
 
 #: 版本 -> 渲染入口。**加一个版本就在这里加一行**,不要写 if/elif 链:

@@ -48,13 +48,19 @@ def name_is_valid(name):
 
 
 class ParamDecl(object):
-    __slots__ = ("name", "kind", "default", "has_default")
+    __slots__ = ("name", "kind", "default", "has_default", "strict_shape", "required")
 
-    def __init__(self, name, kind, default, has_default):
+    def __init__(self, name, kind, default, has_default, strict_shape=True):
         self.name = name
         self.kind = kind
         self.default = default
         self.has_default = has_default
+        #: 形状严格合法：参数名匹配 [a-z][a-z0-9_]{0,63}，且成员恰好是 {type, default?}。
+        self.strict_shape = strict_shape
+        #: 只有形状严格合法且没有 default 的声明才是「必需参数」（round-21 P2-2，对齐 C++
+        #: ``decl.required = strict_shape && !decl.has_default``）。形状非法的条目不在阶段 P
+        #: 按必需参数报 PXL012，留给阶段 4 的 parse_params 报 PXL001。
+        self.required = strict_shape and not has_default
 
 
 class AssetDecl(object):
@@ -108,6 +114,37 @@ def parse_params(node):
     return result
 
 
+def parse_lenient_params(node):
+    """阶段 P 的宽松声明表：只收「对象 + 五个合法 type 字符串」的条目。
+
+    §11.2 行 3/4：阶段 P 的全部 PXL012 必须先于阶段 4 的 params 名字/成员/type
+    域 PXL001 完成。因此这里故意容忍非法参数名与多余成员，让 P1–P4 能按与声明
+    顺序无关的方式跑完；严格校验留给 parse_params。
+    """
+    if not _is_object(node):
+        return {}
+    result = {}
+    for name in node:
+        entry = node[name]
+        if not _is_object(entry):
+            continue
+        kind = entry.get("type")
+        if not _is_string(kind) or kind not in PARAM_TYPES:
+            continue
+        label = "参数 " + str(name) + " 的 default"
+        # 形状：名字合法且成员只含 type/default（type 的在场与取值已在上方确认）。
+        strict_shape = name_is_valid(name) and all(
+            member in ("type", "default") for member in entry)
+        if "default" in entry:
+            # P1：default 必须是声明类型的 JSON 字面量（不符即 PXL012）。
+            _check_typed(kind, entry["default"], label)
+            value = _canonical_value(kind, entry["default"], None, None, label)
+            result[name] = ParamDecl(name, kind, value, True, strict_shape)
+        else:
+            result[name] = ParamDecl(name, kind, None, False, strict_shape)
+    return result
+
+
 def _check_text(name):
     if not isinstance(name, str) or len(name) != 8:
         return False
@@ -156,8 +193,13 @@ def scan_references(node, path=(), op_kind=None):
     """
     if _is_string(node):
         # 数组里的字符串也要判（E08）：否则会落到结构阶段报 PXL001。
-        if node.startswith("$") and not _reference_allowed(path[:-1], path[-1] if path else "", op_kind):
-            raise PxlError("PXL012", "参引 " + node + " 出现在不允许的位置: " + path_text(path))
+        if node.startswith("$"):
+            if not _reference_allowed(path[:-1], path[-1] if path else "", op_kind):
+                raise PxlError("PXL012", "参引 " + node + " 出现在不允许的位置: "
+                               + path_text(path))
+            # P2：白名单位置上的参引后缀必须匹配 [a-z][a-z0-9_]{0,63}。
+            if not name_is_valid(node[1:]):
+                raise PxlError("PXL012", "参引不合法: " + node)
         return
     if isinstance(node, dict):
         # 只有真正的 layers[i].ops[j] 对象才提供 op selector（W07 的 from.op 不能覆盖它）。
@@ -171,6 +213,8 @@ def scan_references(node, path=(), op_kind=None):
                 if not _reference_allowed(path, key, here):
                     raise PxlError("PXL012", "参引 " + value + " 出现在不允许的位置: "
                                     + path_text(path + (key,)))
+                if not name_is_valid(value[1:]):
+                    raise PxlError("PXL012", "参引不合法: " + value)
             else:
                 scan_references(value, path + (key,), here)
     elif isinstance(node, list):
@@ -279,6 +323,10 @@ def parse_assets(node):
                 raise PxlError("PXL001", "asset " + name + " 的 params 必须是对象")
             if kind == "png":
                 raise PxlError("PXL001", "asset " + name + " 是 png,不得有 params")
+            for key, value in params.items():
+                if value is None or isinstance(value, (list, dict)):
+                    raise PxlError("PXL001", 'asset "' + name + '" 的 params 值 "' + key
+                                   + '" 必须是常量或参引')
         result[name] = AssetDecl(name, kind, entry["path"], params or {})
     return result
 
@@ -327,7 +375,8 @@ def _check_typed(kind, value, where):
             raise PxlError("PXL012", where + ": " + kind + " 参数必须是 JSON 字符串")
 
 
-def canonical_bindings(params, raw, sprites, assets, typed=False, source_kinds=None):
+def canonical_bindings(params, raw, sprites, assets, typed=False, source_kinds=None,
+                       missing_location=None):
     """§6.3:只绑入口声明的参数;缺必需参数、强类型不符都是 PXL012。
 
     typed=True 表示值来自文档里的子文档 params（JSON 字面量）：按强类型校验，
@@ -355,6 +404,12 @@ def canonical_bindings(params, raw, sprites, assets, typed=False, source_kinds=N
         if decl.has_default:
             bound[name] = decl.default
             continue
+        if not decl.required:
+            # 形状非法的声明（非法名字或多余成员）不按必需参数在阶段 P 报 PXL012：
+            # 跳过、留空，由阶段 4 的 parse_params 报 PXL001（对齐 C++ bind_and_substitute）。
+            continue
+        if missing_location is not None:
+            raise PxlError("PXL012", "缺少必需参数: " + missing_location + name)
         raise PxlError("PXL012", "缺少必需参数: " + name)
     return bound
 
@@ -415,6 +470,10 @@ def substitute(root, params, bound, sprites, assets, forwarded=None):
             if not name_is_valid(name):
                 raise PxlError("PXL012", "参引不合法: " + node)
             if name not in params:
+                raise PxlError("PXL012", "参引了未声明的参数: " + node)
+            if name not in bound:
+                # 形状非法且无 default 的声明在绑定阶段被跳过（留待阶段 4 的 PXL001）；
+                # 仍显式参引它时没有可替换的值，与 C++ require_reference 同为 PXL012。
                 raise PxlError("PXL012", "参引了未声明的参数: " + node)
             if params[name].kind not in allowed:
                 raise PxlError("PXL012", "参引 " + node + " 的类型 " + params[name].kind

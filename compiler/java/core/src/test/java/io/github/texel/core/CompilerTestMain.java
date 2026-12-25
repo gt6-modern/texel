@@ -40,6 +40,7 @@ public final class CompilerTestMain {
     public static void main(String[] args) {
         logicalPath();
         resolver();
+        deepAmbiguousResolver();
         assetStamp();
         manifestAndCycle();
         versionGateAndGaps();
@@ -101,8 +102,236 @@ public final class CompilerTestMain {
                         "显式声明的拼写不匹配");
                 equal(AssetResolver.Status.CASE_MISMATCH, mem.resolve("A.pxl").status(),
                         "折叠后才相等的键也算拼写不匹配");
+                equal(AssetResolver.Status.MISSING, mem.resolve("Parts/missing.pxl").status(),
+                        "折叠目录+不存在末段 → 整条路径不存在，MISSING");
+                MemoryAssetResolver asciiOnly = MemoryAssetResolver.of(
+                        java.util.Collections.singletonMap("\u212a.pxl", "x".getBytes(UTF8)));
+                equal(AssetResolver.Status.MISSING, asciiOnly.resolve("k.pxl").status(),
+                        "ASCII-only 折叠：磁盘上的 U+212A KELVIN SIGN 与 k 不构成折叠相等");
             }
         });
+        run("v1.resolver-file-case-scope", new Body() {
+            public void run() throws Exception {
+                java.nio.file.Path root = java.nio.file.Files.createTempDirectory("resolver-case");
+                java.nio.file.Path parts = root.resolve("parts");
+                java.nio.file.Files.createDirectory(parts);
+                java.nio.file.Files.write(parts.resolve("blade.pxl"), "x".getBytes(UTF8));
+                FileAssetResolver resolver = FileAssetResolver.rootedAt(root);
+                equal(AssetResolver.Status.OK, resolver.resolve("parts/blade.pxl").status(),
+                        "精确拼写 OK");
+                equal(AssetResolver.Status.CASE_MISMATCH, resolver.resolve("Parts/blade.pxl").status(),
+                        "整条路径折叠后与现有文件相等 → CASE_MISMATCH");
+                equal(AssetResolver.Status.MISSING, resolver.resolve("Parts/missing.pxl").status(),
+                        "折叠目录+不存在末段 → MISSING");
+                java.nio.file.Files.write(root.resolve("\u212a.pxl"), "x".getBytes(UTF8));
+                equal(AssetResolver.Status.MISSING, resolver.resolve("k.pxl").status(),
+                        "ASCII-only 折叠：磁盘上 U+212A KELVIN SIGN 与 k 不折叠相等 → MISSING");
+            }
+        });
+        run("v1.resolver-case-sibling-fallback", new Body() {
+            public void run() throws Exception {
+                // 与 C++ resolver 对齐：精确项（此处是空目录 parts/）走不通时，必须继续试
+                // 其余仅大小写折叠命中的兄弟项（Parts/blade.pxl），整条路径折叠到常规文件
+                // 应报 CASE_MISMATCH（PXL008），而不是被空目录遮蔽成 MISSING（PXL009）。
+                java.nio.file.Path root = java.nio.file.Files.createTempDirectory("resolver-case-sibling");
+                java.nio.file.Path lowerParts = root.resolve("parts");
+                java.nio.file.Files.createDirectory(lowerParts);
+                java.nio.file.Path upperParts = root.resolve("Parts");
+                java.nio.file.Files.createDirectories(upperParts);
+                java.nio.file.Files.write(upperParts.resolve("blade.pxl"), "x".getBytes(UTF8));
+                java.nio.file.Path upperDeep = root.resolve("DEEP");
+                java.nio.file.Files.createDirectories(upperDeep);
+                java.nio.file.Path lowerDeep = root.resolve("deep").resolve("inner");
+                java.nio.file.Files.createDirectories(lowerDeep);
+                java.nio.file.Files.write(lowerDeep.resolve("blade.pxl"), "x".getBytes(UTF8));
+                // 大小写不敏感的文件系统上 parts/ 与 Parts/ 是同一个目录（DEEP/ 与 deep/ 同理），
+                // 这两个夹具无法成立，必须显式记为 SKIPPED。
+                boolean collapsed;
+                try {
+                    collapsed = java.nio.file.Files.exists(lowerParts.resolve("blade.pxl"))
+                            || java.nio.file.Files.isSameFile(lowerParts, upperParts)
+                            || java.nio.file.Files.exists(upperDeep.resolve("inner").resolve("blade.pxl"));
+                } catch (java.io.IOException collapse) {
+                    collapsed = true;
+                }
+                if (collapsed) {
+                    skipped("该文件系统大小写不敏感，无法区分 parts/ 与 Parts/");
+                }
+                FileAssetResolver resolver = FileAssetResolver.rootedAt(root);
+                equal(AssetResolver.Status.CASE_MISMATCH, resolver.resolve("parts/blade.pxl").status(),
+                        "空目录 parts/ 不得遮蔽折叠兄弟 Parts/blade.pxl → CASE_MISMATCH");
+                equal(AssetResolver.Status.OK, resolver.resolve("Parts/blade.pxl").status(),
+                        "精确分支 Parts/blade.pxl → OK");
+                equal(AssetResolver.Status.MISSING, resolver.resolve("parts/absent.pxl").status(),
+                        "两侧都没有 absent.pxl → MISSING");
+                equal(AssetResolver.Status.CASE_MISMATCH,
+                        resolver.resolve("DEEP/inner/blade.pxl").status(),
+                        "中间段的精确空目录 DEEP/ 不得遮蔽折叠兄弟 deep/inner/blade.pxl");
+            }
+        });
+        run("v1.resolver-windows-trailing-dot", new Body() {
+            public void run() throws Exception {
+                if (!System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT)
+                        .startsWith("windows")) {
+                    skipped("末尾带点的文件名只在 Windows NTFS 上有意义");
+                }
+                java.nio.file.Path root = java.nio.file.Files.createTempDirectory("resolver-trailing-dot");
+                java.util.List<java.io.File> created = new java.util.ArrayList<java.io.File>();
+                try {
+                    String prefix = "\\\\?\\" + root.toAbsolutePath().toString() + "\\";
+                    String[] names = {"C.PXL.", "b.pxl.", "a.pxl", "a.pxl.", "plain.pxl"};
+                    String[] contents = {"C-upper", "b-dotted", "a-plain", "a-dotted", "plain"};
+                    for (int index = 0; index < names.length; index++) {
+                        java.io.File target = new java.io.File(prefix + names[index]);
+                        created.add(target);
+                        java.io.FileOutputStream out = new java.io.FileOutputStream(target);
+                        try {
+                            out.write(contents[index].getBytes(UTF8));
+                        } finally {
+                            out.close();
+                        }
+                    }
+                    String[] listed = new java.io.File(prefix.substring(0, prefix.length() - 1)).list();
+                    java.util.List<String> entries = listed == null
+                            ? java.util.Collections.<String>emptyList()
+                            : java.util.Arrays.asList(listed);
+                    if (!entries.contains("a.pxl") || !entries.contains("a.pxl.")
+                            || !entries.contains("b.pxl.") || !entries.contains("C.PXL.")) {
+                        skipped("该宿主无法创建末尾带点的文件");
+                    }
+                    FileAssetResolver resolver = FileAssetResolver.rootedAt(root);
+                    equal(AssetResolver.Status.CASE_MISMATCH, resolver.resolve("c.pxl.").status(),
+                            "只有 C.PXL. 时请求 c.pxl. → CASE_MISMATCH");
+                    AssetResolver.Result dottedB = resolver.resolve("b.pxl.");
+                    equal(AssetResolver.Status.OK, dottedB.status(),
+                            "b.pxl. 精确命中");
+                    equal("b-dotted", new String(dottedB.content(), UTF8), "b.pxl. 的字节");
+                    AssetResolver.Result dottedA = resolver.resolve("a.pxl.");
+                    equal(AssetResolver.Status.OK, dottedA.status(),
+                            "a.pxl. 必须命中带点文件");
+                    equal("a-dotted", new String(dottedA.content(), UTF8),
+                            "a.pxl. 不得读到无点的 a.pxl");
+                    AssetResolver.Result plainA = resolver.resolve("a.pxl");
+                    equal(AssetResolver.Status.OK, plainA.status(), "a.pxl 命中无点文件");
+                    equal("a-plain", new String(plainA.content(), UTF8), "a.pxl 的字节");
+                    AssetResolver.Result plain = resolver.resolve("plain.pxl");
+                    equal(AssetResolver.Status.OK, plain.status(), "普通文件名对照");
+                    equal("plain", new String(plain.content(), UTF8), "plain.pxl 的字节");
+                } finally {
+                    for (java.io.File target : created) {
+                        target.delete();
+                    }
+                    deleteQuietly(root);
+                }
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ 第17轮：resolver 显式栈（P2）
+
+    /**
+     * 深度歧义目录链不得耗尽线程栈。
+     *
+     * <p>每一级同时存在精确子目录 {@code a/} 与折叠兄弟 {@code A/}；旧实现每级递归两次
+     * （精确分支 + 折叠兄弟），4085 字节的合法逻辑路径在 512 KiB 线程栈上用 JDK 21 直接
+     * StackOverflowError。树由 {@code ZipOutputStream} 预先生成再以只读 ZipFS 打开：
+     * 既避免在宿主大小写不敏感 / 路径长度受限的文件系统上造 2040 层目录，也不依赖
+     * 可写 ZipFS（本机 Files.isWritable 返回 false）。
+     */
+    private static void deepAmbiguousResolver() {
+        run("v1.resolver-deep-ambiguous-chain-does-not-overflow-stack", new Body() {
+            public void run() throws Exception {
+                final int levels = 2040;
+                java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("resolver-deep-case");
+                java.nio.file.Path zip = dir.resolve("deep.zip");
+                java.nio.file.FileSystem fs = null;
+                try {
+                    java.util.zip.ZipOutputStream out = new java.util.zip.ZipOutputStream(
+                            java.nio.file.Files.newOutputStream(zip));
+                    try {
+                        StringBuilder prefix = new StringBuilder();
+                        for (int level = 0; level < levels; level++) {
+                            zipDirectory(out, prefix.toString() + "A/");
+                            prefix.append("a/");
+                            zipDirectory(out, prefix.toString());
+                        }
+                        out.putNextEntry(new java.util.zip.ZipEntry(prefix.toString() + "e.pxl"));
+                        out.write("x".getBytes(UTF8));
+                        out.closeEntry();
+                    } finally {
+                        out.close();
+                    }
+                    fs = java.nio.file.FileSystems.newFileSystem(
+                            java.net.URI.create("jar:" + zip.toUri()),
+                            java.util.Collections.<String, Object>emptyMap());
+                    FileAssetResolver resolver = FileAssetResolver.rootedAt(fs.getPath("/"));
+                    StringBuilder path = new StringBuilder();
+                    for (int level = 0; level < levels; level++) {
+                        path.append("a/");
+                    }
+                    String prefix = path.toString();
+                    String logical = prefix + "e.pxl";
+                    equal(4085, logical.length(), "夹具逻辑路径长度");
+
+                    AssetResolver.Result hit = resolveDeep(resolver, logical);
+                    equal(AssetResolver.Status.OK, hit.status(), "2040 层精确链路 → OK");
+                    equal("x", new String(hit.content(), UTF8), "命中的内容");
+
+                    equal(AssetResolver.Status.CASE_MISMATCH,
+                            resolveDeep(resolver, "A/" + logical.substring(2)).status(),
+                            "首段走折叠兄弟 a/ 的整条链路 → CASE_MISMATCH");
+                    equal(AssetResolver.Status.MISSING,
+                            resolveDeep(resolver, prefix + "absent.pxl").status(),
+                            "底层末段缺失 → 歧义树全部走完后 MISSING");
+                } finally {
+                    if (fs != null) {
+                        try {
+                            fs.close();
+                        } catch (java.io.IOException ignored) {
+                            // 关闭失败不影响判定。
+                        }
+                    }
+                    try {
+                        java.nio.file.Files.deleteIfExists(zip);
+                        java.nio.file.Files.deleteIfExists(dir);
+                    } catch (java.io.IOException ignored) {
+                        // 临时目录清不掉不影响判定。
+                    }
+                }
+            }
+        });
+    }
+
+    private static void zipDirectory(java.util.zip.ZipOutputStream out, String name) throws java.io.IOException {
+        out.putNextEntry(new java.util.zip.ZipEntry(name));
+        out.closeEntry();
+    }
+
+    /** 在 512 KiB 线程栈上解析：旧递归实现会在这里以 StackOverflowError 失败。 */
+    private static AssetResolver.Result resolveDeep(final FileAssetResolver resolver, final String logical)
+            throws Exception {
+        final Object[] outcome = new Object[1];
+        Thread worker = new Thread(null, new Runnable() {
+            public void run() {
+                try {
+                    outcome[0] = resolver.resolve(logical);
+                } catch (Throwable failure) {
+                    outcome[0] = failure;
+                }
+            }
+        }, "resolver-deep", 512L * 1024L);
+        worker.start();
+        worker.join(60000L);
+        if (worker.isAlive()) {
+            worker.interrupt();
+            throw new AssertionError("解析 " + logical.length() + " 字节逻辑路径超时");
+        }
+        Object result = outcome[0];
+        if (result instanceof Throwable) {
+            throw new AssertionError("解析 " + logical.length() + " 字节逻辑路径抛出 "
+                    + result.getClass().getName());
+        }
+        return (AssetResolver.Result) result;
     }
 
     // ------------------------------------------------------------ asset stamp（§5.3）
@@ -367,6 +596,33 @@ public final class CompilerTestMain {
                         base.resolve("not-there.pxl"));
                 equal(AssetResolver.Status.ESCAPE, resolver.resolve("dangling.pxl").status(),
                         "悬垂的越界链接也必须判逃逸");
+            }
+        });
+        run("v1.resolver-case-alias-chain", new Body() {
+            public void run() throws Exception {
+                // 24 层、每层两个仅大小写不同的目录别名（AA / Aa）：不按目录身份记忆失败搜索
+                // 就会走成 2^24 条分支，命中记忆后应为线性且很快返回。
+                java.nio.file.Path root = java.nio.file.Files.createTempDirectory("resolver-alias");
+                java.nio.file.Path previous = root;
+                for (int level = 0; level < 24; ++level) {
+                    java.nio.file.Path following = root.resolve(".level" + (level + 1));
+                    java.nio.file.Files.createDirectory(following);
+                    try {
+                        java.nio.file.Files.createSymbolicLink(previous.resolve("AA"), following);
+                        java.nio.file.Files.createSymbolicLink(previous.resolve("Aa"), following);
+                    } catch (UnsupportedOperationException | java.io.IOException notAllowed) {
+                        skipped("该平台不允许建符号链接");
+                    }
+                    previous = following;
+                }
+                StringBuilder logical = new StringBuilder();
+                for (int level = 0; level < 24; ++level) {
+                    logical.append("aa/");
+                }
+                logical.append("missing.pxl");
+                FileAssetResolver resolver = FileAssetResolver.rootedAt(root);
+                equal(AssetResolver.Status.MISSING, resolver.resolve(logical.toString()).status(),
+                        "同一目录经多个别名重复到达时必须按目录身份记忆，不能指数级重复搜索");
             }
         });
     }
@@ -726,6 +982,63 @@ public final class CompilerTestMain {
                 files.put("parts/blade.pxl", child.getBytes(UTF8));
                 PxlCompiler.Compiled out = PxlCompiler.compile("entry.pxl", MemoryAssetResolver.of(files));
                 assertPixel(out.renderRgba(), 1, 0, 0, 0x33, 0x66, 0x99, 0xFF);
+
+                // Extension §5.2: null/array/object mapping values are structural PXL001 even on
+                // unused assets, decided before the child is loaded.
+                String[] invalidMappings = new String[] {"{\"x\":null}", "{\"!\":[]}",
+                    "{\"x\":{}}"};
+                for (String mapping : invalidMappings) {
+                    String invalid = v1Document(1, 1,
+                            "{\"unused\":{\"kind\":\"pxl\",\"path\":\"nonexistent.pxl\","
+                                    + "\"params\":" + mapping + "}}",
+                            "[{\"op\":\"fill\",\"slot\":1}]");
+                    try {
+                        PxlCompiler.compile("entry.pxl",
+                                MemoryAssetResolver.of(mapOfBytes("entry.pxl", invalid)));
+                        throw new AssertionError("invalid asset params mapping must fail");
+                    } catch (PxlFormatException failure) {
+                        equal(Codes.PXL001, failure.code(), "asset params 结构值是 PXL001");
+                        contains(failure.getMessage(), "必须是常量或参引",
+                                "PXL001 必须说明映射值只能是常量或参引");
+                    }
+                }
+                String validScalar = v1Document(1, 1,
+                        "{\"unused\":{\"kind\":\"pxl\",\"path\":\"nonexistent.pxl\","
+                                + "\"params\":{\"n\":1}}}",
+                        "[{\"op\":\"fill\",\"slot\":1}]");
+                PxlCompiler.compile("entry.pxl",
+                        MemoryAssetResolver.of(mapOfBytes("entry.pxl", validScalar)));
+                String validReference = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                        + "\"encoding\":\"char\",\"palette\":[\"FFFFFFFF\"],"
+                        + "\"params\":{\"n\":{\"type\":\"integer\",\"default\":1}},"
+                        + "\"assets\":{\"unused\":{\"kind\":\"pxl\",\"path\":\"nonexistent.pxl\","
+                        + "\"params\":{\"n\":\"$n\"}}},"
+                        + "\"layers\":[{\"name\":\"base\",\"blend\":\"normal\","
+                        + "\"ops\":[{\"op\":\"fill\",\"slot\":1}]}]}";
+                PxlCompiler.compile("entry.pxl",
+                        MemoryAssetResolver.of(mapOfBytes("entry.pxl", validReference)));
+                String pngWithParams = v1Document(1, 1,
+                        "{\"bad\":{\"kind\":\"png\",\"path\":\"a.png\",\"params\":{\"n\":1}}}",
+                        "[{\"op\":\"fill\",\"slot\":1}]");
+                try {
+                    PxlCompiler.compile("entry.pxl",
+                            MemoryAssetResolver.of(mapOfBytes("entry.pxl", pngWithParams)));
+                    throw new AssertionError("kind=png with params must fail");
+                } catch (PxlFormatException failure) {
+                    equal(Codes.PXL001, failure.code(), "kind=png 带 params 仍是 PXL001");
+                }
+                String selectedInvalid = v1Document(1, 1,
+                        "{\"a\":{\"kind\":\"pxl\",\"path\":\"nonexistent.pxl\","
+                                + "\"params\":{\"x\":null}}}",
+                        "[{\"op\":\"stamp\",\"asset\":\"a\",\"x\":0,\"y\":0}]");
+                try {
+                    PxlCompiler.compile("entry.pxl",
+                            MemoryAssetResolver.of(mapOfBytes("entry.pxl", selectedInvalid)));
+                    throw new AssertionError("selected child with invalid mapping must fail");
+                } catch (PxlFormatException failure) {
+                    equal(Codes.PXL001, failure.code(),
+                            "被引用的子文档映射非法时，在加载子文档之前报 PXL001");
+                }
             }
         });
         run("v1.params-subdocument-missing", new Body() {
@@ -747,6 +1060,365 @@ public final class CompilerTestMain {
                     throw new AssertionError("子文档缺必需参数必须失败");
                 } catch (PxlFormatException failure) {
                     equal(Codes.PXL012, failure.code(), "子文档缺必需参数是 PXL012");
+                }
+            }
+        });
+        run("v1.params-subdocument-missing-asset-location", new Body() {
+            public void run() throws Exception {
+                String child = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                        + "\"encoding\":\"char\",\"params\":{\"n\":{\"type\":\"integer\"}},"
+                        + "\"palette\":[\"FFFFFFFF\"],\"layers\":[{\"name\":\"base\","
+                        + "\"blend\":\"normal\",\"ops\":[{\"op\":\"fill\",\"slot\":1}]}]}";
+                String[] assetMaps = new String[] {
+                    "\"blue\":{\"kind\":\"pxl\",\"path\":\"tile.pxl\"},"
+                            + "\"red\":{\"kind\":\"pxl\",\"path\":\"tile.pxl\","
+                            + "\"params\":{\"n\":1}}",
+                    "\"blue\":{\"kind\":\"pxl\",\"path\":\"tile.pxl\","
+                            + "\"params\":{\"n\":1}},"
+                            + "\"red\":{\"kind\":\"pxl\",\"path\":\"tile.pxl\"}",
+                };
+                String[] expected = new String[] {"assets.blue.params.n", "assets.red.params.n"};
+                for (int index = 0; index < assetMaps.length; index++) {
+                    String entry = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                            + "\"encoding\":\"char\",\"palette\":[\"FFFFFFFF\"],"
+                            + "\"assets\":{" + assetMaps[index] + "},"
+                            + "\"layers\":[{\"name\":\"base\",\"blend\":\"normal\",\"ops\":"
+                            + "[{\"op\":\"stamp\",\"asset\":\"blue\",\"x\":0,\"y\":0},"
+                            + "{\"op\":\"stamp\",\"asset\":\"red\",\"x\":0,\"y\":0}]}]}";
+                    Map<String, byte[]> files = new LinkedHashMap<String, byte[]>();
+                    files.put("entry.pxl", entry.getBytes(UTF8));
+                    files.put("tile.pxl", child.getBytes(UTF8));
+                    try {
+                        PxlCompiler.compile("entry.pxl", MemoryAssetResolver.of(files));
+                        throw new AssertionError("子文档缺必需参数必须失败");
+                    } catch (PxlFormatException failure) {
+                        equal(Codes.PXL012, failure.code(), "子文档缺必需参数是 PXL012");
+                        contains(failure.getMessage(), expected[index],
+                                "缺必需参数的诊断必须定位到 asset 声明");
+                    }
+                }
+            }
+        });
+        run("v1.public-parser-declaration-counts", new Body() {
+            public void run() throws Exception {
+                // 没有 params/assets 的合法 v1 文档不受声明数检查影响。
+                PxlParser.parse(currentDocument(1, 1, "[\"FFFFFFFF\"]",
+                        "[{\"op\":\"fill\",\"slot\":1}]").getBytes(UTF8));
+                StringBuilder params = new StringBuilder();
+                for (int index = 0; index < 257; index++) {
+                    if (index > 0) {
+                        params.append(',');
+                    }
+                    params.append("\"p").append(index)
+                            .append("\":{\"type\":\"integer\",\"default\":0}");
+                }
+                String withParams = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                        + "\"encoding\":\"char\",\"palette\":[\"FFFFFFFF\"],"
+                        + "\"params\":{" + params + "},"
+                        + "\"layers\":[{\"name\":\"base\",\"blend\":\"normal\","
+                        + "\"ops\":[{\"op\":\"fill\",\"slot\":1}]}]}";
+                try {
+                    PxlParser.parse(withParams.getBytes(UTF8));
+                    throw new AssertionError("PxlParser.parse must reject 257 params");
+                } catch (PxlFormatException failure) {
+                    equal(Codes.PXL002, failure.code(),
+                            "PxlParser.parse 的 257 个默认参数报 PXL002");
+                    contains(failure.getMessage(), "257", "PXL002 必须给出声明数");
+                }
+                // 声明阶段（缺 type 是 PXL001、默认值类型错是 PXL012）优先于阶段 6 的
+                // 声明数上限 PXL002：256/257 × {合法, 末项缺 type, 末项 integer default true}。
+                for (int count : new int[] {256, 257}) {
+                    for (int mode = 0; mode < 3; mode++) {
+                        StringBuilder declared = new StringBuilder();
+                        for (int index = 0; index < count; index++) {
+                            if (index > 0) {
+                                declared.append(',');
+                            }
+                            declared.append("\"p").append(index).append("\":");
+                            if (index < count - 1 || mode == 0) {
+                                declared.append("{\"type\":\"integer\",\"default\":0}");
+                            } else if (mode == 1) {
+                                declared.append("{\"default\":0}");
+                            } else {
+                                declared.append("{\"type\":\"integer\",\"default\":true}");
+                            }
+                        }
+                        String probe = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                                + "\"encoding\":\"char\",\"palette\":[\"FFFFFFFF\"],"
+                                + "\"params\":{" + declared + "},"
+                                + "\"layers\":[{\"name\":\"base\",\"blend\":\"normal\","
+                                + "\"ops\":[{\"op\":\"fill\",\"slot\":1}]}]}";
+                        String expected = mode == 0
+                                ? (count == 256 ? null : Codes.PXL002)
+                                : (mode == 1 ? Codes.PXL001 : Codes.PXL012);
+                        String label = "PxlParser.parse " + count + " params mode " + mode;
+                        if (expected == null) {
+                            PxlParser.parse(probe.getBytes(UTF8));
+                        } else {
+                            try {
+                                PxlParser.parse(probe.getBytes(UTF8));
+                                throw new AssertionError(label + " 必须以 " + expected + " 失败");
+                            } catch (PxlFormatException failure) {
+                                equal(expected, failure.code(), label);
+                            }
+                        }
+                    }
+                }
+                StringBuilder assets = new StringBuilder();
+                for (int index = 0; index < 4097; index++) {
+                    if (index > 0) {
+                        assets.append(',');
+                    }
+                    assets.append("\"a").append(index)
+                            .append("\":{\"kind\":\"pxl\",\"path\":\"x.pxl\"}");
+                }
+                String withAssets = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                        + "\"encoding\":\"char\",\"palette\":[\"FFFFFFFF\"],"
+                        + "\"assets\":{" + assets + "},"
+                        + "\"layers\":[{\"name\":\"base\",\"blend\":\"normal\","
+                        + "\"ops\":[{\"op\":\"fill\",\"slot\":1}]}]}";
+                try {
+                    PxlParser.parse(withAssets.getBytes(UTF8));
+                    throw new AssertionError("PxlParser.parse must reject 4097 assets");
+                } catch (PxlFormatException failure) {
+                    equal(Codes.PXL002, failure.code(),
+                            "PxlParser.parse 的 4097 个未使用 asset 报 PXL002");
+                    contains(failure.getMessage(), "4097", "PXL002 必须给出声明数");
+                }
+            }
+        });
+        run("v1.parser-phase-p-priority", new Body() {
+            public void run() throws Exception {
+                StringBuilder params = new StringBuilder();
+                for (int index = 0; index < 257; index++) {
+                    if (index > 0) {
+                        params.append(',');
+                    }
+                    params.append("\"p").append(index)
+                            .append("\":{\"type\":\"integer\",\"default\":1}");
+                }
+                String palette = "\"palette\":[\"FFFFFFFF\"],";
+                String fill = "\"layers\":[{\"name\":\"base\",\"blend\":\"normal\","
+                        + "\"ops\":[{\"op\":\"fill\",\"slot\":1}]}]}";
+                String head = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                        + "\"encoding\":\"char\",\"params\":{" + params + "},";
+                // R19-1：公开 PxlParser.parse 必须走完整的阶段 P（声明/PXL012 先于阶段 6 的
+                // 声明数 PXL002 与阶段 5 的网格 token 检查），与 PxlCompiler.compile 一致。
+                expectParserAndCompiler(head + "\"palette\":[\"$foo\"]," + fill,
+                        Codes.PXL012, "257 params + palette 引用未声明参数");
+                expectParserAndCompiler(head + "\"palette\":[\"$p0\"]," + fill,
+                        Codes.PXL012, "257 params + palette 引用整数参数");
+                expectParserAndCompiler(head + palette
+                        + "\"assets\":{\"a\":{\"kind\":\"pxl\",\"path\":\"a.pxl\","
+                        + "\"params\":{\"tint\":\"$foo\"}}}," + fill,
+                        Codes.PXL012, "257 params + asset 参数映射引用未声明参数");
+                expectParserAndCompiler(head + "\"palette\":[\"$foo\"],"
+                        + "\"layers\":[{\"name\":\"base\",\"blend\":\"normal\","
+                        + "\"ops\":[{\"op\":\"grid\",\"x\":0,\"y\":0,"
+                        + "\"grid\":[\"!!!!\",\"!!!!\",\"!!!!\",\"!!!!\"]}]}]}",
+                        Codes.PXL012, "257 params + 未声明参引 + 非法 grid token");
+                // 非法 grid token 不再是合法字符 Z（大写 Z 在 char 字母表里）：256 个声明
+                // 阶段 P/阶段 4 都通过后，阶段 5 的 token 检查必须报 PXL001（不是 PXL005/PXL002）。
+                StringBuilder params256 = new StringBuilder();
+                for (int index = 0; index < 256; index++) {
+                    if (index > 0) {
+                        params256.append(',');
+                    }
+                    params256.append("\"p").append(index)
+                            .append("\":{\"type\":\"integer\",\"default\":1}");
+                }
+                String head256 = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                        + "\"encoding\":\"char\",\"params\":{" + params256 + "},";
+                String illegalGrid = palette
+                        + "\"layers\":[{\"name\":\"base\",\"blend\":\"normal\","
+                        + "\"ops\":[{\"op\":\"grid\",\"x\":0,\"y\":0,"
+                        + "\"grid\":[\"!!!!\",\"!!!!\",\"!!!!\",\"!!!!\"]}]}]}";
+                expectParserAndCompiler(head256 + illegalGrid, Codes.PXL001,
+                        "256 params + 非法 grid token");
+                expectParserAndCompiler(head + illegalGrid, Codes.PXL001,
+                        "257 params + 非法 grid token（阶段 5 先于阶段 6 的 PXL002）");
+                // R19-2：参引禁令（阶段 P，§11.2 行 3）先于 params 成员/名字语法（行 4）。
+                String declarations = "\"params\":{\"n\":{\"type\":\"integer\",\"default\":1}},";
+                String valid = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                        + "\"encoding\":\"char\"," + declarations + palette + fill;
+                expectParserAndCompiler(valid, null, "合法控制组");
+                expectParserAndCompiler("{\"format\":\"PXL\",\"version\":1,\"width\":1,"
+                        + "\"height\":1,\"encoding\":\"char\",\"params\":{"
+                        + "\"B\":{\"type\":\"integer\",\"default\":1}}," + palette + fill,
+                        Codes.PXL001, "仅非法参数名");
+                expectParserAndCompiler("{\"format\":\"PXL\",\"version\":1,\"width\":\"$n\","
+                        + "\"height\":1,\"encoding\":\"char\"," + declarations + palette + fill,
+                        Codes.PXL012, "仅禁止位置的 width 参引");
+                expectParserAndCompiler("{\"format\":\"PXL\",\"version\":1,\"width\":\"$n\","
+                        + "\"height\":1,\"encoding\":\"char\",\"params\":{"
+                        + "\"n\":{\"type\":\"integer\",\"default\":1},"
+                        + "\"B\":{\"type\":\"integer\",\"default\":1}},"
+                        + palette + fill, Codes.PXL012, "非法参数名 + width 参引并存");
+                expectParserAndCompiler("{\"format\":\"PXL\",\"version\":1,\"width\":\"$n\","
+                        + "\"height\":1,\"encoding\":\"char\",\"params\":{"
+                        + "\"n\":{\"type\":\"integer\",\"default\":1,\"extra\":true}},"
+                        + palette + fill, Codes.PXL012, "多余声明成员 + width 参引并存");
+                // 默认值补全后可替换、可渲染；带必填参数的文档在无 bindings 的公开入口报 PXL012。
+                String colorRef = "{\"format\":\"PXL\",\"version\":1,\"width\":1,"
+                        + "\"height\":1,\"encoding\":\"char\",\"params\":{"
+                        + "\"c\":{\"type\":\"color\",\"default\":\"FFFFFFFF\"}},"
+                        + "\"palette\":[\"$c\"]," + fill;
+                byte[] parsedPixels = PxlParser.parse(colorRef.getBytes(UTF8)).renderRgba();
+                equal(4, parsedPixels.length, "默认参数 + 合法参引的渲染长度");
+                for (int index = 0; index < 4; index++) {
+                    equal(0xFF, parsedPixels[index] & 0xFF, "默认参数 + 合法参引的渲染像素");
+                }
+                PxlCompiler.Compiled compiled = PxlCompiler.compile("entry.pxl",
+                        MemoryAssetResolver.of(mapOfBytes("entry.pxl", colorRef)));
+                equal(true, java.util.Arrays.equals(parsedPixels, compiled.renderRgba()),
+                        "PxlParser.parse 与 PxlCompiler.compile 渲染一致");
+                expectParserAndCompiler("{\"format\":\"PXL\",\"version\":1,\"width\":1,"
+                        + "\"height\":1,\"encoding\":\"char\",\"params\":{"
+                        + "\"n\":{\"type\":\"integer\"}}," + palette + fill,
+                        Codes.PXL012, "必填参数在公开入口无 bindings");
+            }
+        });
+        run("v1.parser-phase-p-lenient-matrix", new Body() {
+            public void run() throws Exception {
+                String fill = "{\"op\":\"fill\",\"slot\":1}";
+                // 前置条件：params 不是对象 → PXL001，先于任何参引扫描。
+                expectParserAndCompiler(phaseDocument("null", null, fill, null)
+                        .replace("\"width\":1", "\"width\":\"$n\""),
+                        Codes.PXL001, "params:null + width 参引");
+                expectParserAndCompiler(phaseDocument("[]", null, fill, null)
+                        .replace("\"width\":1", "\"width\":\"$n\""),
+                        Codes.PXL001, "params:[] + width 参引");
+                String bAndN = "{\"n\":{\"type\":\"integer\",\"default\":1},"
+                        + "\"B\":{\"type\":\"integer\",\"default\":1}}";
+                expectParserAndCompiler(phaseDocument(bAndN, "\"$Invalid\"", fill, null),
+                        Codes.PXL012, "非法参数名 + palette 非法参引");
+                expectParserAndCompiler(phaseDocument(bAndN, "\"$foo\"", fill, null),
+                        Codes.PXL012, "非法参数名 + palette 未声明参引");
+                expectParserAndCompiler(phaseDocument(
+                        "{\"B\":{\"type\":\"integer\",\"default\":1},"
+                                + "\"r\":{\"type\":\"integer\"}}", null, fill, null),
+                        Codes.PXL012, "非法参数名 + 缺必需参数");
+                expectParserAndCompiler(phaseDocument(
+                        "{\"B\":{\"type\":\"integer\",\"default\":1},"
+                                + "\"x\":{\"type\":\"integer\",\"default\":true}}",
+                        null, fill, null),
+                        Codes.PXL012, "非法参数名在前 + 后续 integer default true");
+                expectParserAndCompiler(phaseDocument(
+                        "{\"x\":{\"type\":\"integer\",\"default\":true},"
+                                + "\"B\":{\"type\":\"integer\",\"default\":1}}",
+                        null, fill, null),
+                        Codes.PXL012, "integer default true 在前 + 非法参数名在后");
+                expectParserAndCompiler(phaseDocument(
+                        "{\"B\":{\"type\":\"integer\",\"default\":1}}", null, fill, null),
+                        Codes.PXL001, "仅非法参数名 B");
+                // round-21 P2-2：只有严格形状的声明且无 default 才触发阶段 P 的缺必需参数
+                // PXL012；畸形声明（非法名字/多余成员）缺值留给阶段 4 的严格校验报 PXL001。
+                expectParserAndCompiler(phaseDocument(
+                        "{\"B\":{\"type\":\"integer\"}}", null, fill, null),
+                        Codes.PXL001, "非法参数名 B 无默认值 → PXL001");
+                expectParserAndCompiler(phaseDocument(
+                        "{\"n\":{\"type\":\"integer\",\"extra\":1}}", null, fill, null),
+                        Codes.PXL001, "多余声明成员 n 无默认值 → PXL001");
+                expectParserAndCompilerMessage(phaseDocument(
+                        "{\"a\":{\"type\":\"integer\",\"extra\":1,\"default\":1},"
+                                + "\"z\":{\"type\":\"integer\"}}", null, fill, null),
+                        Codes.PXL012, "缺少必需参数: \"z\"", "\"a\"",
+                        "多余成员带默认值 + 严格必填 z 缺绑定 → PXL012 指向 z");
+                expectParserAndCompiler(phaseDocument(
+                        "{\"a\":{\"type\":\"integer\",\"extra\":1,\"default\":1},"
+                                + "\"z\":{\"type\":\"integer\"},"
+                                + "\"n\":{\"type\":\"integer\",\"default\":0}}",
+                        null, fill, null).replace("\"width\":1", "\"width\":\"$n\""),
+                        Codes.PXL012, "多余成员带默认值 + 严格必填 z + width 禁止位置参引（阶段 P 参引优先）");
+                expectParserAndCompiler(phaseDocument(
+                        "{\"n\":{\"type\":\"integer\",\"default\":1}}", null, fill, null)
+                        .replace("\"width\":1", "\"width\":\"$n\""),
+                        Codes.PXL012, "仅 width 禁止位置参引");
+                for (int count : new int[] {256, 257}) {
+                    for (int mode = 0; mode < 3; mode++) {
+                        String expected = mode == 0 ? (count == 256 ? null : Codes.PXL002)
+                                : (mode == 1 ? Codes.PXL001 : Codes.PXL012);
+                        expectParserAndCompiler(phaseDocument(
+                                phaseNumberedParams(count, mode), null, fill, null),
+                                expected, count + " params mode " + mode);
+                    }
+                }
+                StringBuilder assets = new StringBuilder("{");
+                for (int index = 0; index < 4097; index++) {
+                    if (index > 0) {
+                        assets.append(',');
+                    }
+                    assets.append("\"a").append(index)
+                            .append("\":{\"kind\":\"pxl\",\"path\":\"x.pxl\"}");
+                }
+                assets.append('}');
+                expectParserAndCompiler(phaseDocument(null, null, fill, assets.toString()),
+                        Codes.PXL002, "4097 unused assets");
+                expectParserAndCompiler(phaseDocument(
+                        "{\"n\":{\"type\":\"integer\",\"default\":1}}", null, fill, null),
+                        null, "合法控制组");
+            }
+        });
+        run("v1.parser-external-asset-stamps", new Body() {
+            public void run() throws Exception {
+                String parameterized = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                        + "\"encoding\":\"char\",\"palette\":[\"FFFFFFFF\"],"
+                        + "\"params\":{\"pick\":{\"type\":\"asset\",\"default\":\"a\"}},"
+                        + "\"assets\":{\"a\":{\"kind\":\"png\",\"path\":\"a.png\"}},"
+                        + "\"layers\":[{\"name\":\"base\",\"blend\":\"normal\","
+                        + "\"ops\":[{\"op\":\"stamp\",\"x\":0,\"y\":0,\"asset\":\"$pick\"}]}]}";
+                try {
+                    PxlParser.parse(parameterized.getBytes(UTF8));
+                    throw new AssertionError("PxlParser.parse 不得为外部资产文档返回 Renderer");
+                } catch (PxlFormatException failure) {
+                    equal(Codes.PXL009, failure.code(), "PxlParser 外部资产引用必须 PXL009");
+                    contains(failure.getMessage(), "asset resolver",
+                            "PXL009 必须说明 PxlParser 没有 asset resolver");
+                    contains(failure.getMessage(), "PxlCompiler",
+                            "PXL009 必须指引使用 PxlCompiler");
+                }
+                String literal = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                        + "\"encoding\":\"char\",\"palette\":[\"FFFFFFFF\"],"
+                        + "\"assets\":{\"a\":{\"kind\":\"png\",\"path\":\"a.png\"}},"
+                        + "\"layers\":[{\"name\":\"base\",\"blend\":\"normal\","
+                        + "\"ops\":[{\"op\":\"stamp\",\"x\":0,\"y\":0,\"asset\":\"a\"}]}]}";
+                try {
+                    PxlParser.parse(literal.getBytes(UTF8));
+                    throw new AssertionError("字面 asset stamp 也不得从 PxlParser 返回 Renderer");
+                } catch (PxlFormatException failure) {
+                    equal(Codes.PXL009, failure.code(), "字面外部资产引用必须 PXL009");
+                }
+                // 自包含的默认 color/integer 参数文档：parser 与 compiler 逐字节一致。
+                String selfContained = "{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,"
+                        + "\"encoding\":\"char\",\"params\":{"
+                        + "\"c\":{\"type\":\"color\",\"default\":\"FFFFFFFF\"},"
+                        + "\"n\":{\"type\":\"integer\",\"default\":0}},"
+                        + "\"palette\":[\"$c\"],"
+                        + "\"layers\":[{\"name\":\"base\",\"blend\":\"normal\","
+                        + "\"ops\":[{\"op\":\"pixel\",\"x\":\"$n\",\"y\":\"$n\",\"slot\":1}]}]}";
+                byte[] parsedPixels = PxlParser.parse(selfContained.getBytes(UTF8)).renderRgba();
+                PxlCompiler.Compiled compiled = PxlCompiler.compile("entry.pxl",
+                        MemoryAssetResolver.of(mapOfBytes("entry.pxl", selfContained)));
+                equal(true, java.util.Arrays.equals(parsedPixels, compiled.renderRgba()),
+                        "自包含参数文档 parser/compiler 渲染一致");
+                equal(4, compiled.renderRgba().length, "1×1 渲染长度");
+                // 带真实 PNG 资产根：PxlCompiler 必须能编译同一份参数化外部资产文档并渲染。
+                java.nio.file.Path root = java.nio.file.Files.createTempDirectory("texel-asset-stamp");
+                try {
+                    java.nio.file.Files.write(root.resolve("entry.pxl"), parameterized.getBytes(UTF8));
+                    byte[] png = PngEncoder.encode(1, 1,
+                            new byte[] {(byte) 0xFF, 0, 0, (byte) 0xFF});
+                    java.nio.file.Files.write(root.resolve("a.png"), png);
+                    PxlCompiler.Compiled out = PxlCompiler.compile("entry.pxl",
+                            FileAssetResolver.rootedAt(root));
+                    byte[] rgba = out.renderRgba();
+                    equal(4, rgba.length, "外部资产 stamp 渲染长度");
+                    equal(0xFF, rgba[0] & 0xFF, "stamp 像素 R");
+                    equal(0x00, rgba[1] & 0xFF, "stamp 像素 G");
+                    equal(0x00, rgba[2] & 0xFF, "stamp 像素 B");
+                    equal(0xFF, rgba[3] & 0xFF, "stamp 像素 A");
+                } finally {
+                    deleteQuietly(root);
                 }
             }
         });
@@ -1236,6 +1908,83 @@ public final class CompilerTestMain {
         }
     }
 
+    /** 同一份文档在公开 PxlParser.parse 与 PxlCompiler.compile 上必须给出同一个码。 */
+    private static void expectParserAndCompiler(String document, String code, String what)
+            throws PxlFormatException {
+        if (code == null) {
+            PxlParser.parse(document.getBytes(UTF8));
+            PxlCompiler.compile("entry.pxl", MemoryAssetResolver.of(mapOfBytes("entry.pxl", document)));
+            return;
+        }
+        try {
+            PxlParser.parse(document.getBytes(UTF8));
+            throw new AssertionError(what + "：PxlParser.parse 应当失败却没有");
+        } catch (PxlFormatException failure) {
+            equal(code, failure.code(), what + "（PxlParser.parse）：" + failure.getMessage());
+        }
+        expectCompile("entry.pxl", mapOf("entry.pxl", document), code,
+                what + "（PxlCompiler.compile）");
+    }
+
+    /** 同 expectParserAndCompiler，并校验失败消息包含 needle、不包含 forbidden。 */
+    private static void expectParserAndCompilerMessage(String document, String code,
+            String needle, String forbidden, String what) throws PxlFormatException {
+        try {
+            PxlParser.parse(document.getBytes(UTF8));
+            throw new AssertionError(what + "：PxlParser.parse 应当失败却没有");
+        } catch (PxlFormatException failure) {
+            equal(code, failure.code(), what + "（PxlParser.parse）：" + failure.getMessage());
+            contains(failure.getMessage(), needle, what + "（PxlParser.parse 消息）");
+            if (forbidden != null && failure.getMessage().indexOf(forbidden) >= 0) {
+                throw new AssertionError(what + "：消息不应包含 \"" + forbidden + "\"，实际: "
+                        + failure.getMessage());
+            }
+        }
+        PxlFormatException compiled = expectCompileFailure("entry.pxl",
+                mapOfBytes("entry.pxl", document), code, what + "（PxlCompiler.compile）");
+        contains(compiled.getMessage(), needle, what + "（PxlCompiler.compile 消息）");
+        if (forbidden != null && compiled.getMessage().indexOf(forbidden) >= 0) {
+            throw new AssertionError(what + "：消息不应包含 \"" + forbidden + "\"，实际: "
+                    + compiled.getMessage());
+        }
+    }
+
+    /** 构造 1×1 char 探针文档；params/assets 为 null 表示不写该成员。 */
+    private static String phaseDocument(String params, String palette, String ops, String assets) {
+        StringBuilder out = new StringBuilder();
+        out.append("{\"format\":\"PXL\",\"version\":1,\"width\":1,\"height\":1,\"encoding\":\"char\",")
+                .append("\"palette\":[").append(palette == null ? "\"FFFFFFFF\"" : palette)
+                .append("],");
+        if (params != null) {
+            out.append("\"params\":").append(params).append(',');
+        }
+        if (assets != null) {
+            out.append("\"assets\":").append(assets).append(',');
+        }
+        out.append("\"layers\":[{\"name\":\"base\",\"blend\":\"normal\",\"ops\":[")
+                .append(ops).append("]}]}");
+        return out.toString();
+    }
+
+    /** 编号参数：mode 0 合法、1 末项缺 type、2 末项 integer default true。 */
+    private static String phaseNumberedParams(int count, int mode) {
+        StringBuilder params = new StringBuilder("{");
+        for (int index = 0; index < count; index++) {
+            if (index > 0) {
+                params.append(',');
+            }
+            params.append("\"p").append(index).append("\":");
+            if (index < count - 1 || mode == 0) {
+                params.append("{\"type\":\"integer\",\"default\":1}");
+            } else if (mode == 1) {
+                params.append("{\"default\":0}");
+            } else {
+                params.append("{\"type\":\"integer\",\"default\":true}");
+            }
+        }
+        return params.append('}').toString();
+    }
+
     private static void assertPixel(byte[] rgba, int width, int x, int y,
             int r, int g, int b, int a) {
         int offset = (y * width + x) * 4;
@@ -1283,12 +2032,15 @@ public final class CompilerTestMain {
      * exit 0；CI 里 grep "COMPILER_UNITS=68" 会把「66 跑 + 2 跳过」和「68 全跑」混为一谈。
      * 断言 executed + SKIPPED == 总数，并限定跳过名单，才让这个数字可信。
      */
-    private static final int EXPECTED_TOTAL = 75;
+    private static final int EXPECTED_TOTAL = 85;
 
     private static final java.util.Set<String> ALLOWED_SKIPS =
             new java.util.HashSet<String>(java.util.Arrays.asList(
                     "v1.resolver-follows-final-symlink",
-                    "v1.resolver-rejects-symlink-escape"));
+                    "v1.resolver-rejects-symlink-escape",
+                    "v1.resolver-case-alias-chain",
+                    "v1.resolver-case-sibling-fallback",
+                    "v1.resolver-windows-trailing-dot"));
 
     private static void run(String name, Body body) {
         executed++;
@@ -1369,24 +2121,20 @@ public final class CompilerTestMain {
         });
         run("v1.png-pixel-budget-stops-decoding", new Body() {
             public void run() throws Exception {
-                // §10.2「累计 PNG 解码像素数」按名字就该约束**解码工作量**（审查 R4-02）：
-                // 32 张互不相同的 2048x2048，预算 2^24 只容得下 4 张，第 5 张起必须**不解码**。
-                //
-                // 判据是结构性的，既不靠计时也不靠计数器：第 5 张起只有 签名+IHDR（没有
-                // IDAT/IEND），一旦被解码就必报 PXL006「缺少 IEND」；正确实现只读头部，
-                // 于是报 PXL011。改回"全部解码完再判预算"时这条立刻变红。
-                long started = System.nanoTime();
+                // 前 4 张恰好用完预算。第 5 张只有合法的 IHDR，读取后超限，不应尝试解码。
+                // 第 6 张的 IHDR CRC 错误，超限后连头部也不应解析（§11.2）。
+                Map<String, byte[]> files = manyDistinctPngs(6, 4);
+                String lastPath = "art/p0005.png";
+                byte[] badHeader = files.get(lastPath).clone();
+                badHeader[badHeader.length - 1] ^= 1;
+                files.put(lastPath, badHeader);
                 PxlFormatException failure = expectCompileFailure("entry.pxl",
-                        manyDistinctPngs(32, 4), Codes.PXL011, "32 张 2048^2 越过累计像素预算");
-                long millis = (System.nanoTime() - started) / 1000000L;
+                        files, Codes.PXL011, "超限后不再解析 PNG 头部");
                 contains(failure.getMessage(), "累计 PNG 解码像素数", "必须是像素预算");
-                contains(failure.getMessage(), "134217728", "32 x 2048 x 2048 的累加值");
-                // 墙钟只打印、**不判定**：只解 4 张约 0.4s，32 张全解约 1.2s（审查实测），
-                // 但共享 CI 上"只解 4 张"也可能超过任何固定阈值 —— 那种门禁不可判定，
-                // 慢机上会假红、快机上又挡不住。判据已由上面的结构性断言给出：
-                // 第 5 张起只有 IHDR，一旦解码必 PXL006，所以走到 PXL011 就等于"没有解码"。
-                System.out.println("[INFO] 像素预算判定耗时=" + millis + "ms（参考：只解 4 张约 0.4s，"
-                        + "32 张全解约 1.2s；本门禁以结构性断言判定，不用计时）");
+                contains(failure.getMessage(), "20971520", "只累计前 5 张 2048 x 2048");
+
+                files.put(lastPath, new byte[0]);
+                expectCompileFailure("entry.pxl", files, Codes.PXL009, "超限后仍须检查 PNG 签名");
             }
         });
         run("v1.asset-stamp-area-only-in-session-budget", new Body() {
