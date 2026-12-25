@@ -438,7 +438,7 @@ const char* param_type_name(ParamType type) {
 void collect_lenient_params(const JsonValue& root, std::vector<LenientParam>& out) {
   const JsonValue* params = member_of(root, "params");
   if (params == nullptr) return;
-  if (!params->is_object()) fail(codes::k001, "\"params\" 必须是对象");
+  if (!params->is_object()) fail(codes::k001, "params 必须是对象");
   for (const auto& entry : params->members) {
     const std::string& name = entry.first;
     const JsonValue& value = entry.second;
@@ -593,7 +593,7 @@ void check_reference_bindings(const JsonValue& node, std::string& where,
 void validate_params_strict(const JsonValue& root) {
   const JsonValue* params = member_of(root, "params");
   if (params == nullptr) return;
-  if (!params->is_object()) fail(codes::k001, "\"params\" 必须是对象");
+  if (!params->is_object()) fail(codes::k001, "params 必须是对象");
   for (const auto& entry : params->members) {
     const std::string& name = entry.first;
     const JsonValue& value = entry.second;
