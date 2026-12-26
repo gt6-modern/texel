@@ -108,8 +108,7 @@ void check_shape(const std::string& text) {
     const auto byte = static_cast<unsigned char>(text[index]);
     if (byte >= 0x80) {
       const auto unit = next_utf16_unit(text, index);
-      escape("逻辑路径出现非法字节 0x" + hex4(byte).substr(2) + "（解码为 " + describe(unit)
-             + "；只允许 a-z 0-9 - _ . /）");
+      escape("逻辑路径出现非法字符 " + describe(unit) + "（只允许 a-z 0-9 - _ . /）");
     }
     if (!is_allowed(byte)) {
       escape("逻辑路径出现非法字符 " + describe(byte) + "（只允许 a-z 0-9 - _ . /）");

@@ -188,7 +188,7 @@ void read_codes(BitReader& in, const Huffman& literal, const Huffman& distance,
     }
     if (symbol == 256) return;
     symbol -= 257;
-    if (symbol >= 29) fail_zlib("invalid length code");
+    if (symbol >= 29) fail_zlib("invalid literal/length code");
     const int length = static_cast<int>(kLengthBase[symbol]) +
                        static_cast<int>(in.bits(kLengthExtra[symbol]));
     const int distance_symbol = decode_symbol(in, distance);
@@ -214,7 +214,7 @@ void read_stored(BitReader& in, std::vector<std::uint8_t>& out, std::size_t expe
   in.align_to_byte();
   const std::uint32_t declared = in.bits(16);
   const std::uint32_t complement = in.bits(16);
-  if (declared != ((~complement) & 0xFFFFu)) fail_zlib("stored block length mismatch");
+  if (declared != ((~complement) & 0xFFFFu)) fail_zlib("invalid stored block lengths");
   for (std::uint32_t index = 0; index < declared; ++index) {
     put_byte(out, expected, static_cast<std::uint8_t>(in.bits(8)));
   }
@@ -234,14 +234,14 @@ void read_dynamic(BitReader& in, Huffman& literal, Huffman& distance) {
   }
   Huffman code_length_tree;
   if (build(code_length_tree, code_lengths.data(), kCodeLengthCodeCount) != 0) {
-    fail_zlib("incomplete code length code");
+    fail_zlib("invalid code lengths set");
   }
   const int total = literal_count + distance_count;
   std::vector<std::int16_t> lengths(static_cast<std::size_t>(total), 0);
   int index = 0;
   while (index < total) {
     const int symbol = decode_symbol(in, code_length_tree);
-    if (symbol < 0) fail_zlib("invalid code length symbol");
+    if (symbol < 0) fail_zlib("invalid code lengths set");
     if (symbol < 16) {
       lengths[static_cast<std::size_t>(index++)] = static_cast<std::int16_t>(symbol);
       continue;
@@ -249,7 +249,7 @@ void read_dynamic(BitReader& in, Huffman& literal, Huffman& distance) {
     std::int16_t repeated = 0;
     int repeat = 0;
     if (symbol == 16) {
-      if (index == 0) fail_zlib("repeat with no previous length");
+      if (index == 0) fail_zlib("invalid bit length repeat");
       repeated = lengths[static_cast<std::size_t>(index - 1)];
       repeat = 3 + static_cast<int>(in.bits(2));
     } else if (symbol == 17) {
@@ -257,24 +257,24 @@ void read_dynamic(BitReader& in, Huffman& literal, Huffman& distance) {
     } else {
       repeat = 11 + static_cast<int>(in.bits(7));
     }
-    if (index + repeat > total) fail_zlib("too many code lengths");
+    if (index + repeat > total) fail_zlib("invalid bit length repeat");
     while (repeat-- > 0) {
       lengths[static_cast<std::size_t>(index++)] = repeated;
     }
   }
-  if (lengths[256] == 0) fail_zlib("no end-of-block code");
+  if (lengths[256] == 0) fail_zlib("invalid code -- missing end-of-block");
   // 不完整码只允许"单个长度为 1 的码"，与 RFC 1951 相符；其它不完整码一律拒绝。
   const int literal_left = build(literal, lengths.data(), literal_count);
   if (literal_left != 0 &&
       (literal_left < 0 ||
        literal_count != literal.count[0] + literal.count[1])) {
-    fail_zlib("incomplete literal/length code");
+    fail_zlib("invalid literal/lengths set");
   }
   const int distance_left = build(distance, lengths.data() + literal_count, distance_count);
   if (distance_left != 0 &&
       (distance_left < 0 ||
        distance_count != distance.count[0] + distance.count[1])) {
-    fail_zlib("incomplete distance code");
+    fail_zlib("invalid distances set");
   }
 }
 
@@ -296,12 +296,16 @@ std::vector<std::uint8_t> inflate_zlib_exact(const std::string& compressed, std:
   if (compressed.size() < 2) fail_short();
   const auto method = static_cast<std::uint8_t>(compressed[0]);
   const auto flags = static_cast<std::uint8_t>(compressed[1]);
-  if ((method & 0x0F) != 8) fail_zlib("compression method must be 8");
-  if ((method >> 4) > 7) fail_zlib("window size too large");
+  // 与 zlib inflate.c 的 HEAD 分支同序：先 FCHECK（%31），再压缩方法，再窗口大小。
+  // 顺序反了会让「方法字节非法且 FCHECK 也不对」的流报出与 Java Inflater 不同的消息。
   if (((static_cast<std::uint32_t>(method) << 8) | flags) % 31 != 0) {
-    fail_zlib("header check failed");
+    fail_zlib("incorrect header check");
   }
-  if ((flags & 0x20) != 0) fail_zlib("preset dictionary not supported");
+  if ((method & 0x0F) != 8) fail_zlib("unknown compression method");
+  if ((method >> 4) > 7) fail_zlib("invalid window size");
+  // Java 的 Inflater 对 FDICT 返回 needsDictionary()（不是 DataFormatException），
+  // PngReader 把它归到「IDAT 解压后字节数不足」；这里必须走同一条诊断。
+  if ((flags & 0x20) != 0) fail_short();
   BitReader in(compressed, 16);
   std::vector<std::uint8_t> out;
   out.reserve(expected);
@@ -341,7 +345,7 @@ std::vector<std::uint8_t> inflate_zlib_exact(const std::string& compressed, std:
       (static_cast<std::uint32_t>(static_cast<std::uint8_t>(compressed[trailer + 1])) << 16) |
       (static_cast<std::uint32_t>(static_cast<std::uint8_t>(compressed[trailer + 2])) << 8) |
       static_cast<std::uint32_t>(static_cast<std::uint8_t>(compressed[trailer + 3]));
-  if (declared_adler != adler32_of(out)) fail_zlib("Adler-32 校验不符");
+  if (declared_adler != adler32_of(out)) fail_zlib("incorrect data check");
   if (trailer + 4 != compressed.size()) fail(codes::k006, "zlib 流之后还有剩余字节");
   if (out.size() < expected) fail_short();
   return out;

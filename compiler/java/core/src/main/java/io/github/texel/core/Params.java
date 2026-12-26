@@ -183,7 +183,11 @@ final class Params {
      */
     static Map<String, Json.Value> bind(Map<String, Decl> declarations, Map<String, String> bindings)
             throws PxlFormatException {
-        for (String name : bindings.keySet()) {
+        // 未声明参数的报错顺序与 C++ 的 std::map 一致：按参数名升序检查，
+        // 不依赖调用方传入的 Map 迭代顺序（CLI 的 LinkedHashMap 是插入顺序）。
+        List<String> givenNames = new ArrayList<String>(bindings.keySet());
+        java.util.Collections.sort(givenNames);
+        for (String name : givenNames) {
             if (!declarations.containsKey(name)) {
                 throw fail(Codes.PXL012, "绑定了未声明的参数: \"" + name + "\"");
             }
@@ -235,7 +239,9 @@ final class Params {
     static Map<String, Json.Value> bindTyped(Map<String, Decl> declarations,
             Map<String, Json.Value> given, Map<String, String> sourceKinds, String assetName)
             throws PxlFormatException {
-        for (String name : given.keySet()) {
+        List<String> givenNames = new ArrayList<String>(given.keySet());
+        java.util.Collections.sort(givenNames);
+        for (String name : givenNames) {
             if (!declarations.containsKey(name)) {
                 throw fail(Codes.PXL012, "绑定了未声明的参数");
             }
