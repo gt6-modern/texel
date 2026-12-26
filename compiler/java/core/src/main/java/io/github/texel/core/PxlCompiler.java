@@ -136,8 +136,16 @@ public final class PxlCompiler {
             throw new NullPointerException("resolver");
         }
         Session session = new Session(resolver);
+        // 入口逻辑路径先规范化（与 C++ normalize_entry 同判据）：非法字符、尾随斜杠、
+        // 字符串层逃逸报 PXL008 并带入口引用链；合法的 `..` 段在读取前折叠。
+        String normalizedEntry;
+        try {
+            normalizedEntry = LogicalPath.normalize(entryLogicalPath);
+        } catch (PxlFormatException failure) {
+            throw failure.withChain(entryLogicalPath);
+        }
         // 相位 A：只解析与记账，一个像素都不写。
-        Node root = session.loadGraph(entryLogicalPath, true, bindings);
+        Node root = session.loadGraph(normalizedEntry, true, bindings);
         // 相位 B：R4。依赖图已经固定，此刻"依赖缺失"该报的早就报了（§11.2 的 R2 先于 R4）。
         session.checkBudgets();
         // 相位 C：预算通过，才允许写像素。

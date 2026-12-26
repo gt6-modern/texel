@@ -169,9 +169,11 @@ const Huffman& fixed_literal_tree() {
 
 const Huffman& fixed_distance_tree() {
   static const Huffman tree = [] {
-    std::vector<std::int16_t> lengths(kDistanceCodeCount, 5);
+    // 固定距离码表有 32 个 5 位码(0..31);30/31 是非法距离码,必须能解出来再报
+    // "invalid distance code",而不是掉出表外继续读位直到输入耗尽(Java 的 Inflater 同判)。
+    std::vector<std::int16_t> lengths(32, 5);
     Huffman built;
-    build(built, lengths.data(), kDistanceCodeCount);
+    build(built, lengths.data(), 32);
     return built;
   }();
   return tree;
@@ -237,6 +239,14 @@ void read_dynamic(BitReader& in, Huffman& literal, Huffman& distance) {
     fail_zlib("invalid code lengths set");
   }
   const int total = literal_count + distance_count;
+  if (code_length_tree.count[0] == kCodeLengthCodeCount) {
+    // zlib 对全零码长表的行为:每个 1 位读作一个长度 0 的符号,直到填满 total 个;
+    // 输入不够按 needsInput(字节数不足)报,填满后因缺 end-of-block 报 invalid code -- missing end-of-block。
+    for (int index = 0; index < total; ++index) {
+      (void)in.bit();
+    }
+    fail_zlib("invalid code -- missing end-of-block");
+  }
   std::vector<std::int16_t> lengths(static_cast<std::size_t>(total), 0);
   int index = 0;
   while (index < total) {
@@ -346,8 +356,9 @@ std::vector<std::uint8_t> inflate_zlib_exact(const std::string& compressed, std:
       (static_cast<std::uint32_t>(static_cast<std::uint8_t>(compressed[trailer + 2])) << 8) |
       static_cast<std::uint32_t>(static_cast<std::uint8_t>(compressed[trailer + 3]));
   if (declared_adler != adler32_of(out)) fail_zlib("incorrect data check");
-  if (trailer + 4 != compressed.size()) fail(codes::k006, "zlib 流之后还有剩余字节");
+  // 与 Java 同序:流已结束但输出没填满先报「字节数不足」,再看尾部是否还有剩余字节。
   if (out.size() < expected) fail_short();
+  if (trailer + 4 != compressed.size()) fail(codes::k006, "zlib 流之后还有剩余字节");
   return out;
 }
 
