@@ -6949,6 +6949,16 @@ class RoundTwentySevenConformanceTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.conformance.select_profile("no-such-profile")
 
+    def test_profile_stale_case_reference_is_rejected(self):
+        (self.tmp / "profiles.tsv").write_text(
+            "pxl-v1\tcomponents\tinclude_all\t-\n"
+            "pxl-v1\tcomponents\texclude\tno-such-case\n", encoding="utf-8")
+        (self.tmp / "v1" / "CASES.tsv").write_text(
+            "case\tform\tdefect\texpected\tnotes\n"
+            "single-fill-4x4\tsingle\t-\tentry.pxl,pixels\tn\n", encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            self.conformance.select_profile("pxl-v1")
+
 
 if __name__ == "__main__":
     unittest.main()

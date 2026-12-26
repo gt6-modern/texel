@@ -2472,6 +2472,13 @@ def select_profile(profile):
                 raise SystemExit("同一档案下动作冲突: " + suite + "/" + case)
             seen_actions[key] = "exclude"
             bucket["exclude"].add(case)
+    # 精确 include/exclude 必须指向该 suite 索引里真实存在的 case:过期条目不能静默忽略,
+    # 否则档案声明的集合与实际跑的集合不一致(与 spec/conformance/tools/profile_select.py 同判据)。
+    for suite, bucket in selection.items():
+        known = set(case for case, _cells in _index_rows(suite))
+        for case in sorted(bucket["include"] | bucket["exclude"]):
+            if case not in known:
+                raise SystemExit("profiles.tsv 引用了不存在的 case: " + suite + "/" + case)
     if not any(bucket["include_all"] or bucket["include"] for bucket in selection.values()):
         raise SystemExit("档案 " + profile + " 的选择集为空")
     return selection
