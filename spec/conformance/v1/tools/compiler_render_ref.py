@@ -12,6 +12,11 @@ import re
 import sys
 from pathlib import Path
 
+# 生产实现接受任意长度的规范十进制整数;Python 3.11+ 默认把 int<->str 限制在 4300 位,
+# 关掉它才能让 4301 位的绑定值在 oracle 里与 C++/Java 一样通过(越界只在数值阶段报 PXL002)。
+if hasattr(sys, "set_int_max_str_digits"):
+    sys.set_int_max_str_digits(0)
+
 _BASE_TOOLS = Path(__file__).resolve().parents[2] / "tools"
 if str(_BASE_TOOLS) not in sys.path:
     sys.path.insert(0, str(_BASE_TOOLS))
@@ -91,6 +96,9 @@ def dispatch(data):
 
     本函数是 v1 oracle 唯一“新的判定逻辑”,也是**骨架的唯一实质内容**。
     """
+    # §11.1 例外条款:文档字节上限在 JSON 解析之前判(超限文档不得先被解析)。
+    if len(data) > (64 << 20):
+        _fail("PXL002", "文档 UTF-8 字节数 %d 超过 64 MiB" % len(data))
     document = _generic_object_check(data)
     if _read_format(document) != "PXL":
         _fail("PXL001", "format 必须是字符串 PXL")
@@ -103,7 +111,9 @@ def dispatch(data):
 
 #: 当前这次渲染的 resolver 与基准目录(单线程 oracle,调用 render_entry 时设置)。
 _CURRENT = {"resolver": None, "base": None, "bindings": None, "raster": 0,
-            "nodes": set(), "rendered": {}, "meta": {}}
+            "nodes": set(), "rendered": {}, "meta": {},
+            "budget": {"nodes": False, "files": False, "bytes": False, "raster": False},
+            "files": set(), "bytes": 0}
 
 
 def _render_version_1(data, document):
@@ -175,17 +185,29 @@ class _DirResolver(object):
 
     def read(self, logical):
         actual = self.spelling.get(logical, logical)
-        target = self.base.joinpath(*actual.split("/"))
-        if target.is_file():
-            if actual != logical:
+        if actual != logical:
+            target = self.base.joinpath(*actual.split("/"))
+            if target.is_file():
                 _fail("PXL008", "依赖的实际拼写与逻辑路径不符: %s" % logical)
-            return target.read_bytes()
-        parent = target.parent
-        if parent.is_dir():
-            for item in sorted(parent.iterdir()):
-                if item.name.lower() == target.name.lower() and item.is_file():
-                    _fail("PXL008", "依赖的实际拼写与逻辑路径不符: %s" % logical)
-        _fail("PXL009", "依赖不存在: %s" % logical)
+            _fail("PXL009", "依赖不存在: %s" % logical)
+        # 逐段按目录项的真实拼写匹配(与 C++/Java resolver 同判据):精确命中才 OK,
+        # 只有 ASCII 折叠后相等 -> PXL008,否则 PXL009。不依赖宿主文件系统是否大小写敏感,
+        # 也不使用 Unicode 折叠(§8.2:仅 ASCII A-Z <-> a-z)。
+        current = self.base
+        for segment in logical.split("/"):
+            if not current.is_dir():
+                _fail("PXL009", "依赖不存在: %s" % logical)
+            names = sorted(item.name for item in current.iterdir())
+            if segment in names:
+                current = current / segment
+                continue
+            folded = _ascii_fold(segment)
+            if any(_ascii_fold(name) == folded for name in names):
+                _fail("PXL008", "依赖的实际拼写与逻辑路径不符: %s" % logical)
+            _fail("PXL009", "依赖不存在: %s" % logical)
+        if not current.is_file():
+            _fail("PXL009", "依赖不存在: %s" % logical)
+        return current.read_bytes()
 
 
 _TYPE_NAMES = ("color", "integer", "boolean", "asset", "sprite")
@@ -251,6 +273,17 @@ class _Forwarded(object):
     def __init__(self, value, type_name):
         self.value = value
         self.type_name = type_name
+
+
+def _ascii_fold(text):
+    """仅 ASCII A-Z -> a-z 的折叠(§8.2);非 ASCII 字符原样保留。"""
+    out = []
+    for ch in text:
+        if "A" <= ch <= "Z":
+            out.append(chr(ord(ch) + 32))
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _is_name(text):
@@ -356,6 +389,9 @@ def _json_kind(value):
 
 
 def _sub_forward(values, params, declared_types, value, where):
+    # 映射值 null/数组/对象是结构错 PXL001(§5.2),必须在阶段 P 就拒,不能包成 _Forwarded 漏过。
+    if value is None:
+        _fail("PXL001", "%s 的映射值必须是标量" % where)
     if isinstance(value, str):
         if not value.startswith("$"):
             return _Forwarded(value, "string")
@@ -532,9 +568,16 @@ def _literal(name, type_name, text, document):
             _fail("PXL012", "参数 %r 的颜色必须是八位大写 RGBA 十六进制: %s" % (name, text))
         return text
     if type_name == "integer":
-        if not re.match(r"^-?(0|[1-9][0-9]*)$", text):
+        # fullmatch: `$` 会放过结尾换行("1\n")。手工十进制解析避开 Python 3.11+ 的
+        # int() 4300 位上限:生产实现接受任意长度的规范十进制整数,越界只在数值阶段报 PXL002。
+        if not re.fullmatch(r"-?(0|[1-9][0-9]*)", text):
             _fail("PXL012", "参数 %r 的整数形式非法: %s" % (name, text))
-        return int(text)
+        negative = text.startswith("-")
+        digits = text[1:] if negative else text
+        value = 0
+        for ch in digits:
+            value = value * 10 + (ord(ch) - 48)
+        return -value if negative else value
     if type_name == "boolean":
         if text not in ("true", "false"):
             _fail("PXL012", "参数 %r 的布尔值只能是 true/false: %s" % (name, text))
@@ -740,7 +783,7 @@ def _validate_tokens(document):
             _check_token_rows(rows, encoding)
 
 
-def _validate_numeric(document, doc_bytes=None):
+def _validate_numeric(document):
     """阶段 7:数值域(文档级声明数上限 + 已知 op 整数域)。"""
     for side in ("width", "height"):
         value = base._as_int(document.get(side), side)
@@ -776,8 +819,6 @@ def _validate_numeric(document, doc_bytes=None):
                 if tokens > 65536:
                     _fail("PXL002", "sprite %r 第 %d 行有 %d 个 token,超过 65536"
                           % (sprite_name, row_index, tokens))
-    if doc_bytes is not None and doc_bytes > (64 << 20):
-        _fail("PXL002", "文档 UTF-8 字节数 %d 超过 64 MiB" % doc_bytes)
     for layer in document["layers"]:
         if len(layer["ops"]) > 32768:
             _fail("PXL002", "图层 %r 有 %d 条 op,超过 32768"
@@ -1013,7 +1054,7 @@ def _render_pxl(raw, resolver, logical, stack, bindings, out_meta=None):
     _validate_structure(concrete)                           # 阶段 4
     _validate_encoding(concrete)                            # 阶段 5
     _validate_tokens(concrete)                              # 阶段 6
-    _validate_numeric(concrete, len(raw))                   # 阶段 7
+    _validate_numeric(concrete)                             # 阶段 7
     _validate_encoding_consistency(concrete)                # 阶段 7:派生档位
     _validate_op_names(concrete)                            # 阶段 9
     _validate_capacity(concrete)                            # 阶段 10
@@ -1050,6 +1091,13 @@ def _render_pxl(raw, resolver, logical, stack, bindings, out_meta=None):
         decl = assets.get(asset_name)
         if decl is None:
             _fail("PXL005", "stamp 引用了未声明的 asset: %r" % asset_name)
+        child_path = _resolve_path(logical, decl["path"])
+        # §10.4 第 3 条:深度/循环在读取子文档之前判(与 session.cpp 同序),
+        # 否则第 65 篇缺失时会先报 PXL009 而不是 PXL011。
+        if len(stack) + 1 >= 64:
+            _fail("PXL011", "PXL 引用深度超过 64: %s" % " -> ".join(stack + [logical, child_path]))
+        if child_path in stack or child_path == logical:
+            _fail("PXL010", "循环引用: %s" % " -> ".join(stack + [logical, child_path]))
         child_path, child_raw, child_bindings = _child_inputs(decl, resolver, logical, asset_name)
         child_meta = {}
         _render_pxl(child_raw, resolver, child_path, stack + [logical], child_bindings, child_meta)
@@ -1067,7 +1115,16 @@ def _render_pxl(raw, resolver, logical, stack, bindings, out_meta=None):
     if node_key not in nodes:
         nodes.add(node_key)
         if len(nodes) > 4096:
-            _fail("PXL011", "唯一渲染节点数 %d 超过 4096" % len(nodes))
+            _CURRENT["budget"]["nodes"] = True
+    # 累计 PXL 字节与唯一源文件数(§10.2):按唯一逻辑路径计一次。
+    files = _CURRENT["files"]
+    if logical not in files:
+        files.add(logical)
+        _CURRENT["bytes"] += len(raw)
+        if len(files) > 8192:
+            _CURRENT["budget"]["files"] = True
+        if _CURRENT["bytes"] > (64 << 20):
+            _CURRENT["budget"]["bytes"] = True
     # 冷路径(含缓存不可复用时的重算)都计一次内部工作,与生产 session.cpp 一致。
     _charge_raster(_internal_work(concrete, width, height_px))
     accumulator = bytearray(4 * width * height_px)
@@ -1087,10 +1144,12 @@ def _render_pxl(raw, resolver, logical, stack, bindings, out_meta=None):
 
 
 def _charge_raster(units):
-    """§10.3 全局光栅工作:每个渲染节点的内部 op 工作与每次 asset stamp 写入面积。"""
+    """§10.3 全局光栅工作:每个渲染节点的内部 op 工作与每次 asset stamp 写入面积。
+
+    超限只记账不立刻抛:会话预算属 R4,必须等依赖图(R2)全部解析完再判(§11.2)。"""
     _CURRENT["raster"] = (_CURRENT["raster"] or 0) + units
     if _CURRENT["raster"] > (1 << 24):
-        _fail("PXL011", "全局光栅工作超过 2^24")
+        _CURRENT["budget"]["raster"] = True
 
 
 def _apply_v1_op(buffer, width, height, op, palette, assets, resolver, logical, stack,
@@ -1152,9 +1211,23 @@ def render_entry(base_dir, entry="entry.pxl", bindings=None):
     _CURRENT["nodes"] = set()
     _CURRENT["rendered"] = {}
     _CURRENT["meta"] = {}
+    _CURRENT["budget"] = {"nodes": False, "files": False, "bytes": False, "raster": False}
+    _CURRENT["files"] = set()
+    _CURRENT["bytes"] = 0
     try:
         raw = resolver.read(entry)
-        return _render_pxl(raw, resolver, entry, [], bindings or {})
+        result = _render_pxl(raw, resolver, entry, [], bindings or {})
+        # 相位 B(§11.2 R4):依赖图固定之后才判会话预算,顺序与 session.cpp check_budgets 一致。
+        budget = _CURRENT["budget"]
+        if budget["nodes"]:
+            _fail("PXL011", "唯一渲染节点数超过 4096")
+        if budget["files"]:
+            _fail("PXL011", "唯一实际源文件数超过 8192")
+        if budget["bytes"]:
+            _fail("PXL011", "累计 PXL UTF-8 字节数 %d 超过 64 MiB" % _CURRENT["bytes"])
+        if budget["raster"]:
+            _fail("PXL011", "全局光栅工作超过 2^24")
+        return result
     finally:
         _CURRENT["resolver"] = None
         _CURRENT["base"] = None
@@ -1163,6 +1236,9 @@ def render_entry(base_dir, entry="entry.pxl", bindings=None):
         _CURRENT["nodes"] = set()
         _CURRENT["rendered"] = {}
         _CURRENT["meta"] = {}
+        _CURRENT["budget"] = {"nodes": False, "files": False, "bytes": False, "raster": False}
+        _CURRENT["files"] = set()
+        _CURRENT["bytes"] = 0
 
 
 #: 版本 -> 渲染入口。**加一个版本就在这里加一行**,不要写 if/elif 链:
