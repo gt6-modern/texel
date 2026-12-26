@@ -103,7 +103,7 @@ def dispatch(data):
 
 #: 当前这次渲染的 resolver 与基准目录(单线程 oracle,调用 render_entry 时设置)。
 _CURRENT = {"resolver": None, "base": None, "bindings": None, "raster": 0,
-            "nodes": set()}
+            "nodes": set(), "rendered": {}, "meta": {}}
 
 
 def _render_version_1(data, document):
@@ -289,7 +289,8 @@ def _declared_types(params):
 
 def _check_default(name, type_name, value, document):
     if type_name == "color":
-        if not isinstance(value, str) or not re.match(r"^[0-9A-F]{8}$", value):
+        # fullmatch: Python 的 `$` 会匹配结尾换行之前的位置,"FFFFFFFF\n" 必须被拒。
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9A-F]{8}", value):
             _fail("PXL012", "参数 %r 的默认颜色必须是八位大写 RGBA 十六进制" % (name,))
         return
     if type_name == "integer":
@@ -462,7 +463,9 @@ def _params_and_substitute(document, bindings):
     declared_types = _declared_types(params)
     values = {}
     for name in bindings:
-        if name not in params:
+        # 只认「已识别类型」的声明:type 非法的条目在阶段 P 被跳过,绑定它同样是 PXL012
+        # (与三套生产编译器一致),不能因为它在原始 params 对象里就放行。
+        if name not in declared_types:
             _fail("PXL012", "绑定了未声明的参数: %r" % (name,))
     for name in sorted(params):
         decl = params[name]
@@ -525,7 +528,7 @@ def _params_and_substitute(document, bindings):
 
 def _literal(name, type_name, text, document):
     if type_name == "color":
-        if not re.match(r"^[0-9A-F]{8}$", text):
+        if not re.fullmatch(r"[0-9A-F]{8}", text):
             _fail("PXL012", "参数 %r 的颜色必须是八位大写 RGBA 十六进制: %s" % (name, text))
         return text
     if type_name == "integer":
@@ -737,7 +740,7 @@ def _validate_tokens(document):
             _check_token_rows(rows, encoding)
 
 
-def _validate_numeric(document):
+def _validate_numeric(document, doc_bytes=None):
     """阶段 7:数值域(文档级声明数上限 + 已知 op 整数域)。"""
     for side in ("width", "height"):
         value = base._as_int(document.get(side), side)
@@ -750,11 +753,46 @@ def _validate_numeric(document):
     assets = document.get("assets")
     if isinstance(assets, dict) and len(assets) > 4096:
         _fail("PXL002", "assets 声明数 %d 超过上限 4096" % len(assets))
+    # 文档级资源上限(§10.1,与 validator.cpp phase_numbers 同序同值):面积先于派生档位,
+    # 所以 2049x2048 + encoding=index 必须报 PXL002 而不是 PXL003。
+    area = document["width"] * document["height"]
+    if area > (1 << 22):
+        _fail("PXL002", "width × height = %d 超过 2^22" % area)
+    layer_count = len(document["layers"])
+    if layer_count > 256:
+        _fail("PXL002", "图层数 %d 超过 256" % layer_count)
+    if layer_count * area > (1 << 24):
+        _fail("PXL002", "图层数 × 面积 = %d 超过 2^24" % (layer_count * area))
+    sprites = document.get("sprites")
+    if isinstance(sprites, dict):
+        if len(sprites) > 4096:
+            _fail("PXL002", "sprites 项数 %d 超过 4096" % len(sprites))
+        token_width = _token_width(document["encoding"])
+        for sprite_name, rows in sprites.items():
+            if len(rows) > 65536:
+                _fail("PXL002", "sprite %r 有 %d 行,超过 65536" % (sprite_name, len(rows)))
+            for row_index, row in enumerate(rows):
+                tokens = len(row) // token_width
+                if tokens > 65536:
+                    _fail("PXL002", "sprite %r 第 %d 行有 %d 个 token,超过 65536"
+                          % (sprite_name, row_index, tokens))
+    if doc_bytes is not None and doc_bytes > (64 << 20):
+        _fail("PXL002", "文档 UTF-8 字节数 %d 超过 64 MiB" % doc_bytes)
     for layer in document["layers"]:
+        if len(layer["ops"]) > 32768:
+            _fail("PXL002", "图层 %r 有 %d 条 op,超过 32768"
+                  % (layer.get("name"), len(layer["ops"])))
         for op in layer["ops"]:
             kind = op["op"]
             if kind not in _OP_NAMES:
                 continue  # 未知 op 的数值域不检查 -> 阶段 9 PXL004
+            if kind == "grid":
+                token_width = _token_width(document["encoding"])
+                for row_index, row in enumerate(op["grid"]):
+                    tokens = len(row) // token_width
+                    if tokens > 65536:
+                        _fail("PXL002", "grid op 第 %d 行有 %d 个 token,超过 65536"
+                              % (row_index, tokens))
             if kind == "mirror":
                 for point_name, point_keys in (("from", _MIRROR_FROM), ("to", _MIRROR_TO)):
                     point = op[point_name]
@@ -810,20 +848,51 @@ def _validate_op_names(document):
                 _fail("PXL004", "未知 op: %r" % (op["op"],))
 
 
+def _decode_slot(row, offset, token_width):
+    if token_width == 1:
+        ch = row[offset]
+        if ch == ".":
+            return 0
+        return _CHAR_TOKENS.index(ch) + 1
+    value = 0
+    for index in range(token_width):
+        value = value * 16 + int(row[offset + index], 16)
+    return value
+
+
+def _check_row_slots(rows, encoding, palette_size, where):
+    """阶段 10:行内每个 token 解码出的 slot 不得超过 palette 长度(未引用的 sprite 同样校验)。"""
+    token_width = _token_width(encoding)
+    for row_index, row in enumerate(rows):
+        for offset in range(0, len(row) - token_width + 1, token_width):
+            slot = _decode_slot(row, offset, token_width)
+            if slot > palette_size:
+                _fail("PXL005", "%s 第 %d 行的 token 指向 slot %d,超过 palette 长度 %d"
+                      % (where, row_index, slot, palette_size))
+
+
 def _validate_capacity(document):
     """阶段 10:palette 格式、数值 slot 容量、stamp 名字存在性。"""
     palette = document.get("palette") or []
     if len(palette) > 65535:
         _fail("PXL005", "palette 长度 %d 超过 65535" % len(palette))
-    for item in palette:
-        if not re.match(r"^[0-9A-F]{8}$", item):
+    for index, item in enumerate(palette):
+        if not re.fullmatch(r"[0-9A-F]{8}", item):
             _fail("PXL005", "palette 项格式非法: %r" % (item,))
+        if item == "00000000":
+            _fail("PXL005", "palette 第 %d 项是 00000000,与透明 slot 冲突" % (index + 1))
     sprites = document.get("sprites")
     assets = document.get("assets") or {}
+    if isinstance(sprites, dict):
+        for sprite_name, rows in sprites.items():
+            _check_row_slots(rows, document["encoding"], len(palette),
+                             "sprite %r" % (sprite_name,))
     for layer in document["layers"]:
         for op in layer["ops"]:
             kind = op["op"]
-            if kind in ("fill", "rect", "pixel", "line"):
+            if kind == "grid":
+                _check_row_slots(op["grid"], document["encoding"], len(palette), "grid op")
+            elif kind in ("fill", "rect", "pixel", "line"):
                 if op["slot"] > len(palette):
                     _fail("PXL005", "slot = %d 越过 palette 长度 %d"
                           % (op["slot"], len(palette)))
@@ -911,7 +980,27 @@ def _internal_work(document, width, height):
     return total
 
 
-def _render_pxl(raw, resolver, logical, stack, bindings):
+def _child_inputs(decl, resolver, logical, asset_name):
+    """解析一个被选中 asset 的子文档输入:路径、原始字节、子 bindings。"""
+    child_path = _resolve_path(logical, decl["path"])
+    child_raw = resolver.read(child_path)
+    if decl.get("kind") == "png":
+        if not child_raw.startswith(_PNG_SIGNATURE):
+            _fail("PXL009", "声明 kind=png 但实际字节不是 PNG: %r" % asset_name)
+        raise NotImplementedError(
+            "PNG asset 的解码在 importer 侧的 decoder 上;本 oracle 目前只判 PXL asset")
+    if child_raw.startswith(_PNG_SIGNATURE):
+        _fail("PXL009", "声明 kind=pxl 但实际字节是 PNG: %r" % asset_name)
+    child_bindings = {}
+    for key, value in (decl.get("params") or {}).items():
+        if isinstance(value, _Forwarded):
+            child_bindings[key] = value
+        else:
+            child_bindings[key] = _canonical_text(value)
+    return child_path, child_raw, child_bindings
+
+
+def _render_pxl(raw, resolver, logical, stack, bindings, out_meta=None):
     # §10.4 第 3 条:深度守卫在进入更深一层之前判定,先于循环判定。
     if len(stack) >= 64:
         _fail("PXL011", "PXL 引用深度超过 64: %s" % " -> ".join(stack + [logical]))
@@ -924,34 +1013,77 @@ def _render_pxl(raw, resolver, logical, stack, bindings):
     _validate_structure(concrete)                           # 阶段 4
     _validate_encoding(concrete)                            # 阶段 5
     _validate_tokens(concrete)                              # 阶段 6
-    _validate_numeric(concrete)                             # 阶段 7
+    _validate_numeric(concrete, len(raw))                   # 阶段 7
     _validate_encoding_consistency(concrete)                # 阶段 7:派生档位
     _validate_op_names(concrete)                            # 阶段 9
     _validate_capacity(concrete)                            # 阶段 10
     _validate_asset_paths(concrete, logical)                # 阶段 R1
     assets = concrete.pop("assets", {}) or {}
+    node_key = (logical, _identity_key(values))
+    rendered = _CURRENT.get("rendered")
+    if rendered is None:
+        rendered = {}
+        _CURRENT["rendered"] = rendered
+    meta = _CURRENT.get("meta")
+    if meta is None:
+        meta = {}
+        _CURRENT["meta"] = meta
+    if node_key in rendered:
+        # 与生产 session.cpp 的 reusable() 同判据:缓存子树不得把引用链推过深度上限,
+        # 也不得包含当前链上的任一祖先(否则环会被缓存吞掉)。不可复用就按冷路径重算。
+        cached_subtree, cached_height = meta[node_key]
+        if len(stack) + cached_height - 1 < 64 and not any(p in cached_subtree for p in stack):
+            if out_meta is not None:
+                out_meta["subtree"] = cached_subtree
+                out_meta["height"] = cached_height
+            return rendered[node_key]
+    # §9.1:选中资产按 asset 名 ASCII 升序先建依赖图(深度优先),再渲染。
+    # 这样「a 的子文档坏」先于「z 的子文档缺失」报出,与三套生产编译器一致。
+    selected = set()
+    for layer in concrete["layers"]:
+        for op in layer["ops"]:
+            if op.get("op") == "stamp" and "asset" in op:
+                selected.add(op["asset"])
+    subtree = set([logical])
+    height = 1
+    for asset_name in sorted(selected):
+        decl = assets.get(asset_name)
+        if decl is None:
+            _fail("PXL005", "stamp 引用了未声明的 asset: %r" % asset_name)
+        child_path, child_raw, child_bindings = _child_inputs(decl, resolver, logical, asset_name)
+        child_meta = {}
+        _render_pxl(child_raw, resolver, child_path, stack + [logical], child_bindings, child_meta)
+        subtree |= child_meta.get("subtree", set([child_path]))
+        height = max(height, 1 + child_meta.get("height", 1))
     width = concrete["width"]
-    height = concrete["height"]
+    height_px = concrete["height"]
     palette = concrete.get("palette") or []
     # §10.3:同一渲染节点(逻辑路径 + 规范 bindings)的内部工作只计一次;
     # 每次 stamp 的裁剪目标写入面积仍由父节点按其出现次数计入。
-    node_key = (logical, _identity_key(values))
     nodes = _CURRENT["nodes"]
     if nodes is None:
         nodes = set()
         _CURRENT["nodes"] = nodes
-    first_evaluation = node_key not in nodes
-    if first_evaluation:
+    if node_key not in nodes:
         nodes.add(node_key)
-        _charge_raster(_internal_work(concrete, width, height))
-    accumulator = bytearray(4 * width * height)
+        if len(nodes) > 4096:
+            _fail("PXL011", "唯一渲染节点数 %d 超过 4096" % len(nodes))
+    # 冷路径(含缓存不可复用时的重算)都计一次内部工作,与生产 session.cpp 一致。
+    _charge_raster(_internal_work(concrete, width, height_px))
+    accumulator = bytearray(4 * width * height_px)
     for layer in concrete["layers"]:
-        buffer = bytearray(4 * width * height)
+        buffer = bytearray(4 * width * height_px)
         for op in layer["ops"]:
-            _apply_v1_op(buffer, width, height, op, palette, assets, resolver, logical,
-                         stack + [logical], first_evaluation)
+            _apply_v1_op(buffer, width, height_px, op, palette, assets, resolver, logical,
+                         stack + [logical], True)
         base._blend_layer(accumulator, buffer, layer.get("blend", "normal"))
-    return width, height, bytes(accumulator)
+    result = (width, height_px, bytes(accumulator))
+    rendered[node_key] = result
+    meta[node_key] = (subtree, height)
+    if out_meta is not None:
+        out_meta["subtree"] = subtree
+        out_meta["height"] = height
+    return result
 
 
 def _charge_raster(units):
@@ -968,21 +1100,8 @@ def _apply_v1_op(buffer, width, height, op, palette, assets, resolver, logical, 
         decl = assets.get(op["asset"])
         if decl is None:
             _fail("PXL005", "stamp 引用了未声明的 asset: %r" % op["asset"])
-        child_path = _resolve_path(logical, decl["path"])
-        child_raw = resolver.read(child_path)
-        if decl.get("kind") == "png":
-            if not child_raw.startswith(_PNG_SIGNATURE):
-                _fail("PXL009", "声明 kind=png 但实际字节不是 PNG: %r" % op["asset"])
-            raise NotImplementedError(
-                "PNG asset 的解码在 importer 侧的 decoder 上;本 oracle 目前只判 PXL asset")
-        if child_raw.startswith(_PNG_SIGNATURE):
-            _fail("PXL009", "声明 kind=pxl 但实际字节是 PNG: %r" % op["asset"])
-        child_bindings = {}
-        for key, value in (decl.get("params") or {}).items():
-            if isinstance(value, _Forwarded):
-                child_bindings[key] = value
-            else:
-                child_bindings[key] = _canonical_text(value)
+        child_path, child_raw, child_bindings = _child_inputs(
+            decl, resolver, logical, op["asset"])
         cw, ch, crgba = _render_pxl(child_raw, resolver, child_path, stack, child_bindings)
         _draw_bitmap(buffer, width, height, op, cw, ch, crgba)
         x0 = max(0, op["x"])
@@ -1031,6 +1150,8 @@ def render_entry(base_dir, entry="entry.pxl", bindings=None):
     _CURRENT["bindings"] = bindings or {}
     _CURRENT["raster"] = 0
     _CURRENT["nodes"] = set()
+    _CURRENT["rendered"] = {}
+    _CURRENT["meta"] = {}
     try:
         raw = resolver.read(entry)
         return _render_pxl(raw, resolver, entry, [], bindings or {})
@@ -1040,6 +1161,8 @@ def render_entry(base_dir, entry="entry.pxl", bindings=None):
         _CURRENT["bindings"] = {}
         _CURRENT["raster"] = 0
         _CURRENT["nodes"] = set()
+        _CURRENT["rendered"] = {}
+        _CURRENT["meta"] = {}
 
 
 #: 版本 -> 渲染入口。**加一个版本就在这里加一行**,不要写 if/elif 链:
