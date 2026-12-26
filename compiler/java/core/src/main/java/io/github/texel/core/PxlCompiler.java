@@ -76,8 +76,10 @@ public final class PxlCompiler {
             throw new NullPointerException("entryLogicalPath/resolver");
         }
         Session session = new Session(resolver);
+        // 入口逻辑路径先规范化(与 compile() 同一判据):依赖发现与编译对同一入口必须同判。
+        String normalizedEntry = normalizeEntry(entryLogicalPath);
         try {
-            session.loadGraph(entryLogicalPath, true,
+            session.loadGraph(normalizedEntry, true,
                     bindings == null ? java.util.Collections.<String, String>emptyMap() : bindings);
         } catch (PxlFormatException failure) {
             collectPartial(session, partial);
@@ -138,12 +140,7 @@ public final class PxlCompiler {
         Session session = new Session(resolver);
         // 入口逻辑路径先规范化（与 C++ normalize_entry 同判据）：非法字符、尾随斜杠、
         // 字符串层逃逸报 PXL008 并带入口引用链；合法的 `..` 段在读取前折叠。
-        String normalizedEntry;
-        try {
-            normalizedEntry = LogicalPath.normalize(entryLogicalPath);
-        } catch (PxlFormatException failure) {
-            throw failure.withChain(entryLogicalPath);
-        }
+        String normalizedEntry = normalizeEntry(entryLogicalPath);
         // 相位 A：只解析与记账，一个像素都不写。
         Node root = session.loadGraph(normalizedEntry, true, bindings);
         // 相位 B：R4。依赖图已经固定，此刻"依赖缺失"该报的早就报了（§11.2 的 R2 先于 R4）。
@@ -151,6 +148,16 @@ public final class PxlCompiler {
         // 相位 C：预算通过，才允许写像素。
         byte[] rgba = session.rasterize(root);
         return new Compiled(root.doc.width, root.doc.height, rgba, session.manifest());
+    }
+
+    /** 入口逻辑路径规范化（与 C++ normalize_entry 同判据）：非法字符、尾随斜杠、
+     *  字符串层逃逸报 PXL008 并带入口引用链；合法的 `..` 段在读取前折叠。 */
+    private static String normalizeEntry(String entryLogicalPath) throws PxlFormatException {
+        try {
+            return LogicalPath.normalize(entryLogicalPath);
+        } catch (PxlFormatException failure) {
+            throw failure.withChain(entryLogicalPath);
+        }
     }
 
     /** 编译产物：位图 + 依赖清单（规范 §9.4）。 */
@@ -393,7 +400,7 @@ public final class PxlCompiler {
                 // 否则同一句话会出现两段「引用链」（内联段 + 传播段），且两段尾端还不一样。
                 // 链必须收口到被拒绝的那一篇：否则引用链停在父节点，与 Python 不一致
                 // （发布态复核 F20：缓存根/父节点截断）。
-                throw withChain(fail(Codes.PXL011, "PXL 引用深度 " + (stack.size() + 1)
+                throw withEdgeChain(fail(Codes.PXL011, "PXL 引用深度 " + (stack.size() + 1)
                         + " 超过 " + MAX_DEPTH + "（已进入 " + stack.size() + " 篇，拒绝再进入第 "
                         + (stack.size() + 1) + " 篇；更深的层未被读取）"), logicalPath);
             }
@@ -658,6 +665,26 @@ public final class PxlCompiler {
             return failure.withChain(chainOf(failing));
         }
 
+        /** 给一条「尝试进入子文档」的边补链：即使子文档就是当前栈顶（自环/自引用），
+         *  也要保留这一跳（C++ 的引用链同样保留 entry.pxl -> entry.pxl）。 */
+        private PxlFormatException withEdgeChain(PxlFormatException failure, String failing) {
+            if (failure.hasChain()) {
+                return failure;
+            }
+            StringBuilder out = new StringBuilder();
+            for (String step : stack) {
+                if (out.length() > 0) {
+                    out.append(" -> ");
+                }
+                out.append(step);
+            }
+            if (out.length() > 0) {
+                out.append(" -> ");
+            }
+            out.append(failing);
+            return failure.withChain(out.toString());
+        }
+
         /** 解析本文档实际选中的 asset（§9.1），只记尺寸与几何量。 */
         private void resolveAssets(Node node, Map<String, Map<String, String>> forwarded)
                 throws PxlFormatException {
@@ -772,7 +799,7 @@ public final class PxlCompiler {
                 PngReader.Decoded decoded = PngReader.decode(png);
                 return new Ref(null, decoded.rgba, decoded.width, decoded.height);
             } catch (PxlFormatException failure) {
-                throw withChain(failure, childPath);
+                throw withEdgeChain(failure, childPath);
             }
         }
 

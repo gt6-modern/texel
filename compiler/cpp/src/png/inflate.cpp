@@ -77,6 +77,7 @@ struct BitReader {
 struct Huffman {
   std::array<std::int16_t, kMaxBits + 1> count{};
   std::vector<std::int16_t> symbol;
+  int total = 0;  // 非零长度的符号总数:用于在不可能再匹配时立即判非法码
 };
 
 // 规范哈夫曼构造（RFC 1951 §3.2.2）。返回未分配的码数：0 表示完整码，<0 表示过订阅，
@@ -86,6 +87,7 @@ int build(Huffman& tree, const std::int16_t* lengths, int count) {
   for (int index = 0; index < count; ++index) {
     ++tree.count[static_cast<std::size_t>(lengths[index])];
   }
+  tree.total = count - tree.count[0];
   if (tree.count[0] == count) {
     tree.symbol.assign(static_cast<std::size_t>(count), 0);
     return 0;
@@ -126,6 +128,9 @@ int decode_symbol(BitReader& in, const Huffman& tree) {
       return tree.symbol[static_cast<std::size_t>(index + (code - first))];
     }
     index += count;
+    // 不完整码表:已没有更长的码时,这个前缀不可能再匹配任何符号,立即判非法
+    // (与 zlib/Java Inflater 同判,不再继续读位直到输入耗尽)。
+    if (index >= tree.total) return -1;
     first += count;
     first <<= 1;
     code <<= 1;

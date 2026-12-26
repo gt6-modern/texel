@@ -519,7 +519,9 @@ class Session {
 
     const auto forwarded = source_kind_table(root);
     // 不让诊断用的原始树随依赖递归留在栈上。
-    if (!node_budget_.exceeded()) node_budget_.add(1, logical_path, stack_);
+    // 超限后仍继续计数(与 Java 的 nodeBudget.add 一致):诊断里的总数才是真实值,
+    // 而不是停在第一次越限的 4097。
+    node_budget_.add(1, logical_path, stack_);
     if (node_budget_.exceeded()) {
       // Keep only the declaration types needed to check forwarding on a cache hit.
       ParamPhase origins;
