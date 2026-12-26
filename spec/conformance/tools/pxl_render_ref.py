@@ -169,10 +169,31 @@ def _decode_utf8(data):
         _fail("PXL001", "不是合法 UTF-8: %s" % (exc,))
 
 
+def _parse_decimal(text):
+    """JSON 小数字面量 → Decimal;指数超出 Decimal 可表示范围时按数学值归类。
+
+    零尾数(如 0e9999999999999999999)数学上就是 0;其余不可表示的幅度按 ±Infinity
+    处理,后续数值阶段报 PXL002(与三套生产编译器一致)。"""
+    try:
+        return decimal.Decimal(text)
+    except decimal.InvalidOperation:
+        mantissa = text.split("e")[0].split("E")[0]
+        if all(ch in "0.+-" for ch in mantissa):
+            return decimal.Decimal(0)
+        return (decimal.Decimal("-Infinity") if text.startswith("-")
+                else decimal.Decimal("Infinity"))
+
+
+def _reject_constant(name):
+    """Python 的 json 默认接受 NaN/Infinity/-Infinity;它们不是合法 JSON(§11.2 阶段 D)。"""
+    _fail("PXL001", "不是合法 JSON: 非法常量 " + name)
+
+
 def _load_json(text):
     """阶段 3 的前半:合法 JSON。用 Decimal 解析小数字面量,以保留精确十进制。"""
     try:
-        return json.loads(text, parse_float=decimal.Decimal,
+        return json.loads(text, parse_float=_parse_decimal,
+                          parse_constant=_reject_constant,
                           object_pairs_hook=_reject_duplicate_keys)
     except PxlRefError:
         raise
@@ -190,6 +211,8 @@ def _as_int(value, where):
         _fail("PXL001", "%s 的类型不是数字" % (where,))
     if isinstance(value, int):
         return value
+    if not value.is_finite():
+        _fail("PXL002", "%s 不是可表示的整数值: %s" % (where, value))
     if value != value.to_integral_value():
         _fail("PXL002", "%s 不是整数值: %s" % (where, value))
     return int(value)

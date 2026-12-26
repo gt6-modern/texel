@@ -59,6 +59,27 @@ def _check_nesting(document):
                 stack.append((item, depth + 1))
 
 
+def _check_unicode_scalars(document):
+    """§11.2 阶段 D:JSON 字符串(含成员名)不得含孤立代理项。
+
+    Python 的 json 接受 "\\uD800" 这类孤立代理项;三套生产解析器在 JSON 阶段就以
+    PXL001 拒绝。合法的代理对在 Python 里已经合成一个码点,所以任何 D800..DFFF
+    码点都是孤立的。"""
+    stack = [document]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if any(0xD800 <= ord(ch) <= 0xDFFF for ch in key):
+                    _fail("PXL001", "JSON 字符串含孤立代理项")
+                stack.append(item)
+        elif isinstance(value, list):
+            stack.extend(value)
+        elif isinstance(value, str):
+            if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+                _fail("PXL001", "JSON 字符串含孤立代理项")
+
+
 def _generic_object_check(data):
     """阶段 D 前半(PXL.md §11.2 第 2 行):与版本无关的通用 JSON 对象检查。
 
@@ -75,6 +96,7 @@ def _generic_object_check(data):
     except RecursionError:
         _fail("PXL001", "JSON 嵌套层数超过 128")
     _check_nesting(document)
+    _check_unicode_scalars(document)
     if not isinstance(document, dict):
         _fail("PXL001", "顶层必须是 JSON 对象")
     return document
@@ -103,7 +125,7 @@ def _read_version(document):
         _fail("PXL001", "version 的类型不是数字")
     if not isinstance(value, int):
         # Decimal(JSON 带小数的字面量):整数值才合法,按原始词法精确判定(§12 / base §3.8)
-        if value != value.to_integral_value():
+        if not value.is_finite() or value != value.to_integral_value():
             _fail("PXL001", "version 不是整数值: %s" % (value,))
         value = int(value)
     if value < VERSION_MIN or value > VERSION_MAX:
