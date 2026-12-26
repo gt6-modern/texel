@@ -23,7 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import re as _re
 
@@ -239,7 +239,7 @@ def _size_from_document(case_dir):
         return None
     try:
         text = (case_dir / document).read_text(encoding="utf-8-sig")
-        parsed = json.loads(text, parse_float=Decimal)
+        parsed = json.loads(text, parse_float=_parse_decimal_lenient)
     except (OSError, ValueError, ArithmeticError, RecursionError):
         return None
     if not isinstance(parsed, dict):
@@ -251,6 +251,21 @@ def _size_from_document(case_dir):
     if width_value is None or height_value is None:
         return None
     return (width_value, height_value)
+
+
+def _parse_decimal_lenient(text):
+    """JSON 小数字面量 → Decimal;指数超出 Decimal 可表示范围时不炸掉整份文档。
+
+    零尾数(如 0e9999999999999999999)数学上就是 0;其余不可表示的幅度按 ±Infinity
+    处理,_integral_dimension 对非有限值返回 None。这样无关字段里的极端指数不会让
+    宽高读不出来。"""
+    try:
+        return Decimal(text)
+    except InvalidOperation:
+        mantissa = text.split("e")[0].split("E")[0]
+        if all(ch in "0.+-" for ch in mantissa):
+            return Decimal(0)
+        return Decimal("-Infinity") if text.startswith("-") else Decimal("Infinity")
 
 
 def _integral_dimension(value):
@@ -2398,9 +2413,98 @@ def default_binary_path(root=None):
     return candidates[0]
 
 
+def read_profile(binary):
+    """从被测编译器的 capabilities --json 读 conformance_profile(§13.2)。"""
+    try:
+        completed = subprocess.run([binary, "capabilities", "--json"], capture_output=True,
+                                   text=True, encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if completed.returncode != 0:
+        return None
+    try:
+        payload = json.loads(completed.stdout)
+    except ValueError:
+        return None
+    profile = payload.get("conformance_profile") if isinstance(payload, dict) else None
+    return profile if isinstance(profile, str) and profile else None
+
+
+def select_profile(profile):
+    """按 profiles.tsv 做集合代数:并集减精确排除(§13.2)。components 即本 runner 的 v1。"""
+    path = CONF / "profiles.tsv"
+    if not path.is_file():
+        raise SystemExit("缺少 " + str(path))
+    selection = {}
+    seen_actions = {}
+    for line in path.read_text(encoding="utf-8").split("\n"):
+        if not line or line.startswith("#"):
+            continue
+        cells = line.split("\t")
+        if len(cells) != 4:
+            raise SystemExit("profiles.tsv 不是四列: " + line)
+        name, suite, action, case = cells
+        if suite == "components":
+            suite = "v1"
+        if suite not in ("base", "v1"):
+            continue
+        if action not in ("include_all", "include", "exclude"):
+            raise SystemExit("profiles.tsv 的 action 非法: " + action)
+        if action == "include_all" and case != "-":
+            raise SystemExit("include_all 的 case 列必须写 -")
+        if action != "include_all" and case == "-":
+            raise SystemExit("include/exclude 必须给出精确 case")
+        if name != profile:
+            continue
+        bucket = selection.setdefault(suite, {"include_all": False, "include": set(),
+                                              "exclude": set()})
+        key = (suite, case)
+        if action in ("include_all", "include"):
+            if seen_actions.get(key) == "exclude":
+                raise SystemExit("同一档案下动作冲突: " + suite + "/" + case)
+            seen_actions[key] = "include"
+            if action == "include_all":
+                bucket["include_all"] = True
+            else:
+                bucket["include"].add(case)
+        else:
+            if seen_actions.get(key) == "include":
+                raise SystemExit("同一档案下动作冲突: " + suite + "/" + case)
+            seen_actions[key] = "exclude"
+            bucket["exclude"].add(case)
+    if not any(bucket["include_all"] or bucket["include"] for bucket in selection.values()):
+        raise SystemExit("档案 " + profile + " 的选择集为空")
+    return selection
+
+
+def _profile_selected(suite, case_dir, selection):
+    """该用例是否被档案选中。批成员归属其批父目录(索引里的 case 名)。"""
+    bucket = selection.get(suite)
+    if bucket is None:
+        return False
+    base = CONF / "cases" if suite == "base" else CONF / "v1" / "cases"
+    try:
+        rel = Path(case_dir).relative_to(base).as_posix()
+    except ValueError:
+        rel = Path(case_dir).name
+    known = set(case for case, _cells in _index_rows(suite))
+    key = rel
+    while key not in known and "/" in key:
+        key = key.rsplit("/", 1)[0]
+    if key in bucket["exclude"]:
+        return False
+    if key in bucket["include"]:
+        return True
+    if bucket["include_all"]:
+        return key in known or rel not in known
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", default=str(default_binary_path()))
+    parser.add_argument("--profile", default=None,
+                        help="能力档案名;默认从被测编译器的 capabilities --json 读取")
     parser.add_argument("--suite", action="append", choices=["base", "v1"], default=None)
     parser.add_argument("--list", action="store_true", help="enumerate only, run nothing")
     parser.add_argument("--only", default=None, help="substring filter on the case name")
@@ -2419,8 +2523,20 @@ def main():
     # 同一段代码在 Windows 上能过、在 Ubuntu 上 FileNotFoundError，就是这一处差别。
     args.binary = str(Path(args.binary).resolve())
 
+    # §13.2:默认按被测编译器声明的能力档案 + profiles.tsv 选语料;显式 --suite 视为
+    # 直接跑该 suite 全量(与 Python runner 的 --raw 同义)。没有 profiles.tsv 的临时语料
+    # 不做档案过滤。
+    profile = args.profile
+    if profile is None and args.suite is None and (CONF / "profiles.tsv").is_file():
+        profile = read_profile(args.binary)
+        if profile is None:
+            raise SystemExit("无法从 " + args.binary
+                             + " 的 capabilities --json 读出 conformance_profile")
+    selection = select_profile(profile) if profile is not None else None
+
     selected = [c for c in cases(suites)
-                if args.only is None or _matches_only(c[0], c[1], args.only)]
+                if (args.only is None or _matches_only(c[0], c[1], args.only))
+                and (selection is None or _profile_selected(c[0], c[1], selection))]
     if args.list:
         counts = {}
         for suite, case_dir, mode in selected:

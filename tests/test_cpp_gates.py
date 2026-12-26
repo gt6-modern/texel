@@ -6906,5 +6906,49 @@ class RoundTwentyTwoConformanceTest(unittest.TestCase):
         self.assertEqual(657, total)
 
 
+class RoundTwentySevenConformanceTest(unittest.TestCase):
+    """Round-27 findings: profile selection and exponent-bearing zero literals."""
+
+    def setUp(self):
+        self.conformance = load("conformance")
+        shutil.rmtree(str(WORK), ignore_errors=True)
+        self.tmp = WORK / "round27" / str(os.getpid())
+        (self.tmp / "cases").mkdir(parents=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True)
+        self.conformance.CONF = self.tmp
+
+    def tearDown(self):
+        shutil.rmtree(str(self.tmp), ignore_errors=True)
+        shutil.rmtree(str(WORK), ignore_errors=True)
+
+    def test_size_from_document_tolerates_huge_exponent_in_unrelated_field(self):
+        case = self.tmp / "v1" / "cases" / "exp-zero"
+        case.mkdir(parents=True)
+        (case / "entry.pxl").write_text(
+            '{"width":4,"height":4,"layers":[{"ops":[{"op":"fill",'
+            '"slot":0e9999999999999999999}]}]}', encoding="utf-8")
+        self.assertEqual((4, 4), self.conformance._size_from_document(case))
+
+    def test_profile_selection_excludes_case_and_maps_batch_members(self):
+        (self.tmp / "profiles.tsv").write_text(
+            "pxl-v1\tcomponents\tinclude_all\t-\n"
+            "pxl-v1\tcomponents\texclude\tsingle-palette-grid-4x4\n", encoding="utf-8")
+        (self.tmp / "v1" / "CASES.tsv").write_text(
+            "case\tform\tdefect\texpected\tnotes\n"
+            "single-fill-4x4\tsingle\t-\tentry.pxl,pixels\tn\n"
+            "single-palette-grid-4x4\tsingle\t-\tentry.pxl,pixels\tn\n"
+            "real-chain-overlay-dedupe\tbatch\t-\tentry.pxl,pixels\tn\n", encoding="utf-8")
+        selection = self.conformance.select_profile("pxl-v1")
+        cases_root = self.tmp / "v1" / "cases"
+        self.assertTrue(self.conformance._profile_selected(
+            "v1", cases_root / "single-fill-4x4", selection))
+        self.assertFalse(self.conformance._profile_selected(
+            "v1", cases_root / "single-palette-grid-4x4", selection))
+        self.assertTrue(self.conformance._profile_selected(
+            "v1", cases_root / "real-chain-overlay-dedupe" / "members" / "copper", selection))
+        with self.assertRaises(SystemExit):
+            self.conformance.select_profile("no-such-profile")
+
+
 if __name__ == "__main__":
     unittest.main()

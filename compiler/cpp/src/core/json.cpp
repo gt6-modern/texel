@@ -285,8 +285,29 @@ class Parser {
     append_code_point(out, 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00));
   }
 
+  // 与 Java 的 String.length() 同口径：按 UTF-16 码元计数（增补平面码点算 2 个）。
+  // 只数字节会让 `\u中` 在 C++ 报「非十六进制字符」而 Java 报「不足 4 位」。
+  std::size_t utf16_units_remaining() const {
+    std::size_t units = 0;
+    std::size_t index = position_;
+    while (index < source_.size()) {
+      const unsigned char lead = static_cast<unsigned char>(source_[index]);
+      std::size_t length = 1;
+      if (lead >= 0xF0 && lead <= 0xF4) {
+        length = 4;
+      } else if (lead >= 0xE0 && lead <= 0xEF) {
+        length = 3;
+      } else if (lead >= 0xC2 && lead <= 0xDF) {
+        length = 2;
+      }
+      units += (length == 4) ? 2 : 1;
+      index += length;
+    }
+    return units;
+  }
+
   std::uint32_t read_hex4() {
-    if (position_ + 4 > source_.size()) error("\\u 转义不足 4 位十六进制");
+    if (utf16_units_remaining() < 4) error("\\u 转义不足 4 位十六进制");
     std::uint32_t value = 0;
     for (std::size_t index = 0; index < 4; ++index) {
       const int digit = hex_value(source_[position_ + index]);
