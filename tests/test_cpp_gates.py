@@ -6959,6 +6959,26 @@ class RoundTwentySevenConformanceTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.conformance.select_profile("pxl-v1")
 
+    def test_profile_unknown_suite_is_rejected(self):
+        (self.tmp / "profiles.tsv").write_text(
+            "pxl-v1\tbase\tinclude_all\t-\n"
+            "pxl-v1\tcomponnets\tinclude_all\t-\n", encoding="utf-8")
+        (self.tmp / "CASES.tsv").write_text(
+            "case\tform\tdefect\texpected\tnotes\n", encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            self.conformance.select_profile("pxl-v1")
+
+    def test_profile_exclusion_outside_inclusion_is_rejected(self):
+        (self.tmp / "profiles.tsv").write_text(
+            "pxl-v1\tcomponents\tinclude\tsingle-fill-4x4\n"
+            "pxl-v1\tcomponents\texclude\tsingle-palette-grid-4x4\n", encoding="utf-8")
+        (self.tmp / "v1" / "CASES.tsv").write_text(
+            "case\tform\tdefect\texpected\tnotes\n"
+            "single-fill-4x4\tsingle\t-\tentry.pxl,pixels\tn\n"
+            "single-palette-grid-4x4\tsingle\t-\tentry.pxl,pixels\tn\n", encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            self.conformance.select_profile("pxl-v1")
+
 
 if __name__ == "__main__":
     unittest.main()

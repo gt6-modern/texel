@@ -2447,7 +2447,7 @@ def select_profile(profile):
         if suite == "components":
             suite = "v1"
         if suite not in ("base", "v1"):
-            continue
+            raise SystemExit("profiles.tsv 引用了不存在的 suite: " + suite)
         if action not in ("include_all", "include", "exclude"):
             raise SystemExit("profiles.tsv 的 action 非法: " + action)
         if action == "include_all" and case != "-":
@@ -2479,6 +2479,12 @@ def select_profile(profile):
         for case in sorted(bucket["include"] | bucket["exclude"]):
             if case not in known:
                 raise SystemExit("profiles.tsv 引用了不存在的 case: " + suite + "/" + case)
+        # 排除必须落在包含集合之内(include_all 或显式 include):排除一个从未选中的 case
+        # 说明档案映射写错了,不能静默接受(与 spec/conformance/tools/profile_select.py 同判据)。
+        if not bucket["include_all"]:
+            for case in sorted(bucket["exclude"]):
+                if case not in bucket["include"]:
+                    raise SystemExit("profiles.tsv 排除了未被选中的 case: " + suite + "/" + case)
     if not any(bucket["include_all"] or bucket["include"] for bucket in selection.values()):
         raise SystemExit("档案 " + profile + " 的选择集为空")
     return selection

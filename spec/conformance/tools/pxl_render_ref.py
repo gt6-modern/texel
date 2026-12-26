@@ -215,6 +215,9 @@ def _as_int(value, where):
         _fail("PXL002", "%s 不是可表示的整数值: %s" % (where, value))
     if value != value.to_integral_value():
         _fail("PXL002", "%s 不是整数值: %s" % (where, value))
+    if value.adjusted() > 18:
+        # 远超任何数值域上限(最大 2^24 量级):不展开成整数,避免百万位诊断与耗时。
+        _fail("PXL002", "%s 越出允许区间: %s" % (where, value))
     return int(value)
 
 
