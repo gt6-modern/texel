@@ -42,6 +42,23 @@ def _fail(code, message):
     raise base.PxlRefError(code, message)
 
 
+def _check_nesting(document):
+    """§11.1:JSON 嵌套层数上限 128(根值深度 0,每进一层容器 +1);超出 PXL001。
+
+    与三套生产解析器同判据:在阶段 D 就拒绝,先于版本分派与参数阶段。"""
+    stack = [(document, 0)]
+    while stack:
+        value, depth = stack.pop()
+        if depth > 128:
+            _fail("PXL001", "JSON 嵌套层数超过 128")
+        if isinstance(value, dict):
+            for item in value.values():
+                stack.append((item, depth + 1))
+        elif isinstance(value, list):
+            for item in value:
+                stack.append((item, depth + 1))
+
+
 def _generic_object_check(data):
     """阶段 D 前半(PXL.md §11.2 第 2 行):与版本无关的通用 JSON 对象检查。
 
@@ -53,7 +70,11 @@ def _generic_object_check(data):
     if not isinstance(data, bytes):
         _fail("PXL001", "入口必须是原始字节(不接收已解码的字符串)")
     text = base._decode_utf8(data)
-    document = base._load_json(text)
+    try:
+        document = base._load_json(text)
+    except RecursionError:
+        _fail("PXL001", "JSON 嵌套层数超过 128")
+    _check_nesting(document)
     if not isinstance(document, dict):
         _fail("PXL001", "顶层必须是 JSON 对象")
     return document
@@ -193,33 +214,48 @@ class _DirResolver(object):
         # 逐段按目录项的真实拼写匹配(与 C++/Java resolver 同判据):精确命中才 OK;
         # 只有 ASCII 折叠后相等、且整条折叠路径确实落到常规文件 -> PXL008,否则 PXL009。
         # 不依赖宿主文件系统是否大小写敏感,也不使用 Unicode 折叠(§8.2:仅 ASCII A-Z <-> a-z)。
-        status, target = self._walk(self.base, logical.split("/"), 0, False)
+        status, target = self._walk(logical.split("/"))
         if status == "missing":
             _fail("PXL009", "依赖不存在: %s" % logical)
         if status == "folded":
             _fail("PXL008", "依赖的实际拼写与逻辑路径不符: %s" % logical)
         return target.read_bytes()
 
-    def _walk(self, current, segments, index, folded_any):
-        """返回 (status, path):ok / folded / missing。精确分支优先,折叠兄弟项按名字排序尝试。"""
-        if index == len(segments):
-            if current.is_file():
-                return ("folded" if folded_any else "ok", current)
-            return ("missing", None)
-        if not current.is_dir():
-            return ("missing", None)
-        names = sorted(item.name for item in current.iterdir())
-        segment = segments[index]
-        if segment in names:
-            result = self._walk(current / segment, segments, index + 1, folded_any)
-            if result[0] != "missing":
-                return result
-        folded = _ascii_fold(segment)
-        for name in names:
-            if name != segment and _ascii_fold(name) == folded:
-                result = self._walk(current / name, segments, index + 1, True)
-                if result[0] != "missing":
-                    return result
+    def _walk(self, segments):
+        """显式栈深度优先:精确分支优先,折叠兄弟项按名字排序;返回 (status, path)。
+
+        不用递归:合法逻辑路径最长 4096 字节,段数可以远超 Python 的递归预算。"""
+        def candidates(current, segment):
+            if not current.is_dir():
+                return []
+            names = sorted(item.name for item in current.iterdir())
+            out = []
+            if segment in names:
+                out.append((current / segment, False))
+            folded = _ascii_fold(segment)
+            for name in names:
+                if name != segment and _ascii_fold(name) == folded:
+                    out.append((current / name, True))
+            return out
+
+        # 帧:[current, index, folded_any, candidates, next_pos]
+        stack = [[self.base, 0, False, candidates(self.base, segments[0]), 0]]
+        while stack:
+            frame = stack[-1]
+            if frame[4] >= len(frame[3]):
+                stack.pop()
+                continue
+            nxt, is_folded = frame[3][frame[4]]
+            frame[4] += 1
+            folded_any = frame[2] or is_folded
+            index = frame[1]
+            if index + 1 == len(segments):
+                if nxt.is_file():
+                    return ("folded" if folded_any else "ok", nxt)
+                continue
+            child = candidates(nxt, segments[index + 1])
+            if child:
+                stack.append([nxt, index + 1, folded_any, child, 0])
         return ("missing", None)
 
 
@@ -1086,7 +1122,7 @@ def _validate_pxl(raw, resolver, logical, stack, bindings, out_meta=None):
     if node_key in validated:
         # 与生产 session.cpp 的 reusable() 同判据:缓存子树不得把引用链推过深度上限,
         # 也不得包含当前链上的任一祖先(否则环会被缓存吞掉)。不可复用就按冷路径重算。
-        cached_subtree, cached_height, cached_w, cached_h = validated[node_key]
+        cached_subtree, cached_height, cached_w, cached_h = validated[node_key][:4]
         if len(stack) + cached_height - 1 < 64 and not any(p in cached_subtree for p in stack):
             if out_meta is not None:
                 out_meta["subtree"] = cached_subtree
@@ -1164,7 +1200,9 @@ def _validate_pxl(raw, resolver, logical, stack, bindings, out_meta=None):
                 y1 = min(height_px, op["y"] + ch)
                 if x1 > x0 and y1 > y0:
                     _charge_raster((x1 - x0) * (y1 - y0))
-    validated[node_key] = (subtree, height, width, height_px)
+    # 保存校验阶段规范化过的具体文档(整数值 Decimal 已转成 int)与 assets,
+    # 绘制阶段直接复用,不再重新解析原始字节(否则 1.0 这类合法写法会在绘制期报错)。
+    validated[node_key] = (subtree, height, width, height_px, concrete, assets)
     if out_meta is not None:
         out_meta["subtree"] = subtree
         out_meta["height"] = height
@@ -1175,8 +1213,15 @@ def _draw_pxl(raw, resolver, logical, stack, bindings):
     """阶段 R5:会话预算通过后绘制像素。校验与记账已在 _validate_pxl 完成。"""
     version, document = dispatch(raw)
     concrete, values = _params_and_substitute(document, bindings)
-    assets = concrete.pop("assets", {}) or {}
     node_key = (logical, _identity_key(values))
+    validated = _CURRENT.get("validated") or {}
+    stored = validated.get(node_key)
+    if stored is not None:
+        # 复用校验阶段规范化过的具体文档(整数值 Decimal 已转成 int),不再重新解析。
+        concrete = stored[4]
+        assets = stored[5]
+    else:
+        assets = concrete.pop("assets", {}) or {}
     rendered = _CURRENT.get("rendered")
     if rendered is None:
         rendered = {}
