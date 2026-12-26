@@ -519,9 +519,11 @@ class Session {
 
     const auto forwarded = source_kind_table(root);
     // 不让诊断用的原始树随依赖递归留在栈上。
-    // 超限后仍继续计数(与 Java 的 nodeBudget.add 一致):诊断里的总数才是真实值,
-    // 而不是停在第一次越限的 4097。
-    node_budget_.add(1, logical_path, stack_);
+    // 唯一渲染节点数按规范身份(node_key = 逻辑路径 + 规范 bindings)计一次,与 nodes_ 的
+    // 保留策略无关:超限后不再缓存节点,但同一个身份不能被重复计数(与 Java 的 nodes 表一致)。
+    if (counted_nodes_.insert(node_key).second) {
+      node_budget_.add(1, logical_path, stack_);
+    }
     if (node_budget_.exceeded()) {
       // Keep only the declaration types needed to check forwarding on a cache hit.
       ParamPhase origins;
@@ -865,6 +867,7 @@ class Session {
   std::map<std::string, Dependency> manifest_;
   std::set<std::string> files_;
   std::set<std::string> pxl_counted_;
+  std::set<std::string> counted_nodes_;
   std::map<std::string, Ref> png_cache_;
   Budget node_budget_;
   Budget file_budget_;

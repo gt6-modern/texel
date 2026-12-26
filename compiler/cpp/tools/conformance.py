@@ -27,6 +27,11 @@ from decimal import Decimal
 from pathlib import Path
 import re as _re
 
+# 生产实现接受任意长度的规范十进制整数;Python 3.11+ 默认把 int<->str 限制在 4300 位,
+# 关掉它才能让含 4301 位整数的合法文档在 runner 里照常读出 width/height(与 oracle 同处理)。
+if hasattr(sys, "set_int_max_str_digits"):
+    sys.set_int_max_str_digits(0)
+
 ROOT = Path(__file__).resolve().parents[3]
 CONF = ROOT / "spec" / "conformance"
 sys.path.insert(0, str(CONF / "tools"))

@@ -181,19 +181,41 @@ final class Params {
      *
      * @param bindings 调用方给的绑定（字符串形式，来自 CLI 或子文档映射）
      */
+    /** 按 UTF-8 字节序比较(与 C++ std::map<std::string> 的字节序一致):非 BMP 名字在
+     *  UTF-16 码元序下会与 UTF-8 字节序不同,导致两边报出不同的第一个非法参数。 */
+    private static int compareUtf8(String left, String right) {
+        byte[] a = left.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] b = right.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        int n = Math.min(a.length, b.length);
+        for (int i = 0; i < n; i++) {
+            int x = a[i] & 0xFF;
+            int y = b[i] & 0xFF;
+            if (x != y) {
+                return x - y;
+            }
+        }
+        return a.length - b.length;
+    }
+
+    private static final java.util.Comparator<String> UTF8_ORDER = new java.util.Comparator<String>() {
+        public int compare(String left, String right) {
+            return compareUtf8(left, right);
+        }
+    };
+
     static Map<String, Json.Value> bind(Map<String, Decl> declarations, Map<String, String> bindings)
             throws PxlFormatException {
         // 未声明参数的报错顺序与 C++ 的 std::map 一致：按参数名升序检查，
         // 不依赖调用方传入的 Map 迭代顺序（CLI 的 LinkedHashMap 是插入顺序）。
         List<String> givenNames = new ArrayList<String>(bindings.keySet());
-        java.util.Collections.sort(givenNames);
+        java.util.Collections.sort(givenNames, UTF8_ORDER);
         for (String name : givenNames) {
             if (!declarations.containsKey(name)) {
                 throw fail(Codes.PXL012, "绑定了未声明的参数: \"" + name + "\"");
             }
         }
         List<String> names = new ArrayList<String>(declarations.keySet());
-        java.util.Collections.sort(names);
+        java.util.Collections.sort(names, UTF8_ORDER);
         Map<String, Json.Value> canonical = new LinkedHashMap<String, Json.Value>();
         for (String name : names) {
             Decl declaration = declarations.get(name);
@@ -240,14 +262,14 @@ final class Params {
             Map<String, Json.Value> given, Map<String, String> sourceKinds, String assetName)
             throws PxlFormatException {
         List<String> givenNames = new ArrayList<String>(given.keySet());
-        java.util.Collections.sort(givenNames);
+        java.util.Collections.sort(givenNames, UTF8_ORDER);
         for (String name : givenNames) {
             if (!declarations.containsKey(name)) {
                 throw fail(Codes.PXL012, "绑定了未声明的参数");
             }
         }
         List<String> names = new ArrayList<String>(declarations.keySet());
-        java.util.Collections.sort(names);
+        java.util.Collections.sort(names, UTF8_ORDER);
         Map<String, Json.Value> canonical = new LinkedHashMap<String, Json.Value>();
         for (String name : names) {
             Decl declaration = declarations.get(name);
