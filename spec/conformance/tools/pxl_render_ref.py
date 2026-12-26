@@ -215,8 +215,9 @@ def _as_int(value, where):
         _fail("PXL002", "%s 不是可表示的整数值: %s" % (where, value))
     if value != value.to_integral_value():
         _fail("PXL002", "%s 不是整数值: %s" % (where, value))
-    if value.adjusted() > 18:
+    if not value.is_zero() and value.adjusted() > 18:
         # 远超任何数值域上限(最大 2^24 量级):不展开成整数,避免百万位诊断与耗时。
+        # 零的 adjusted() 反映的是存储指数(0e19 → 19),数学上仍是 0,不能按量级拒绝。
         _fail("PXL002", "%s 越出允许区间: %s" % (where, value))
     return int(value)
 
@@ -301,7 +302,9 @@ def _check_version(value):
             _fail("PXL001", "version 不是整数值(§12 fail-closed)")
         # 超过 64 位可表示范围就没有"值"可言，直接按 fail-closed 拒绝；
         # 这样既不用把巨大指数展开成整数，也不用格式化它。
-        if abs(value) > decimal.Decimal(2) ** 63:
+        # copy_abs() 不受 Decimal 上下文影响:abs(Decimal('1e1000000')) 会按默认上下文
+        # 抛 decimal.Overflow,而这里只需要一个精确的量级比较。
+        if value.copy_abs() > decimal.Decimal(2 ** 63):
             _fail("PXL001", "version 超出 64 位可表示范围(§12 fail-closed)")
         integral = int(value)
     else:
@@ -433,8 +436,9 @@ def parse_document(data):
     if not isinstance(raw["encoding"], str):
         _fail("PXL001", "encoding 的类型不是字符串")
 
-    width = _require_int(raw, "width", "document")
-    height = _require_int(raw, "height", "document")
+    # §11.1:阶段 3 只判类型类别;整数值与区间归阶段 6(在 encoding/token 检查之后)。
+    _require_number_type(raw, "width", "document")
+    _require_number_type(raw, "height", "document")
 
     if not isinstance(raw["palette"], list):
         _fail("PXL001", "palette 的类型不是数组")
@@ -533,6 +537,8 @@ def parse_document(data):
                                   "layers[%d].ops[%d].grid" % (layer_index, op_index))
 
     # ---- 阶段 6:数值域(文档级 + op 级) ----
+    width = _as_int(raw["width"], "document.width")
+    height = _as_int(raw["height"], "document.height")
     _check_range(width, (DIM_MIN, DIM_MAX), "width")
     _check_range(height, (DIM_MIN, DIM_MAX), "height")
     area = width * height                      # 任意精度,不依赖 32 位乘法

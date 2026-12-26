@@ -127,7 +127,8 @@ def _read_version(document):
         # Decimal(JSON 带小数的字面量):整数值才合法,按原始词法精确判定(§12 / base §3.8)
         if not value.is_finite() or value != value.to_integral_value():
             _fail("PXL001", "version 不是整数值: %s" % (value,))
-        if value.adjusted() > 6:
+        if not value.is_zero() and value.adjusted() > 6:
+            # 零的 adjusted() 反映存储指数(0e7 → 7),数学上仍是 0,应落到 PXL007。
             _fail("PXL001", "version %s 越出通用分派域 %d..%d"
                   % (value, VERSION_MIN, VERSION_MAX))
         value = int(value)

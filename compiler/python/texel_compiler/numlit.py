@@ -28,7 +28,11 @@ _MAX_SIGNIFICANT = 40
 
 
 def _exponent_value(text):
-    """解析指数部分的十进制整数值;超过 6 位有效数字时按其符号返回哨兵(±10^7)。"""
+    """解析指数部分的十进制整数值;超过 18 位有效数字时按其符号返回哨兵(±10^18)。
+
+    阈值必须大于文档长度上限(64 MiB)的量级:尾数可以长到与七位指数精确抵消
+    (如 0.000…1e1000000 = 1),过早饱和会把精确整数误判成 HUGE 或非整数。
+    """
     if not text:
         return None
     negative = text[0] == "-"
@@ -39,8 +43,8 @@ def _exponent_value(text):
     stripped = text.lstrip("0")
     if not stripped:
         return 0
-    if len(stripped) > 6:
-        return -10 ** 7 if negative else 10 ** 7
+    if len(stripped) > 18:
+        return -10 ** 18 if negative else 10 ** 18
     value = int(stripped, 10)
     return -value if negative else value
 
