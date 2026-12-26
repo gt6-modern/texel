@@ -111,7 +111,7 @@ def dispatch(data):
 
 #: 当前这次渲染的 resolver 与基准目录(单线程 oracle,调用 render_entry 时设置)。
 _CURRENT = {"resolver": None, "base": None, "bindings": None, "raster": 0,
-            "nodes": set(), "rendered": {}, "meta": {},
+            "nodes": set(), "validated": {}, "rendered": {},
             "budget": {"nodes": False, "files": False, "bytes": False, "raster": False},
             "files": set(), "bytes": 0}
 
@@ -190,24 +190,37 @@ class _DirResolver(object):
             if target.is_file():
                 _fail("PXL008", "依赖的实际拼写与逻辑路径不符: %s" % logical)
             _fail("PXL009", "依赖不存在: %s" % logical)
-        # 逐段按目录项的真实拼写匹配(与 C++/Java resolver 同判据):精确命中才 OK,
-        # 只有 ASCII 折叠后相等 -> PXL008,否则 PXL009。不依赖宿主文件系统是否大小写敏感,
-        # 也不使用 Unicode 折叠(§8.2:仅 ASCII A-Z <-> a-z)。
-        current = self.base
-        for segment in logical.split("/"):
-            if not current.is_dir():
-                _fail("PXL009", "依赖不存在: %s" % logical)
-            names = sorted(item.name for item in current.iterdir())
-            if segment in names:
-                current = current / segment
-                continue
-            folded = _ascii_fold(segment)
-            if any(_ascii_fold(name) == folded for name in names):
-                _fail("PXL008", "依赖的实际拼写与逻辑路径不符: %s" % logical)
+        # 逐段按目录项的真实拼写匹配(与 C++/Java resolver 同判据):精确命中才 OK;
+        # 只有 ASCII 折叠后相等、且整条折叠路径确实落到常规文件 -> PXL008,否则 PXL009。
+        # 不依赖宿主文件系统是否大小写敏感,也不使用 Unicode 折叠(§8.2:仅 ASCII A-Z <-> a-z)。
+        status, target = self._walk(self.base, logical.split("/"), 0, False)
+        if status == "missing":
             _fail("PXL009", "依赖不存在: %s" % logical)
-        if not current.is_file():
-            _fail("PXL009", "依赖不存在: %s" % logical)
-        return current.read_bytes()
+        if status == "folded":
+            _fail("PXL008", "依赖的实际拼写与逻辑路径不符: %s" % logical)
+        return target.read_bytes()
+
+    def _walk(self, current, segments, index, folded_any):
+        """返回 (status, path):ok / folded / missing。精确分支优先,折叠兄弟项按名字排序尝试。"""
+        if index == len(segments):
+            if current.is_file():
+                return ("folded" if folded_any else "ok", current)
+            return ("missing", None)
+        if not current.is_dir():
+            return ("missing", None)
+        names = sorted(item.name for item in current.iterdir())
+        segment = segments[index]
+        if segment in names:
+            result = self._walk(current / segment, segments, index + 1, folded_any)
+            if result[0] != "missing":
+                return result
+        folded = _ascii_fold(segment)
+        for name in names:
+            if name != segment and _ascii_fold(name) == folded:
+                result = self._walk(current / name, segments, index + 1, True)
+                if result[0] != "missing":
+                    return result
+        return ("missing", None)
 
 
 _TYPE_NAMES = ("color", "integer", "boolean", "asset", "sprite")
@@ -389,9 +402,10 @@ def _json_kind(value):
 
 
 def _sub_forward(values, params, declared_types, value, where):
-    # 映射值 null/数组/对象是结构错 PXL001(§5.2),必须在阶段 P 就拒,不能包成 _Forwarded 漏过。
+    # 映射值 null/数组/对象是结构错 PXL001(§5.2),但属于阶段 4:这里原样保留,
+    # 让阶段 P 的参引错误(PXL012)先报,再由 _validate_structure 拒绝。
     if value is None:
-        _fail("PXL001", "%s 的映射值必须是标量" % where)
+        return None
     if isinstance(value, str):
         if not value.startswith("$"):
             return _Forwarded(value, "string")
@@ -1041,7 +1055,11 @@ def _child_inputs(decl, resolver, logical, asset_name):
     return child_path, child_raw, child_bindings
 
 
-def _render_pxl(raw, resolver, logical, stack, bindings, out_meta=None):
+def _validate_pxl(raw, resolver, logical, stack, bindings, out_meta=None):
+    """阶段 R2/R3:校验文档、按 ASCII 序遍历依赖、记账(节点/文件/字节/光栅),不绘制像素。
+
+    返回 (width, height)。像素只在 render_entry 判完会话预算(R4)之后由 _draw_pxl 绘制,
+    这样依赖缺失/类型不符(PXL009)与预算超限(PXL011)的先后与生产编译器一致。"""
     # §10.4 第 3 条:深度守卫在进入更深一层之前判定,先于循环判定。
     if len(stack) >= 64:
         _fail("PXL011", "PXL 引用深度超过 64: %s" % " -> ".join(stack + [logical]))
@@ -1061,23 +1079,19 @@ def _render_pxl(raw, resolver, logical, stack, bindings, out_meta=None):
     _validate_asset_paths(concrete, logical)                # 阶段 R1
     assets = concrete.pop("assets", {}) or {}
     node_key = (logical, _identity_key(values))
-    rendered = _CURRENT.get("rendered")
-    if rendered is None:
-        rendered = {}
-        _CURRENT["rendered"] = rendered
-    meta = _CURRENT.get("meta")
-    if meta is None:
-        meta = {}
-        _CURRENT["meta"] = meta
-    if node_key in rendered:
+    validated = _CURRENT.get("validated")
+    if validated is None:
+        validated = {}
+        _CURRENT["validated"] = validated
+    if node_key in validated:
         # 与生产 session.cpp 的 reusable() 同判据:缓存子树不得把引用链推过深度上限,
         # 也不得包含当前链上的任一祖先(否则环会被缓存吞掉)。不可复用就按冷路径重算。
-        cached_subtree, cached_height = meta[node_key]
+        cached_subtree, cached_height, cached_w, cached_h = validated[node_key]
         if len(stack) + cached_height - 1 < 64 and not any(p in cached_subtree for p in stack):
             if out_meta is not None:
                 out_meta["subtree"] = cached_subtree
                 out_meta["height"] = cached_height
-            return rendered[node_key]
+            return cached_w, cached_h
     # §9.1:选中资产按 asset 名 ASCII 升序先建依赖图(深度优先),再渲染。
     # 这样「a 的子文档坏」先于「z 的子文档缺失」报出,与三套生产编译器一致。
     selected = set()
@@ -1087,10 +1101,16 @@ def _render_pxl(raw, resolver, logical, stack, bindings, out_meta=None):
                 selected.add(op["asset"])
     subtree = set([logical])
     height = 1
+    child_dims = {}
     for asset_name in sorted(selected):
         decl = assets.get(asset_name)
         if decl is None:
             _fail("PXL005", "stamp 引用了未声明的 asset: %r" % asset_name)
+        if decl.get("kind") == "png":
+            # PNG 叶子不进 PXL 递归栈(§10.4 只约束 PXL 子文档):不做深度/循环判定,
+            # 只读字节并校验签名(缺失/类型不符 PXL009;合法 PNG 走既有 NotImplementedError)。
+            _child_inputs(decl, resolver, logical, asset_name)
+            continue
         child_path = _resolve_path(logical, decl["path"])
         # §10.4 第 3 条:深度/循环在读取子文档之前判(与 session.cpp 同序),
         # 否则第 65 篇缺失时会先报 PXL009 而不是 PXL011。
@@ -1100,12 +1120,13 @@ def _render_pxl(raw, resolver, logical, stack, bindings, out_meta=None):
             _fail("PXL010", "循环引用: %s" % " -> ".join(stack + [logical, child_path]))
         child_path, child_raw, child_bindings = _child_inputs(decl, resolver, logical, asset_name)
         child_meta = {}
-        _render_pxl(child_raw, resolver, child_path, stack + [logical], child_bindings, child_meta)
+        cw, ch = _validate_pxl(child_raw, resolver, child_path, stack + [logical],
+                               child_bindings, child_meta)
+        child_dims[asset_name] = (cw, ch)
         subtree |= child_meta.get("subtree", set([child_path]))
         height = max(height, 1 + child_meta.get("height", 1))
     width = concrete["width"]
     height_px = concrete["height"]
-    palette = concrete.get("palette") or []
     # §10.3:同一渲染节点(逻辑路径 + 规范 bindings)的内部工作只计一次;
     # 每次 stamp 的裁剪目标写入面积仍由父节点按其出现次数计入。
     nodes = _CURRENT["nodes"]
@@ -1127,20 +1148,74 @@ def _render_pxl(raw, resolver, logical, stack, bindings, out_meta=None):
             _CURRENT["budget"]["bytes"] = True
     # 冷路径(含缓存不可复用时的重算)都计一次内部工作,与生产 session.cpp 一致。
     _charge_raster(_internal_work(concrete, width, height_px))
+    # 父节点自己的 asset stamp 目标写入(几何量,不绘制):每次出现都计。
+    for layer in concrete["layers"]:
+        for op in layer["ops"]:
+            if op.get("op") == "stamp" and "asset" in op:
+                decl = assets.get(op["asset"])
+                if decl is None:
+                    _fail("PXL005", "stamp 引用了未声明的 asset: %r" % op["asset"])
+                if decl.get("kind") == "png":
+                    continue
+                cw, ch = child_dims[op["asset"]]
+                x0 = max(0, op["x"])
+                y0 = max(0, op["y"])
+                x1 = min(width, op["x"] + cw)
+                y1 = min(height_px, op["y"] + ch)
+                if x1 > x0 and y1 > y0:
+                    _charge_raster((x1 - x0) * (y1 - y0))
+    validated[node_key] = (subtree, height, width, height_px)
+    if out_meta is not None:
+        out_meta["subtree"] = subtree
+        out_meta["height"] = height
+    return width, height_px
+
+
+def _draw_pxl(raw, resolver, logical, stack, bindings):
+    """阶段 R5:会话预算通过后绘制像素。校验与记账已在 _validate_pxl 完成。"""
+    version, document = dispatch(raw)
+    concrete, values = _params_and_substitute(document, bindings)
+    assets = concrete.pop("assets", {}) or {}
+    node_key = (logical, _identity_key(values))
+    rendered = _CURRENT.get("rendered")
+    if rendered is None:
+        rendered = {}
+        _CURRENT["rendered"] = rendered
+    if node_key in rendered:
+        return rendered[node_key]
+    width = concrete["width"]
+    height_px = concrete["height"]
+    palette = concrete.get("palette") or []
     accumulator = bytearray(4 * width * height_px)
     for layer in concrete["layers"]:
         buffer = bytearray(4 * width * height_px)
         for op in layer["ops"]:
             _apply_v1_op(buffer, width, height_px, op, palette, assets, resolver, logical,
-                         stack + [logical], True)
+                         stack + [logical])
         base._blend_layer(accumulator, buffer, layer.get("blend", "normal"))
     result = (width, height_px, bytes(accumulator))
     rendered[node_key] = result
-    meta[node_key] = (subtree, height)
-    if out_meta is not None:
-        out_meta["subtree"] = subtree
-        out_meta["height"] = height
     return result
+
+
+def _check_budgets():
+    """相位 B(§11.2 R4):依赖图固定之后才判会话预算,顺序与 session.cpp check_budgets 一致。"""
+    budget = _CURRENT["budget"]
+    if budget["nodes"]:
+        _fail("PXL011", "唯一渲染节点数超过 4096")
+    if budget["files"]:
+        _fail("PXL011", "唯一实际源文件数超过 8192")
+    if budget["bytes"]:
+        _fail("PXL011", "累计 PXL UTF-8 字节数 %d 超过 64 MiB" % _CURRENT["bytes"])
+    if budget["raster"]:
+        _fail("PXL011", "全局光栅工作超过 2^24")
+
+
+def _render_pxl(raw, resolver, logical, stack, bindings, out_meta=None):
+    """完整渲染一个节点(校验 → 依赖遍历 → 预算 → 绘制)。供 render_text 的 v1 入口使用。"""
+    _validate_pxl(raw, resolver, logical, stack, bindings, out_meta)
+    _check_budgets()
+    return _draw_pxl(raw, resolver, logical, stack, bindings)
 
 
 def _charge_raster(units):
@@ -1152,8 +1227,7 @@ def _charge_raster(units):
         _CURRENT["budget"]["raster"] = True
 
 
-def _apply_v1_op(buffer, width, height, op, palette, assets, resolver, logical, stack,
-                 charge_stamps):
+def _apply_v1_op(buffer, width, height, op, palette, assets, resolver, logical, stack):
     kind = op["op"]
     if kind == "stamp" and "asset" in op:
         decl = assets.get(op["asset"])
@@ -1161,17 +1235,8 @@ def _apply_v1_op(buffer, width, height, op, palette, assets, resolver, logical, 
             _fail("PXL005", "stamp 引用了未声明的 asset: %r" % op["asset"])
         child_path, child_raw, child_bindings = _child_inputs(
             decl, resolver, logical, op["asset"])
-        cw, ch, crgba = _render_pxl(child_raw, resolver, child_path, stack, child_bindings)
+        cw, ch, crgba = _draw_pxl(child_raw, resolver, child_path, stack, child_bindings)
         _draw_bitmap(buffer, width, height, op, cw, ch, crgba)
-        x0 = max(0, op["x"])
-        y0 = max(0, op["y"])
-        x1 = min(width, op["x"] + cw)
-        y1 = min(height, op["y"] + ch)
-        # §10.3:当前节点自己的 asset stamp 目标写入只在首次求值(对应生产「建节点」
-        # 一次)时计入;复用节点的递归重放不再重复计费。父节点对它的 stamp 仍由
-        # 父节点本次求值计。
-        if charge_stamps and x1 > x0 and y1 > y0:
-            _charge_raster((x1 - x0) * (y1 - y0))
         return
     if kind == "fill":
         slot = op["slot"]
@@ -1205,37 +1270,33 @@ def render_entry(base_dir, entry="entry.pxl", bindings=None):
     """按用例目录渲染一个入口(目录即 asset root,规范 §13.3.1)。"""
     resolver = _DirResolver(base_dir)
     _CURRENT["resolver"] = resolver
-    _CURRENT["base"] = entry
     _CURRENT["bindings"] = bindings or {}
     _CURRENT["raster"] = 0
     _CURRENT["nodes"] = set()
+    _CURRENT["validated"] = {}
     _CURRENT["rendered"] = {}
-    _CURRENT["meta"] = {}
     _CURRENT["budget"] = {"nodes": False, "files": False, "bytes": False, "raster": False}
     _CURRENT["files"] = set()
     _CURRENT["bytes"] = 0
     try:
-        raw = resolver.read(entry)
-        result = _render_pxl(raw, resolver, entry, [], bindings or {})
+        # 入口逻辑路径先规范化(与生产 CLI 同判据):`sub/../entry.pxl` 折叠后再读。
+        normalized_entry = _normalize_path(entry, "entry")
+        _CURRENT["base"] = normalized_entry
+        raw = resolver.read(normalized_entry)
+        # 相位 A(§11.2 R2/R3):校验 + 依赖遍历 + 记账,不绘制像素。
+        _validate_pxl(raw, resolver, normalized_entry, [], bindings or {})
         # 相位 B(§11.2 R4):依赖图固定之后才判会话预算,顺序与 session.cpp check_budgets 一致。
-        budget = _CURRENT["budget"]
-        if budget["nodes"]:
-            _fail("PXL011", "唯一渲染节点数超过 4096")
-        if budget["files"]:
-            _fail("PXL011", "唯一实际源文件数超过 8192")
-        if budget["bytes"]:
-            _fail("PXL011", "累计 PXL UTF-8 字节数 %d 超过 64 MiB" % _CURRENT["bytes"])
-        if budget["raster"]:
-            _fail("PXL011", "全局光栅工作超过 2^24")
-        return result
+        _check_budgets()
+        # 相位 C:预算通过,才允许写像素。
+        return _draw_pxl(raw, resolver, normalized_entry, [], bindings or {})
     finally:
         _CURRENT["resolver"] = None
         _CURRENT["base"] = None
         _CURRENT["bindings"] = {}
         _CURRENT["raster"] = 0
         _CURRENT["nodes"] = set()
+        _CURRENT["validated"] = {}
         _CURRENT["rendered"] = {}
-        _CURRENT["meta"] = {}
         _CURRENT["budget"] = {"nodes": False, "files": False, "bytes": False, "raster": False}
         _CURRENT["files"] = set()
         _CURRENT["bytes"] = 0
