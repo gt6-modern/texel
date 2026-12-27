@@ -363,11 +363,29 @@ def _require_int(mapping, key, where):
     return _as_int(value, "%s.%s" % (where, key))
 
 
+#: 原生 int 分块转十进制:每块 500 位,远低于 Python 3.11+ 默认的 4300 位上限。
+_INT_TEXT_CHUNK = 500
+_INT_TEXT_BASE = 10 ** _INT_TEXT_CHUNK
+
+
 def _int_text(value):
     """int/_BigInt → 十进制文本,不受解释器 int<->str 位数上限影响(诊断要显示完整值)。"""
     if isinstance(value, _BigInt):
         return value.text
-    return str(value)
+    try:
+        return str(value)
+    except ValueError:
+        # 调用方恢复了全局位数上限(原生 int 可来自 bindings 等接口):分块转十进制,
+        # 每块远小于上限,不再整串走受限制的 int->str。
+        negative = value < 0
+        magnitude = -value if negative else value
+        parts = []
+        while magnitude:
+            magnitude, remainder = divmod(magnitude, _INT_TEXT_BASE)
+            parts.append(remainder)
+        text = str(parts[-1]) + "".join(
+            "%0*d" % (_INT_TEXT_CHUNK, part) for part in reversed(parts[:-1]))
+        return "-" + text if negative else text
 
 
 def _check_range(value, bounds, where):

@@ -1413,6 +1413,24 @@ def render_text(data):
     return renderer(data, document)
 
 
+def _json_reencode(value):
+    """把已解析的文档对象重新编码成 JSON;_BigInt 必须仍是 JSON 数字,不能变成字符串。
+
+    json.dumps 不认识 _BigInt;原生 int 也不能直接 str(调用方恢复了全局位数上限时会失败)。"""
+    if isinstance(value, base._BigInt):
+        return value.text
+    if isinstance(value, bool) or value is None:
+        return json.dumps(value)
+    if isinstance(value, int):
+        return base._int_text(value)
+    if isinstance(value, dict):
+        return "{" + ", ".join(json.dumps(k) + ": " + _json_reencode(v)
+                               for k, v in value.items()) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_json_reencode(item) for item in value) + "]"
+    return json.dumps(value)
+
+
 def render_document(document):
     """渲染一个已解析的**规范文档**(dict)。
 
@@ -1420,7 +1438,7 @@ def render_document(document):
     当前实现:把它重新序列化成 JSON 再走 'render_text' —— 这只供内部调试,不是 runner 用的
     接口:重新序列化会丢掉 base §3.8 接受集里的非规范写法(CRLF、成员乱序、2.0 之类)。
     """
-    return render_text(json.dumps(document).encode("utf-8"))
+    return render_text(_json_reencode(document).encode("utf-8"))
 
 
 # --------------------------------------------------------------------------
