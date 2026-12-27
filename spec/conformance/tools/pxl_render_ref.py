@@ -184,15 +184,33 @@ def _parse_decimal(text):
                 else decimal.Decimal("Infinity"))
 
 
-def _parse_int(text):
-    """JSON 整数字面量 → int,不受解释器全局 int<->str 位数上限影响。
+class _BigInt(object):
+    """超出快速整数范围的 JSON 整数字面量:保留原始十进制文本。
 
-    Python 3.11+ 默认把 int(str) 限制在 4300 位;Decimal 构造是精确的(不受上下文
-    精度影响),且 int(Decimal) 不走字符串转换,不受该上限约束。"""
-    try:
+    不在解析阶段构造大整数:CPython 的 int<->str 转换在数千位以上是超线性的,
+    且受解释器全局位数上限约束(纯 Python decimal 内部同样走这条转换)。
+    数值阶段按量级直接拒绝,诊断直接回显原文。"""
+    __slots__ = ("text",)
+
+    def __init__(self, text):
+        self.text = text
+
+    def __repr__(self):
+        return self.text
+
+
+_INT_FAST_DIGITS = 18
+
+
+def _parse_int(text):
+    """JSON 整数字面量 → int 或 _BigInt,不受解释器全局 int<->str 位数上限影响。
+
+    Python 3.11+ 默认把 int(str) 限制在 4300 位;超过 18 位的字面量不构造 int
+    (构造与格式化都是超线性的),保留原文交给数值阶段按量级拒绝。"""
+    digits = text[1:] if text.startswith("-") else text
+    if len(digits) <= _INT_FAST_DIGITS:
         return int(text)
-    except ValueError:
-        return int(decimal.Decimal(text))
+    return _BigInt(text)
 
 
 def _reject_constant(name):
@@ -213,13 +231,17 @@ def _load_json(text):
 
 
 def _is_number(value):
-    return isinstance(value, (int, decimal.Decimal)) and not isinstance(value, bool)
+    return (isinstance(value, (int, decimal.Decimal, _BigInt))
+            and not isinstance(value, bool))
 
 
 def _as_int(value, where):
     """把 JSON 数转成整数;非整数值 → PXL002(§3.8 要求按原始词法精确判定)。"""
     if isinstance(value, bool) or not _is_number(value):
         _fail("PXL001", "%s 的类型不是数字" % (where,))
+    if isinstance(value, _BigInt):
+        # 超过 18 位的整数字面量:远超任何数值域上限(最大 2^24 量级),不构造 int。
+        _fail("PXL002", "%s 越出允许区间: %s" % (where, value.text))
     if isinstance(value, int):
         return value
     if not value.is_finite():
@@ -306,7 +328,12 @@ def _check_version(value):
     """
     if isinstance(value, bool) or not _is_number(value):
         _fail("PXL001", "version 的类型不是数字")
-    if isinstance(value, decimal.Decimal):
+    if isinstance(value, _BigInt):
+        digits = value.text[1:] if value.text.startswith("-") else value.text
+        if len(digits) > 19 or (len(digits) == 19 and digits > "9223372036854775808"):
+            _fail("PXL001", "version 超出 64 位可表示范围(§12 fail-closed)")
+        integral = int(value.text)
+    elif isinstance(value, decimal.Decimal):
         if not value.is_finite():
             _fail("PXL001", "version 不是有限数值(§12)")
         if value != value.to_integral_value():
@@ -337,11 +364,10 @@ def _require_int(mapping, key, where):
 
 
 def _int_text(value):
-    """int → 十进制文本,不受解释器 int<->str 位数上限影响(诊断要显示完整值)。"""
-    try:
-        return str(value)
-    except ValueError:
-        return str(decimal.Decimal(value))
+    """int/_BigInt → 十进制文本,不受解释器 int<->str 位数上限影响(诊断要显示完整值)。"""
+    if isinstance(value, _BigInt):
+        return value.text
+    return str(value)
 
 
 def _check_range(value, bounds, where):

@@ -123,7 +123,14 @@ def _read_version(document):
     value = document["version"]
     if isinstance(value, bool) or not base._is_number(value):
         _fail("PXL001", "version 的类型不是数字")
-    if not isinstance(value, int):
+    if isinstance(value, base._BigInt):
+        # 超过 18 位的整数字面量:不构造 int,按量级直接判出通用分派域。
+        digits = value.text[1:] if value.text.startswith("-") else value.text
+        if len(digits) > 19 or (len(digits) == 19 and digits > "9223372036854775808"):
+            _fail("PXL001", "version %s 越出通用分派域 %d..%d"
+                  % (value.text, VERSION_MIN, VERSION_MAX))
+        value = int(value.text)
+    elif not isinstance(value, int):
         # Decimal(JSON 带小数的字面量):整数值才合法,按原始词法精确判定(§12 / base §3.8)
         if not value.is_finite() or value != value.to_integral_value():
             _fail("PXL001", "version 不是整数值: %s" % (value,))
@@ -133,8 +140,8 @@ def _read_version(document):
                   % (value, VERSION_MIN, VERSION_MAX))
         value = int(value)
     if value < VERSION_MIN or value > VERSION_MAX:
-        _fail("PXL001", "version %d 越出通用分派域 %d..%d"
-              % (value, VERSION_MIN, VERSION_MAX))
+        _fail("PXL001", "version %s 越出通用分派域 %d..%d"
+              % (base._int_text(value), VERSION_MIN, VERSION_MAX))
     return value
 
 
@@ -321,14 +328,15 @@ _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 def _is_int(value):
-    return isinstance(value, int) and not isinstance(value, bool)
+    return (isinstance(value, (int, base._BigInt))
+            and not isinstance(value, bool))
 
 
 def _canonical_text(value):
     if isinstance(value, bool):
         return "true" if value else "false"
-    if isinstance(value, int):
-        return str(value)
+    if isinstance(value, (int, base._BigInt)):
+        return base._int_text(value)
     return value
 
 
@@ -456,7 +464,7 @@ def _sub_ref(values, params, declared_types, value, expected_type, where):
 def _json_kind(value):
     if isinstance(value, bool):
         return "boolean"
-    if isinstance(value, int):
+    if isinstance(value, (int, base._BigInt)):
         return "integer"
     if isinstance(value, str):
         return "string"
@@ -604,10 +612,10 @@ def _params_and_substitute(document, bindings):
                 if type_name != "boolean":
                     _fail("PXL012", "参数 %r 的绑定值类型不是 %s" % (name, type_name))
                 raw = "true" if raw_value else "false"
-            elif isinstance(raw_value, int):
+            elif isinstance(raw_value, (int, base._BigInt)):
                 if type_name != "integer":
                     _fail("PXL012", "参数 %r 的绑定值类型不是 %s" % (name, type_name))
-                raw = str(raw_value)
+                raw = base._int_text(raw_value)
             elif isinstance(raw_value, str):
                 raw = raw_value
             else:
@@ -650,6 +658,8 @@ def _literal(name, type_name, text, document):
             _fail("PXL012", "参数 %r 的整数形式非法: %s" % (name, text))
         negative = text.startswith("-")
         digits = text[1:] if negative else text
+        if len(digits) > base._INT_FAST_DIGITS:
+            return base._BigInt(text)
         value = 0
         for ch in digits:
             value = value * 10 + (ord(ch) - 48)
@@ -864,7 +874,7 @@ def _validate_numeric(document):
     for side in ("width", "height"):
         value = base._as_int(document.get(side), side)
         if value < 1 or value > 65536:
-            _fail("PXL002", "%s 越出 1..65536: %d" % (side, value))
+            _fail("PXL002", "%s 越出 1..65536: %s" % (side, base._int_text(value)))
         document[side] = value
     params = document.get("params")
     if isinstance(params, dict) and len(params) > 256:
@@ -918,9 +928,11 @@ def _validate_numeric(document):
                         value = base._as_int(point[point_member], where)
                         if point_member in ("w", "h"):
                             if value < 0 or value > 65536:
-                                _fail("PXL002", "%s 越出 0..65536: %d" % (where, value))
+                                _fail("PXL002", "%s 越出 0..65536: %s"
+                                      % (where, base._int_text(value)))
                         elif value < -65536 or value > 65536:
-                            _fail("PXL002", "%s 越出 -65536..65536: %d" % (where, value))
+                            _fail("PXL002", "%s 越出 -65536..65536: %s"
+                                  % (where, base._int_text(value)))
                         point[point_member] = value
                 continue
             for member in _OP_INT_FIELDS.get(kind, ()):
@@ -928,13 +940,16 @@ def _validate_numeric(document):
                 value = base._as_int(op[member], where)
                 if member in ("x", "y", "x0", "y0", "x1", "y1"):
                     if value < -65536 or value > 65536:
-                        _fail("PXL002", "%s 越出 -65536..65536: %d" % (where, value))
+                        _fail("PXL002", "%s 越出 -65536..65536: %s"
+                              % (where, base._int_text(value)))
                 elif member in ("w", "h"):
                     if value < 0 or value > 65536:
-                        _fail("PXL002", "%s 越出 0..65536: %d" % (where, value))
+                        _fail("PXL002", "%s 越出 0..65536: %s"
+                              % (where, base._int_text(value)))
                 elif member == "slot":
                     if value < 0 or value > 65535:
-                        _fail("PXL002", "%s 越出 0..65535: %d" % (where, value))
+                        _fail("PXL002", "%s 越出 0..65535: %s"
+                              % (where, base._int_text(value)))
                 op[member] = value
     work = _internal_work(document, document["width"], document["height"])
     if work > (1 << 22):
@@ -1519,7 +1534,7 @@ def main(argv):
     if len(args) == 1 and not args[0].startswith("-"):
         path = Path(args[0])
         try:
-            width, height, rgba = render_text(path.read_bytes())
+            width, height, rgba = render_entry(str(path.parent), path.name)
         except NotImplementedError as exc:
             sys.stderr.write("%s: NotImplementedError: %s\n" % (path.as_posix(), exc))
             return 3

@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import sys
+import uuid
 import unittest
 from pathlib import Path
 
@@ -27,11 +28,17 @@ from texel_compiler import compile_target, encode_png, numlit  # noqa: E402
 from texel_compiler import PxlError  # noqa: E402
 from texel_compiler.resolver import MemoryResolver  # noqa: E402
 
-WORK = ROOT / "tests" / "_tmp" / "oracle_numeric"
-
 TEMPLATE = ('{"format":"PXL","version":1,"encoding":"char","width":1,"height":1,'
             '"palette":["B87333FF"],"layers":[{"name":"base","blend":"normal",'
             '"ops":[{"op":"fill","slot":1}]}]}')
+
+
+def _workdir():
+    root = ROOT / "tests" / "_tmp"
+    root.mkdir(parents=True, exist_ok=True)
+    work = root / ("oracle_numeric_" + uuid.uuid4().hex)
+    work.mkdir()
+    return work
 
 
 def document(version="1", width="1", encoding="char", blend="normal", slot="1"):
@@ -84,6 +91,8 @@ class OracleNumericTest(unittest.TestCase):
     def test_base_standalone_large_integer_is_independent_of_import_order(self):
         script = (
             "import sys\n"
+            "if hasattr(sys, 'set_int_max_str_digits'):\n"
+            "    sys.set_int_max_str_digits(4300)\n"
             "sys.path.insert(0, " + repr(str(ROOT / "spec" / "conformance" / "tools")) + ")\n"
             "import pxl_render_ref as base\n"
             "def run(width, enc):\n"
@@ -92,7 +101,7 @@ class OracleNumericTest(unittest.TestCase):
             "        base.render_text(data)\n"
             "        return 'OK'\n"
             "    except base.PxlRefError as exc:\n"
-            "        return exc.code\n"
+            "        return exc.code + ('+' if ('1' * 4301) in exc.message else '-')\n"
             "print(run('1' * 4301, 'char'), run('1' * 4301, 'bad'))\n"
         )
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
@@ -100,19 +109,18 @@ class OracleNumericTest(unittest.TestCase):
                                    capture_output=True, text=True, encoding="utf-8",
                                    errors="replace", env=env)
         self.assertEqual(0, completed.returncode, completed.stderr)
-        self.assertEqual("PXL002 PXL003", completed.stdout.strip())
+        self.assertEqual("PXL002+ PXL003-", completed.stdout.strip())
 
     # R31-02: PNG bytes at the PXL entry are a resource-type mismatch (PXL009), not JSON.
     def test_v1_png_entry_bytes_are_pxl009(self):
-        shutil.rmtree(str(WORK), ignore_errors=True)
-        WORK.mkdir(parents=True)
+        work = _workdir()
         try:
-            (WORK / "entry.pxl").write_bytes(encode_png(1, 1, bytes([255, 0, 0, 255])))
+            (work / "entry.pxl").write_bytes(encode_png(1, 1, bytes([255, 0, 0, 255])))
             with self.assertRaises(base.PxlRefError) as ctx:
-                v1.render_entry(str(WORK))
+                v1.render_entry(str(work))
             self.assertEqual("PXL009", ctx.exception.code)
         finally:
-            shutil.rmtree(str(WORK), ignore_errors=True)
+            shutil.rmtree(str(work), ignore_errors=True)
 
     # R31-03: malformed params/assets in a subdocument keep the full ancestor chain.
     def test_python_subdocument_malformed_declaration_keeps_full_chain(self):
@@ -165,6 +173,89 @@ class OracleNumericTest(unittest.TestCase):
         self.assertEqual("PXL011", ctx.exception.code)
         self.assertEqual(65, len(ctx.exception.chain))
         self.assertEqual(["n63.pxl", "n64.pxl", "n64.pxl"], ctx.exception.chain[-3:])
+
+    # R32-01: huge integer literals stay as raw text; they are never expanded into int.
+    def test_base_huge_integer_literal_is_not_expanded(self):
+        huge = "1" * 160000
+        parsed = base._parse_int(huge)
+        self.assertIsInstance(parsed, base._BigInt)
+        self.assertEqual(huge, parsed.text)
+        self.assertEqual(huge, base._int_text(parsed))
+        with self.assertRaises(base.PxlRefError) as ctx:
+            base.render_text(document(width=huge).encode("utf-8"))
+        self.assertEqual("PXL002", ctx.exception.code)
+        self.assertIn(huge, ctx.exception.message)
+        with self.assertRaises(base.PxlRefError) as ctx:
+            base.render_text(document(width=huge, encoding="bad").encode("utf-8"))
+        self.assertEqual("PXL003", ctx.exception.code)
+
+    # R32-02: v1 diagnostics must not depend on the interpreter-wide int<->str limit.
+    def test_v1_large_integer_diagnostics_ignore_restored_limit(self):
+        huge = "1" * 4301
+        previous = (sys.get_int_max_str_digits()
+                    if hasattr(sys, "get_int_max_str_digits") else None)
+        if hasattr(sys, "set_int_max_str_digits"):
+            sys.set_int_max_str_digits(4300)
+        work = _workdir()
+        try:
+            for label, kwargs, code in (
+                    ("version", {"version": huge}, "PXL001"),
+                    ("width", {"width": huge}, "PXL002"),
+                    ("slot", {"slot": huge}, "PXL002")):
+                (work / "entry.pxl").write_text(document(**kwargs), encoding="utf-8")
+                with self.assertRaises(base.PxlRefError) as ctx:
+                    v1.render_entry(str(work))
+                self.assertEqual(code, ctx.exception.code, label)
+                self.assertIn(huge, ctx.exception.message, label)
+        finally:
+            shutil.rmtree(str(work), ignore_errors=True)
+            if previous is not None:
+                sys.set_int_max_str_digits(previous)
+
+    # R32-03: the base oracle must not depend on the C decimal accelerator.
+    def test_base_large_integer_without_c_decimal(self):
+        script = (
+            "import sys\n"
+            "sys.modules['_decimal'] = None\n"
+            "if hasattr(sys, 'set_int_max_str_digits'):\n"
+            "    sys.set_int_max_str_digits(4300)\n"
+            "sys.path.insert(0, " + repr(str(ROOT / "spec" / "conformance" / "tools")) + ")\n"
+            "import pxl_render_ref as base\n"
+            "def run(width, enc):\n"
+            "    data = ('{\"format\":\"PXL\",\"version\":1,\"encoding\":\"' + enc + '\",\"width\":' + width + ',\"height\":1,\"palette\":[\"B87333FF\"],\"layers\":[{\"name\":\"base\",\"blend\":\"normal\",\"ops\":[{\"op\":\"fill\",\"slot\":1}]}]}').encode()\n"
+            "    try:\n"
+            "        base.render_text(data)\n"
+            "        return 'OK'\n"
+            "    except base.PxlRefError as exc:\n"
+            "        return exc.code\n"
+            "print(run('1' * 4301, 'char'), run('1' * 4301, 'bad'))\n"
+        )
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        completed = subprocess.run([sys.executable, "-X", "utf8", "-c", script],
+                                   capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", env=env)
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertEqual("PXL002 PXL003", completed.stdout.strip())
+
+    # R32-05: the v1 CLI entry goes through render_entry (resolver + PNG classification).
+    def test_v1_cli_entry_uses_render_entry(self):
+        script = str(ROOT / "spec" / "conformance" / "v1" / "tools" / "compiler_render_ref.py")
+        work = _workdir()
+        try:
+            (work / "entry.pxl").write_text(TEMPLATE, encoding="utf-8")
+            ok = subprocess.run([sys.executable, "-X", "utf8", script, str(work / "entry.pxl")],
+                                capture_output=True, text=True, encoding="utf-8",
+                                errors="replace")
+            self.assertEqual(0, ok.returncode, ok.stderr)
+            self.assertIn("1x1", ok.stdout)
+            (work / "entry.pxl").write_bytes(encode_png(1, 1, bytes([255, 0, 0, 255])))
+            bad = subprocess.run([sys.executable, "-X", "utf8", script, str(work / "entry.pxl")],
+                                 capture_output=True, text=True, encoding="utf-8",
+                                 errors="replace")
+            self.assertEqual(3, bad.returncode, bad.stderr)
+            self.assertIn("PXL009", bad.stderr)
+        finally:
+            shutil.rmtree(str(work), ignore_errors=True)
 
 
 if __name__ == "__main__":
