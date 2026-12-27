@@ -184,6 +184,17 @@ def _parse_decimal(text):
                 else decimal.Decimal("Infinity"))
 
 
+def _parse_int(text):
+    """JSON 整数字面量 → int,不受解释器全局 int<->str 位数上限影响。
+
+    Python 3.11+ 默认把 int(str) 限制在 4300 位;Decimal 构造是精确的(不受上下文
+    精度影响),且 int(Decimal) 不走字符串转换,不受该上限约束。"""
+    try:
+        return int(text)
+    except ValueError:
+        return int(decimal.Decimal(text))
+
+
 def _reject_constant(name):
     """Python 的 json 默认接受 NaN/Infinity/-Infinity;它们不是合法 JSON(§11.2 阶段 D)。"""
     _fail("PXL001", "不是合法 JSON: 非法常量 " + name)
@@ -192,7 +203,7 @@ def _reject_constant(name):
 def _load_json(text):
     """阶段 3 的前半:合法 JSON。用 Decimal 解析小数字面量,以保留精确十进制。"""
     try:
-        return json.loads(text, parse_float=_parse_decimal,
+        return json.loads(text, parse_float=_parse_decimal, parse_int=_parse_int,
                           parse_constant=_reject_constant,
                           object_pairs_hook=_reject_duplicate_keys)
     except PxlRefError:
@@ -325,10 +336,18 @@ def _require_int(mapping, key, where):
     return _as_int(value, "%s.%s" % (where, key))
 
 
+def _int_text(value):
+    """int → 十进制文本,不受解释器 int<->str 位数上限影响(诊断要显示完整值)。"""
+    try:
+        return str(value)
+    except ValueError:
+        return str(decimal.Decimal(value))
+
+
 def _check_range(value, bounds, where):
     low, high = bounds
     if not low <= value <= high:
-        _fail("PXL002", "%s = %d 越出 [%d, %d]" % (where, value, low, high))
+        _fail("PXL002", "%s = %s 越出 [%d, %d]" % (where, _int_text(value), low, high))
 
 
 def _check_rows(rows, where):

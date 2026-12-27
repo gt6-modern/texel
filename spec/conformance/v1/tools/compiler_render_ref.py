@@ -1354,6 +1354,10 @@ def render_entry(base_dir, entry="entry.pxl", bindings=None):
         normalized_entry = _normalize_path(entry, "entry")
         _CURRENT["base"] = normalized_entry
         raw = resolver.read(normalized_entry)
+        # §11.1:声明为 pxl 的入口实际是 PNG 时是资源类型不符(PXL009),不是 JSON 语法错。
+        # 与 _child_inputs 对子文档的判定同口径;生产编译器在解析之前就分类。
+        if raw.startswith(_PNG_SIGNATURE):
+            _fail("PXL009", "声明为 pxl 的文档实际是 PNG: %s" % normalized_entry)
         # 相位 A(§11.2 R2/R3):校验 + 依赖遍历 + 记账,不绘制像素。
         _validate_pxl(raw, resolver, normalized_entry, [], bindings or {})
         # 相位 B(§11.2 R4):依赖图固定之后才判会话预算,顺序与 session.cpp check_budgets 一致。

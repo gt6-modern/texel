@@ -171,6 +171,13 @@ class Session(object):
     def error(self, code, message, failing=None):
         return PxlError(code, message, self.chain(failing))
 
+    def edge_chain(self, failing):
+        """「尝试进入子文档」的边链:即使目标就是当前栈顶(自引用),也保留这一跳。"""
+        return list(self.stack) + [failing]
+
+    def edge_error(self, code, message, failing):
+        return PxlError(code, message, self.edge_chain(failing))
+
     @staticmethod
     def _with_chain(failure, chain):
         """深层的 PxlError(doc/jsonx/params/pngdec 抛的)在这里补上引用链。"""
@@ -210,7 +217,8 @@ class Session(object):
         """解析并校验一个节点(递归)。**不写任何像素**,只统计尺寸与几何量。"""
         # §10.4 第 3 条:深度在进入更深一层之前判。64 个祖先即第 65 篇 -> PXL011。
         if len(self.stack) >= MAX_REF_DEPTH:
-            raise self.error("PXL011", "PXL 引用深度 " + str(len(self.stack) + 1)
+            # 被拒绝的这一跳还没入栈;目标等于栈顶(最后一篇自引用)时也要保留这一跳。
+            raise self.edge_error("PXL011", "PXL 引用深度 " + str(len(self.stack) + 1)
                              + " 超过 " + str(MAX_REF_DEPTH) + "(已进入 "
                              + str(len(self.stack)) + " 篇,拒绝再进入第 "
                              + str(len(self.stack) + 1) + " 篇;更深的层未被读取)", logical_path)
@@ -267,7 +275,7 @@ class Session(object):
         if version == 1:
             # 前置条件：顶层 params 存在时必须是对象（先于任何参引扫描）。
             if "params" in root and not isinstance(root["params"], dict):
-                raise PxlError("PXL001", "params 必须是对象", [logical_path])
+                raise PxlError("PXL001", "params 必须是对象")
             # §11.2 行 3/4：阶段 P 的全部 PXL012 必须先于阶段 4 的任何 params
             # 名字/成员/type 域 PXL001，且与声明顺序无关。
             # P1：所有「对象 + 五个合法 type 字符串」条目上的 default 字面量类型。
@@ -289,7 +297,7 @@ class Session(object):
             # 阶段 P 全部通过后，才轮到阶段 4 的严格 params / assets 结构校验。
             params = paramlib.parse_params(root.get("params"))
             if "assets" in root and root["assets"] is None:
-                raise PxlError("PXL001", "assets 必须是对象", [logical_path])
+                raise PxlError("PXL001", "assets 必须是对象")
             asset_decls = paramlib.parse_assets(root.get("assets"))
         node_key = (logical_path, paramlib.identity_key(bound))
         cached = self.nodes.get(node_key)
@@ -472,14 +480,15 @@ class Session(object):
         """
         status, payload = self.resolver.fetch(target)
         if status == MISSING:
-            raise self.error("PXL009", "依赖缺失: " + target, target)
+            raise self.edge_error("PXL009", "依赖缺失: " + target, target)
         if status == CASE_MISMATCH:
-            raise self.error("PXL008", "逻辑路径的实际拼写与声明不一致: " + target, target)
+            raise self.edge_error("PXL008", "逻辑路径的实际拼写与声明不一致: " + target, target)
         if status != OK:
-            raise self.error("PXL008", "依赖逃出 asset root: " + target, target)
+            raise self.edge_error("PXL008", "依赖逃出 asset root: " + target, target)
         if not pngdec.has_signature(payload):
-            # §11.1:PXL009 含「声明类型与实际资源不符」。链由外层补(这里没有栈帧)。
-            raise self.error("PXL009", "asset 声明为 png,但实际字节不是 PNG: " + target, target)
+            # §11.1:PXL009 含「声明类型与实际资源不符」。这是「尝试进入 PNG 依赖」的边,
+            # 目标就是当前栈顶(自引用)时也要保留这一跳。
+            raise self.edge_error("PXL009", "asset 声明为 png,但实际字节不是 PNG: " + target, target)
         self.add_file(target, "png", payload)
         if any(budget.exceeded() for budget in (self.node_budget, self.file_budget,
                                                 self.byte_budget, self.pixel_budget,
@@ -488,7 +497,7 @@ class Session(object):
         try:
             width, height = pngdec.read_header(payload)
         except PxlError as failure:
-            raise PxlError(failure.code, failure.message, self.chain(target))
+            raise PxlError(failure.code, failure.message, self.edge_chain(target))
         self.add_png_pixels(target, width * height)
         if self.pixel_budget.exceeded():
             # 已超预算:后面的 PNG 一律不再解码(仍继续解析,让 R2 的 PXL009/PXL008 优先)。
@@ -498,7 +507,7 @@ class Session(object):
             image = pngdec.decode(payload)
         except PxlError as failure:
             # PNG 不是节点,栈里没有它,所以在这里把"失败的 png"补进引用链(§9.3)。
-            raise PxlError(failure.code, failure.message, self.chain(target))
+            raise PxlError(failure.code, failure.message, self.edge_chain(target))
         return image
 
     # ------------------------------------------------------------ 相位 C

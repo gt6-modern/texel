@@ -10,6 +10,9 @@
   enough to cancel a seven-digit exponent still yields the exact integer.
 """
 import decimal
+import os
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -20,7 +23,11 @@ sys.path.insert(0, str(ROOT / "compiler" / "python"))
 
 import compiler_render_ref as v1  # noqa: E402
 import pxl_render_ref as base  # noqa: E402
-from texel_compiler import numlit  # noqa: E402
+from texel_compiler import compile_target, encode_png, numlit  # noqa: E402
+from texel_compiler import PxlError  # noqa: E402
+from texel_compiler.resolver import MemoryResolver  # noqa: E402
+
+WORK = ROOT / "tests" / "_tmp" / "oracle_numeric"
 
 TEMPLATE = ('{"format":"PXL","version":1,"encoding":"char","width":1,"height":1,'
             '"palette":["B87333FF"],"layers":[{"name":"base","blend":"normal",'
@@ -71,6 +78,93 @@ class OracleNumericTest(unittest.TestCase):
     def test_python_numlit_compensating_exponents_are_exact(self):
         self.assertEqual(1, numlit.integer_value("0." + "0" * 999999 + "1e1000000"))
         self.assertEqual(1, numlit.integer_value("1" + "0" * 1000000 + "e-1000000"))
+
+    # R31-01: the base oracle must not depend on the interpreter-wide int<->str limit
+    # (the v1 oracle disables it at import; a standalone base import must behave the same).
+    def test_base_standalone_large_integer_is_independent_of_import_order(self):
+        script = (
+            "import sys\n"
+            "sys.path.insert(0, " + repr(str(ROOT / "spec" / "conformance" / "tools")) + ")\n"
+            "import pxl_render_ref as base\n"
+            "def run(width, enc):\n"
+            "    data = ('{\"format\":\"PXL\",\"version\":1,\"encoding\":\"' + enc + '\",\"width\":' + width + ',\"height\":1,\"palette\":[\"B87333FF\"],\"layers\":[{\"name\":\"base\",\"blend\":\"normal\",\"ops\":[{\"op\":\"fill\",\"slot\":1}]}]}').encode()\n"
+            "    try:\n"
+            "        base.render_text(data)\n"
+            "        return 'OK'\n"
+            "    except base.PxlRefError as exc:\n"
+            "        return exc.code\n"
+            "print(run('1' * 4301, 'char'), run('1' * 4301, 'bad'))\n"
+        )
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        completed = subprocess.run([sys.executable, "-X", "utf8", "-c", script],
+                                   capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", env=env)
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertEqual("PXL002 PXL003", completed.stdout.strip())
+
+    # R31-02: PNG bytes at the PXL entry are a resource-type mismatch (PXL009), not JSON.
+    def test_v1_png_entry_bytes_are_pxl009(self):
+        shutil.rmtree(str(WORK), ignore_errors=True)
+        WORK.mkdir(parents=True)
+        try:
+            (WORK / "entry.pxl").write_bytes(encode_png(1, 1, bytes([255, 0, 0, 255])))
+            with self.assertRaises(base.PxlRefError) as ctx:
+                v1.render_entry(str(WORK))
+            self.assertEqual("PXL009", ctx.exception.code)
+        finally:
+            shutil.rmtree(str(WORK), ignore_errors=True)
+
+    # R31-03: malformed params/assets in a subdocument keep the full ancestor chain.
+    def test_python_subdocument_malformed_declaration_keeps_full_chain(self):
+        def doc(assets, ops):
+            return ('{"format":"PXL","version":1,"width":1,"height":1,"encoding":"char",'
+                    '"palette":["FFFFFFFF"],"assets":%s,"layers":[{"name":"base",'
+                    '"blend":"normal","ops":%s}]}' % (assets, ops)).encode("utf-8")
+        entry = doc('{"a":{"kind":"pxl","path":"a.pxl"}}',
+                    '[{"op":"stamp","asset":"a","x":0,"y":0}]')
+        mid = doc('{"b":{"kind":"pxl","path":"b.pxl"}}',
+                  '[{"op":"stamp","asset":"b","x":0,"y":0}]')
+        leaf = doc('{}', '[{"op":"fill","slot":1}]')
+        for label, broken in (
+                ("params", leaf.replace(b'"version":1,', b'"version":1,"params":null,')),
+                ("assets", leaf.replace(b'"assets":{}', b'"assets":null'))):
+            with self.assertRaises(PxlError) as ctx:
+                compile_target("entry.pxl", MemoryResolver(
+                    {"entry.pxl": entry, "a.pxl": mid, "b.pxl": broken}), {})
+            self.assertEqual("PXL001", ctx.exception.code, label)
+            self.assertEqual(["entry.pxl", "a.pxl", "b.pxl"], ctx.exception.chain, label)
+
+    # R31-04: a failed edge back to the current file still records that final hop.
+    def test_python_self_referencing_png_edge_keeps_final_hop(self):
+        doc = ('{"format":"PXL","version":1,"width":1,"height":1,"encoding":"char",'
+               '"palette":["FFFFFFFF"],"assets":{"a":{"kind":"png","path":"entry.pxl"}},'
+               '"layers":[{"name":"base","blend":"normal",'
+               '"ops":[{"op":"stamp","asset":"a","x":0,"y":0}]}]}').encode("utf-8")
+        with self.assertRaises(PxlError) as ctx:
+            compile_target("entry.pxl", MemoryResolver({"entry.pxl": doc}), {})
+        self.assertEqual("PXL009", ctx.exception.code)
+        self.assertEqual(["entry.pxl", "entry.pxl"], ctx.exception.chain)
+
+    def test_python_depth_boundary_self_reference_keeps_final_hop(self):
+        def doc(assets, ops):
+            return ('{"format":"PXL","version":1,"width":1,"height":1,"encoding":"char",'
+                    '"palette":["FFFFFFFF"],"assets":%s,"layers":[{"name":"base",'
+                    '"blend":"normal","ops":%s}]}' % (assets, ops)).encode("utf-8")
+        files = {}
+        for index in range(1, 65):
+            if index < 64:
+                files["n%d.pxl" % index] = doc(
+                    '{"next":{"kind":"pxl","path":"n%d.pxl"}}' % (index + 1),
+                    '[{"op":"stamp","asset":"next","x":0,"y":0}]')
+            else:
+                files["n64.pxl"] = doc(
+                    '{"self":{"kind":"pxl","path":"n64.pxl"}}',
+                    '[{"op":"stamp","asset":"self","x":0,"y":0}]')
+        with self.assertRaises(PxlError) as ctx:
+            compile_target("n1.pxl", MemoryResolver(files), {})
+        self.assertEqual("PXL011", ctx.exception.code)
+        self.assertEqual(65, len(ctx.exception.chain))
+        self.assertEqual(["n63.pxl", "n64.pxl", "n64.pxl"], ctx.exception.chain[-3:])
 
 
 if __name__ == "__main__":
