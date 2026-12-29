@@ -149,6 +149,55 @@ class DottedSourceIdentityTest(unittest.TestCase):
         self.assertEqual(before, _read_dotted(self.dotted), "源文件不得被改写")
 
 
+class PlainOutputIdentityTest(unittest.TestCase):
+    """F49-01：普通拼写输出落到无点兄弟，不是尾点源文件；无点兄弟不存在时也不得误报 CLI002。"""
+
+    def setUp(self):
+        if os.name != "nt":
+            self.skipTest("尾点文件名只在 Windows NTFS 上有意义")
+        WORK.mkdir(parents=True, exist_ok=True)
+        self.base = WORK / ("r38_plain_out_" + uuid.uuid4().hex[:8])
+        self.base.mkdir()
+        self.root = self.base / "root"
+        self.root.mkdir()
+        self.dotted = self.root / "b.pxl."
+        _write_dotted(self.dotted, DOC.encode("utf-8"))
+        self.addCleanup(_remove_tree, self.base)
+
+    def _run(self, args):
+        environment = dict(os.environ)
+        environment["PYTHONPATH"] = str(COMPILER)
+        environment["PYTHONIOENCODING"] = "utf-8"
+        return subprocess.run([sys.executable, "-m", "texel_compiler"] + args,
+                              cwd=str(REPO), env=environment,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def test_plain_output_to_dotted_name_creates_sibling(self):
+        sibling = self.root / "b.pxl"
+        completed = self._run(["compile", "b.pxl.", "--asset-root", str(self.root),
+                               "-o", str(sibling)])
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertTrue(sibling.exists(), "普通拼写输出必须落到无点兄弟")
+        self.assertEqual(DOC.encode("utf-8"), _read_dotted(self.dotted), "尾点源必须保持原样")
+
+    def test_plain_deps_to_dotted_name_creates_sibling(self):
+        sibling = self.root / "b.pxl"
+        completed = self._run(["check", "b.pxl.", "--asset-root", str(self.root),
+                               "--deps", str(sibling)])
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertTrue(sibling.exists(), "普通拼写 --deps 必须落到无点兄弟")
+        self.assertEqual(DOC.encode("utf-8"), _read_dotted(self.dotted), "尾点源必须保持原样")
+
+    def test_plain_output_with_existing_sibling_still_allowed(self):
+        sibling = self.root / "b.pxl"
+        sibling.write_bytes(b"{}")
+        completed = self._run(["compile", "b.pxl.", "--asset-root", str(self.root),
+                               "-o", str(sibling)])
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertTrue(sibling.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(DOC.encode("utf-8"), _read_dotted(self.dotted), "尾点源必须保持原样")
+
+
 class DottedAssetRootTest(unittest.TestCase):
     """F45-03 Python 侧：只有 roots. 存在时，普通/相对拼写都必须认这个目录。"""
 

@@ -70,12 +70,8 @@ def _realpath(path):
         # 只有需要扩展拼写的路径才绕开 Path.resolve：3.8/3.9 的 resolve 经
         # GetFinalPathName 会削掉尾点（F48-01）。普通路径继续走 resolve，
         # 保留既有 RuntimeError 处理（环）与测试替身行为。
-        try:
-            return Path(os.path.realpath(str(path)))
-        except RecursionError:
-            raise
-        except (FileNotFoundError, NotADirectoryError):
-            return Path(path)
+        # 不吞 FileNotFoundError：终点处按「缺失」处理，_escapes 处按「不逃逸」处理。
+        return Path(os.path.realpath(str(path)))
     return Path(path).resolve()
 
 
@@ -364,6 +360,26 @@ def _extended(path):
     return EXTENDED_PREFIX + absolute
 
 
+def _win32_plain_text(text):
+    r"""按 Win32 **普通拼写**的语义规范化路径文本：每个分量末尾的点/空格会被削掉。
+
+    扩展拼写（``\\?\`` / ``\??\``）原样保留（逐字访问不改名）。普通拼写经
+    Win32 创建/访问时，``b.pxl.`` 实际命中的是 ``b.pxl``（无点兄弟），所以输出冲突
+    判定的比较键必须反映这一点（F49-01）；包含性比较不能用它（F48-02）。
+    """
+    if text.startswith(EXTENDED_PREFIX) or text.startswith(NT_PREFIX):
+        return text
+    drive, rest = os.path.splitdrive(text)
+    parts = rest.replace("/", chr(92)).split(chr(92))
+    cleaned = []
+    for part in parts:
+        if part in ("", ".", ".."):
+            cleaned.append(part)
+        else:
+            cleaned.append(part.rstrip(". "))
+    return drive + chr(92).join(cleaned)
+
+
 def _plain(path):
     """把路径规范化成可比较的字符串。
 
@@ -439,8 +455,21 @@ def host_identity(path):
     保留（与写文件时实际命中的目录项一致）；比较键去掉扩展前缀并做大小写归一，
     因此 `\\?\E:\...\x.pxl.` 与等价的普通拼写不会因前缀不同漏判。
     """
-    text = _to_extended_text(str(path)) if os.name == "nt" else str(path)
-    resolved = _realpath(text)
+    raw = str(path)
+    if os.name == "nt":
+        if raw.startswith(EXTENDED_PREFIX) or raw.startswith(NT_PREFIX):
+            # 扩展/NT 拼写逐字保留分量名：\?...\b.pxl. 就是那个真实尾点文件。
+            text = _to_extended_text(raw)
+        else:
+            # 普通拼写按 Win32 名字规范化：b.pxl. 经 Win32 创建/访问命中的是 b.pxl
+            # （无点兄弟），不会与真实的尾点源文件 b.pxl. 撞名（F49-01）。
+            text = _win32_plain_text(raw)
+    else:
+        text = raw
+    try:
+        resolved = _realpath(text)
+    except (FileNotFoundError, NotADirectoryError):
+        resolved = Path(text)
     try:
         info = os.stat(text)
         identity = (info.st_dev, info.st_ino)
