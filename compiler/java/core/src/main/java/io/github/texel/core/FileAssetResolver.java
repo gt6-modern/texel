@@ -161,9 +161,10 @@ public final class FileAssetResolver implements AssetResolver {
                     }
                     if (needsExtended(frame.current)) {
                         // F47-02：要进入的目录本身需要扩展拼写（如 root/junction. 或 root/safe.），
-                        // java.base 无法证明它不是重解析点、也看不到它真正的目录项；在列举之前
-                        // 就拒绝，避免经由它会跟随 junction 的 File.list() 枚举 root 外目录，
-                        // 也避免结果因目标名字是否存在而在 ESCAPE / MISSING 之间摇摆。
+                        // java.base 无法可靠验证这类目录的完整后代链（Files.find 只能看一层
+                        // isOther，之后的 NIO 访问会落到无点兄弟）；在列举之前就拒绝，避免经由
+                        // 会跟随 junction 的 File.list() 枚举 root 外目录，也避免结果因目标名字
+                        // 是否存在而在 ESCAPE / MISSING 之间摇摆。
                         pending = Result.of(Status.ESCAPE);
                         remember(frame, pending, memo);
                         stack.remove(stack.size() - 1);

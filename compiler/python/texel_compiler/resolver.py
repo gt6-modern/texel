@@ -58,22 +58,44 @@ class MemoryResolver(object):
         return MISSING, None
 
 
+def _realpath(path):
+    r"""路径的真实落点：跟随符号链接/junction，保留尾点分量。
+
+    Windows 上不能用 ``Path.resolve()``：Python 3.8/3.9 的 resolve 经 Win32
+    GetFinalPathName，会把分量末尾的点削掉（``\\?\...\safe.\entry.pxl`` -> ``...\safe\entry.pxl``，
+    读到无点兄弟，F48-01）；``os.path.realpath`` 在 3.8–3.14 都保留尾点并展开
+    junction/symlink。
+    """
+    if os.name == "nt" and needs_extended(path):
+        # 只有需要扩展拼写的路径才绕开 Path.resolve：3.8/3.9 的 resolve 经
+        # GetFinalPathName 会削掉尾点（F48-01）。普通路径继续走 resolve，
+        # 保留既有 RuntimeError 处理（环）与测试替身行为。
+        try:
+            return Path(os.path.realpath(str(path)))
+        except RecursionError:
+            raise
+        except (FileNotFoundError, NotADirectoryError):
+            return Path(path)
+    return Path(path).resolve()
+
+
 def _escapes(path, root):
-    """该路径的真实落点是否已经离开 asset root。"""
+    r"""该路径的真实落点是否已经离开 asset root。
+
+    逐段与终点必须用同一套包含性规则（F48-02）：只做 ``relative_to`` 时，
+    NT 普通 root 的 ``resolve()`` 给普通绝对路径，而尾点子项经 ``resolve()``
+    可能保留 ``\\?\`` 前缀，两种锚点直接比较会抛 ValueError 并被误判成逃逸。
+    ``_is_inside`` 先按 ``_plain`` 去掉前缀并做大小写归一，再按路径段边界比较
+    （root-sibling 不会命中，发布态复核 F4）。
+    """
     try:
-        resolved = path.resolve()
-        base = Path(root).resolve()
+        resolved = _realpath(path)
+        base = _realpath(root)
     except RecursionError:
         raise
     except (FileNotFoundError, NotADirectoryError, RuntimeError):
         return False
-    # 不能按字符串前缀判：root-sibling 会以 root 的字符串开头（发布态复核 F4）。
-    try:
-        resolved.relative_to(base)
-        return False
-    except ValueError:
-        return True
-
+    return not _is_inside(resolved, base)
 def _file_type(path, follow_symlinks=True):
     """Read type bits without predicates that can suppress host I/O failures."""
     try:
@@ -118,20 +140,16 @@ class FileSystemResolver(object):
     """
 
     def __init__(self, root):
-        self.root = Path(root)
+        raw = _to_extended_text(str(root)) if os.name == "nt" else str(root)
+        self.root = Path(raw)
         self._container = self.root
         #: logical_path -> 实际读到的宿主文件路径（含 Windows 扩展前缀）。
         #: 输出冲突判定必须按这个身份比较：普通 Path(asset_root) / logical.resolve()
         #: 会把尾点文件名折成无点兄弟（release 复审 F45-02）。
         self._host_paths = {}
         if os.name == "nt":
-            text = str(self.root)
-            if os.path.isabs(text):
-                absolute = os.path.normpath(text)
-            else:
-                absolute = os.path.normpath(os.path.join(os.getcwd(), text))
-            extended = _extended(absolute)
-            if needs_extended(self.root):
+            extended = _extended(raw)
+            if needs_extended(raw):
                 # 需要扩展拼写才能定位的根（尾点/尾空格分量或已经是 \\?\）：只能用
                 # 扩展目录项访问；不存在时也不能退回普通拼写，否则 Win32 会落到
                 # 无点兄弟目录上（F46-04）。
@@ -263,8 +281,10 @@ class FileSystemResolver(object):
     def _fetch_terminal(self, current, folded, capture=None):
         """终点（段已走完）：校验落点在 root 内且是常规文件，再按折叠标志给结果。"""
         try:
-            real_root = self._container.resolve(strict=True)
-            real_target = current.resolve(strict=True)
+            real_root = _realpath(self._container)
+            real_target = _realpath(current)
+            if _file_type(self._container) != 0o040000 or _file_type(real_target) != 0o100000:
+                raise FileNotFoundError(str(current))
         except RecursionError:
             raise
         except (FileNotFoundError, NotADirectoryError, RuntimeError):
@@ -272,8 +292,8 @@ class FileSystemResolver(object):
                 if _file_type(current, follow_symlinks=False) == 0o120000:
                     link = Path(os.readlink(str(current)))
                     resolved = link if link.is_absolute() else (current.parent / link)
-                    root_now = self._container.resolve(strict=False)
-                    if not _is_inside(resolved.resolve(strict=False), root_now):
+                    root_now = _realpath(self._container)
+                    if not _is_inside(_realpath(resolved), root_now):
                         return ESCAPE, None
             except RecursionError:
                 raise
@@ -303,6 +323,20 @@ EXTENDED_PREFIX = chr(92) * 2 + chr(63) + chr(92)
 NT_PREFIX = chr(92) + "??" + chr(92)
 
 
+def _to_extended_text(text):
+    r"""把原生 NT 前缀 ``\??\`` 改写成等价的 Win32 逐字前缀 ``\\?\``。
+
+    ``\??\`` 是 NT 对象管理器里的 ``\??`` 目录，即 Win32 的 ``\\?\``。必须先把
+    字符串改写成 ``\\?\`` 再交给 pathlib / os.path：不同 Python 版本对 ``\??\`` 的
+    处理不一致（3.8/3.9 第二次 ``Path(Path(raw))`` 会把它变成盘符相对路径，3.14 的
+    ``os.path.isabs`` 对它返回 False、``os.listdir`` 直接 WinError 123，F48-01）。
+    两者是同一个对象路径，改写成 ``\\?\`` 不改变文件身份，只让后续 API 行为一致。
+    """
+    if text.startswith(NT_PREFIX):
+        return EXTENDED_PREFIX + text[4:]
+    return text
+
+
 def _extended(path):
     r"""Windows 扩展长度路径：保留尾随点/空格，不做 Win32 名字规范化。
 
@@ -310,11 +344,11 @@ def _extended(path):
     会把末段的尾随点/空格剥掉（``root.`` -> ``root``），root 自身含尾随点时同样会读到
     错误的目录项。
 
-    已经是 ``\\?\`` 或 ``\??\`` 的路径原样返回：两者都是扩展拼写，再拼一次前缀会
-    指向不存在的名字（F47-01）。
+    已经是 ``\\?\`` 或 ``\??\`` 的路径原样返回（后者先改写成 ``\\?\``，
+    两者都是扩展拼写，再拼一次前缀会指向不存在的名字，F47-01）。
     """
-    text = str(path)
-    if text.startswith(EXTENDED_PREFIX) or text.startswith(NT_PREFIX):
+    text = _to_extended_text(str(path))
+    if text.startswith(EXTENDED_PREFIX):
         return text
     drive, _ = os.path.splitdrive(text)
     if os.path.isabs(text) and (drive or text.startswith(chr(92) * 2)):
@@ -340,17 +374,16 @@ def _plain(path):
     它会剥掉末段的尾随点/空格（``C.PXL.`` -> ``C.PXL``），碰巧会把不同目录项
     混成同一个字符串，破坏 root 含尾随点时的包含性比较。
     """
-    text = str(path)
+    text = _to_extended_text(str(path))
     if text.startswith(EXTENDED_PREFIX + "UNC" + chr(92)):
         text = chr(92) * 2 + text[8:]
-    elif text.startswith(NT_PREFIX + "UNC" + chr(92)):
-        text = chr(92) * 2 + text[8:]
-    elif text.startswith(EXTENDED_PREFIX) or text.startswith(NT_PREFIX):
-        # ``\??\`` 是原生 NT 拼写，剥掉前缀后同样不能交给 abspath（会削尾点）。
+    elif text.startswith(EXTENDED_PREFIX):
         text = text[4:]
-    else:
+    elif not os.path.isabs(text):
+        # 只有相对路径才需要拼 cwd；绝对路径一律 normpath，不能交给 abspath：
+        # Win32 的 GetFullPathNameW 会削掉尾随点/空格（F48-02）。
         text = os.path.abspath(text)
-    return os.path.normcase(text)
+    return os.path.normcase(os.path.normpath(text))
 
 def _is_inside(target, root):
     """按路径段关系判断,而不是字符串前缀(§8.4)。"""
@@ -390,11 +423,13 @@ def is_directory(path):
     Win32 去掉尾点而误报“不是目录”（F45-03 的 Python 侧）；按扩展拼写再探测一次。
     宿主 I/O 失败仍按 Path.is_dir 的语义向上抛出，由 CLI 归为 CLI001。
     """
-    root = Path(path)
-    if os.name == "nt" and needs_extended(root):
+    raw = _to_extended_text(str(path)) if os.name == "nt" else str(path)
+    if os.name == "nt" and needs_extended(raw):
         # 尾点根目录只能按扩展拼写判断；普通 is_dir 会削点指向无点兄弟（F46-04）。
-        return os.path.isdir(_extended(str(root)))
-    return root.is_dir()
+        # 原生 NT 前缀先改写成 \\?\ 再构造 Path：3.8/3.9 二次 Path() 与 3.14 的
+        # os.path 会把它变成盘符相对路径或直接报错（F48-01）。
+        return os.path.isdir(_extended(raw))
+    return Path(raw).is_dir()
 
 
 def host_identity(path):
@@ -404,8 +439,8 @@ def host_identity(path):
     保留（与写文件时实际命中的目录项一致）；比较键去掉扩展前缀并做大小写归一，
     因此 `\\?\E:\...\x.pxl.` 与等价的普通拼写不会因前缀不同漏判。
     """
-    text = str(path)
-    resolved = Path(text).resolve()
+    text = _to_extended_text(str(path)) if os.name == "nt" else str(path)
+    resolved = _realpath(text)
     try:
         info = os.stat(text)
         identity = (info.st_dev, info.st_ino)

@@ -231,9 +231,9 @@ public final class CompilerTestMain {
                         .startsWith("windows")) {
                     skipped("尾点目录只在 Windows NTFS 上有意义");
                 }
-                // F46-02 的已知限制：纯 java.base 无法进入尾点目录取得真实路径，也无法区分它
-                // 是不是 junction（见 FileAssetResolver.extendedWithinRoot），因此保守判为 ESCAPE，
-                // 而不是像 C++/Python 那样接受 root/safe./entry.pxl。
+                // F46-02 的已知限制：java.base 无法可靠验证需要 verbatim 拼写的目录及其
+                // 完整后代链（目录枚举只能看一层 isOther，见 FileAssetResolver.extendedWithinRoot），
+                // 因此保守判为 ESCAPE，而不是像 C++/Python 那样接受 root/safe./entry.pxl。
                 java.nio.file.Path root = java.nio.file.Files.createTempDirectory("resolver-dotted-safe");
                 java.io.File dotted = null;
                 try {

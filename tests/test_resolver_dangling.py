@@ -62,15 +62,21 @@ class SourceLoopTest(unittest.TestCase):
         (root / "parts").mkdir(parents=True)
         (root / "parts" / "a.pxl").write_text("{}", encoding="utf-8")
         original = Path.resolve
+        original_realpath = os.path.realpath
 
         def boom(self, strict=False):
             raise RuntimeError("Symlink loop from 'a.pxl'")
 
+        def boom_realpath(path):
+            raise RuntimeError("Symlink loop from 'a.pxl'")
+
         Path.resolve = boom
+        os.path.realpath = boom_realpath
         try:
             status, _ = resolver.FileSystemResolver(root).fetch("parts/a.pxl")
         finally:
             Path.resolve = original
+            os.path.realpath = original_realpath
         self.assertIn(status, (resolver.MISSING, resolver.ESCAPE),
                       "解析异常必须变成受控状态，不能往上抛")
 

@@ -304,6 +304,20 @@ class NtPrefixedRootTest(unittest.TestCase):
         self.assertEqual(VB + str(self.root / "safe.") + chr(92) + "entry.pxl",
                          resolver.host_path("entry.pxl"))
 
+    def test_nt_plain_root_reads_trailing_dot_entries(self):
+        # F48-02：NT 普通 root 下的尾点文件/尾点目录是合法的，不得因逐段
+        # _escapes 与终点 _is_inside 的锚点不一致而被判成 ESCAPE。
+        dotted_file = self.root / "leaf.pxl."
+        _write_dotted(dotted_file, DOC.encode("utf-8"))
+        root = self._nt(self.root)
+        for entry in ("entry.pxl", "leaf.pxl.", "safe./entry.pxl"):
+            completed = self._run(["check", entry, "--asset-root", root], self.base)
+            self.assertEqual(0, completed.returncode,
+                             entry + ": " + completed.stderr.decode("utf-8", "replace"))
+        resolver = FileSystemResolver(root)
+        self.assertEqual("OK", resolver.fetch("leaf.pxl.")[0])
+        self.assertEqual("OK", resolver.fetch("safe./entry.pxl")[0])
+
     def test_nt_prefixed_missing_dotted_root_does_not_fall_back(self):
         dotted = self._nt(self.root) + chr(92) + "onlyplain."
         completed = self._run(["check", "entry.pxl", "--asset-root", dotted], self.base)
