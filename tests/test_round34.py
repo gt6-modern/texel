@@ -1,0 +1,210 @@
+"""Round-34 regressions: dotted source identity, dotted asset root, huge native bindings."""
+
+import contextlib
+import io
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+import uuid
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+COMPILER = REPO / "compiler" / "python"
+if str(COMPILER) not in sys.path:
+    sys.path.insert(0, str(COMPILER))
+
+from texel_compiler import PxlError, cli, pxlcompile  # noqa: E402
+from texel_compiler.resolver import FileSystemResolver, MemoryResolver  # noqa: E402
+
+VB = chr(92) * 2 + chr(63) + chr(92)
+WORK = REPO / "tests" / "_tmp"
+DOC = ('{"format":"PXL","version":1,"encoding":"char","width":1,"height":1,'
+       '"palette":["FFFFFFFF"],"layers":[{"name":"base","blend":"normal",'
+       '"ops":[{"op":"fill","slot":1}]}]}')
+
+
+def _write_dotted(path, payload):
+    if os.name == "nt":
+        with open(VB + str(path), "wb") as stream:
+            stream.write(payload)
+    else:
+        Path(path).write_bytes(payload)
+
+
+def _read_dotted(path):
+    if os.name == "nt":
+        with open(VB + str(path), "rb") as stream:
+            return stream.read()
+    return Path(path).read_bytes()
+
+
+def _remove_tree(base):
+    if os.name != "nt":
+        shutil.rmtree(str(base), ignore_errors=True)
+        return
+    stack = [VB + str(base)]
+    while stack:
+        current = stack.pop()
+        try:
+            names = os.listdir(current)
+        except OSError:
+            continue
+        if not names:
+            try:
+                os.rmdir(current)
+            except OSError:
+                pass
+            continue
+        for name in names:
+            child = current + chr(92) + name
+            is_dir = False
+            try:
+                is_dir = bool(os.stat(child).st_mode & 0o040000)
+            except OSError:
+                continue
+            if is_dir:
+                stack.append(current)
+                stack.append(child)
+                break
+            try:
+                os.unlink(child)
+            except OSError:
+                pass
+        else:
+            try:
+                os.rmdir(current)
+            except OSError:
+                pass
+
+
+class DottedSourceIdentityTest(unittest.TestCase):
+    """F45-02：输出/清单不得覆盖 resolver 实际读到的尾点源文件。"""
+
+    def setUp(self):
+        if os.name != "nt":
+            self.skipTest("尾点文件名只在 Windows NTFS 上有意义")
+        WORK.mkdir(parents=True, exist_ok=True)
+        self.base = WORK / ("r34_dotted_" + uuid.uuid4().hex[:8])
+        self.base.mkdir()
+        self.leaf = self.base / "leaf"
+        self.leaf.mkdir()
+        (self.leaf / "x.pxl").write_bytes(b"{}")
+        self.dotted = self.leaf / "x.pxl."
+        _write_dotted(self.dotted, DOC.encode("utf-8"))
+        self.addCleanup(_remove_tree, self.base)
+
+    def _run(self, args):
+        environment = dict(os.environ)
+        environment["PYTHONPATH"] = str(COMPILER)
+        environment["PYTHONIOENCODING"] = "utf-8"
+        return subprocess.run([sys.executable, "-m", "texel_compiler"] + args,
+                              cwd=str(REPO), env=environment,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def test_conflicting_source_uses_actual_read_identity(self):
+        resolver = FileSystemResolver(self.leaf)
+        compiled = pxlcompile.compile_target("x.pxl.", resolver, {})
+        self.assertEqual(VB + str(self.dotted),
+                         [item.host_path for item in compiled.dependencies][0])
+        self.assertEqual("x.pxl.",
+                         pxlcompile.conflicting_source(VB + str(self.dotted), self.leaf,
+                                                       compiled.dependencies))
+        self.assertIsNone(pxlcompile.conflicting_source(str(self.leaf / "x.pxl"),
+                                                        self.leaf, compiled.dependencies))
+        # 普通拼写按 Win32 语义指向无点兄弟 x.pxl（不是源文件）；C++ CLI 同样放行。
+        self.assertIsNone(pxlcompile.conflicting_source(str(self.dotted), self.leaf,
+                                                        compiled.dependencies))
+
+    def test_compile_output_to_dotted_source_is_cli002(self):
+        before = _read_dotted(self.dotted)
+        completed = self._run(["compile", "x.pxl.", "--asset-root", str(self.leaf),
+                              "-o", VB + str(self.dotted)])
+        self.assertEqual(2, completed.returncode, completed.stderr)
+        self.assertIn(b"CLI002", completed.stderr)
+        self.assertEqual(before, _read_dotted(self.dotted), "源文件不得被改写")
+
+    def test_check_deps_to_dotted_source_is_cli002(self):
+        before = _read_dotted(self.dotted)
+        completed = self._run(["check", "x.pxl.", "--asset-root", str(self.leaf),
+                              "--deps", VB + str(self.dotted)])
+        self.assertEqual(2, completed.returncode, completed.stderr)
+        self.assertIn(b"CLI002", completed.stderr)
+        self.assertEqual(before, _read_dotted(self.dotted), "源文件不得被改写")
+
+    def test_plain_spelling_never_touches_the_dotted_source(self):
+        before = _read_dotted(self.dotted)
+        completed = self._run(["compile", "x.pxl.", "--asset-root", str(self.leaf),
+                              "-o", str(self.dotted)])
+        self.assertEqual(before, _read_dotted(self.dotted), "带点源文件必须保持原样")
+        self.assertNotIn(b"Traceback", completed.stderr)
+
+    def test_legacy_batch_output_to_dotted_input_is_cli002(self):
+        before = _read_dotted(self.dotted)
+        completed = self._run(["-o", str(self.dotted), str(self.dotted)])
+        self.assertEqual(2, completed.returncode, completed.stderr)
+        self.assertIn(b"CLI002", completed.stderr)
+        self.assertEqual(before, _read_dotted(self.dotted), "源文件不得被改写")
+
+
+class DottedAssetRootTest(unittest.TestCase):
+    """F45-03 Python 侧：只有 roots. 存在时，普通/相对拼写都必须认这个目录。"""
+
+    def setUp(self):
+        if os.name != "nt":
+            self.skipTest("尾点目录只在 Windows NTFS 上有意义")
+        WORK.mkdir(parents=True, exist_ok=True)
+        self.base = WORK / ("r34_root_" + uuid.uuid4().hex[:8])
+        self.base.mkdir()
+        self.root = self.base / "roots."
+        os.makedirs(VB + str(self.root))
+        _write_dotted(self.root / "a.pxl", DOC.encode("utf-8"))
+        self.addCleanup(_remove_tree, self.base)
+
+    def _run(self, args, cwd):
+        environment = dict(os.environ)
+        environment["PYTHONPATH"] = str(COMPILER)
+        environment["PYTHONIOENCODING"] = "utf-8"
+        return subprocess.run([sys.executable, "-m", "texel_compiler"] + args,
+                              cwd=str(cwd), env=environment,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def test_absolute_plain_dotted_root_compiles(self):
+        completed = self._run(["check", "a.pxl", "--asset-root", str(self.root)], REPO)
+        self.assertEqual(0, completed.returncode, completed.stderr)
+
+    def test_relative_plain_dotted_root_compiles(self):
+        completed = self._run(["check", "a.pxl", "--asset-root", "roots."], self.base)
+        self.assertEqual(0, completed.returncode, completed.stderr)
+
+
+class HugeNativeBindingTest(unittest.TestCase):
+    """B-01：原生 int 绑定超过 4300 位时不得泄漏 ValueError。"""
+
+    def _doc(self, used):
+        slot = '"$n"' if used else "1"
+        return ('{"format":"PXL","version":1,"encoding":"char","width":1,"height":1,'
+                '"palette":["FFFFFFFF"],"params":{"n":{"type":"integer"}},'
+                '"layers":[{"name":"base","blend":"normal",'
+                '"ops":[{"op":"fill","slot":' + slot + '}]}]}')
+
+    def test_used_huge_native_matches_string_binding(self):
+        resolver = MemoryResolver({"entry.pxl": self._doc(True).encode("utf-8")})
+        native = 10 ** 4300
+        text = "1" + "0" * 4300
+        with self.assertRaises(PxlError) as from_native:
+            pxlcompile.compile_target("entry.pxl", resolver, {"n": native})
+        with self.assertRaises(PxlError) as from_text:
+            pxlcompile.compile_target("entry.pxl", resolver, {"n": text})
+        self.assertEqual("PXL002", from_native.exception.code)
+        self.assertEqual(from_text.exception.message, from_native.exception.message)
+
+    def test_unused_huge_native_binding_still_compiles(self):
+        resolver = MemoryResolver({"entry.pxl": self._doc(False).encode("utf-8")})
+        compiled = pxlcompile.compile_target("entry.pxl", resolver, {"n": 10 ** 4300})
+        self.assertEqual(bytes.fromhex("FFFFFFFF"), compiled.rgba)
+
+
+if __name__ == "__main__":
+    unittest.main()

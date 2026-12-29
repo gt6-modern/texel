@@ -24,6 +24,15 @@ import conformance as corpus  # noqa: E402  (same runner, same corpus walk; not 
 
 PREFIX = re.compile(rb"^texel-compiler(?:-cpp)?: ", re.MULTILINE)
 
+#: A comparable language result: success (0), usage (2) or PXL semantic failure (3).
+#: Exit 4 is host I/O (CLI001/CLI003); negative exits are crashes. Two identical
+#: infrastructure failures must never count as agreement (F45-04).
+ALLOWED_EXITS = (0, 2, 3)
+
+
+def infrastructure_label(left, right):
+    return " (infrastructure failure exit " + str(left) + "/" + str(right) + ")"
+
 
 def command_of(spec):
     return [spec]
@@ -134,12 +143,16 @@ def main():
             java_command = ["cmd", "/c", args.java] if args.java_wrapper else [args.java]
             theirs = run(java_command, ["check", document, "--deps", "-"] + common, work)
             compared += 1
-            if (ours[0] != theirs[0] or normalize(ours[1]) != normalize(theirs[1])
+            if ours[0] not in ALLOWED_EXITS or theirs[0] not in ALLOWED_EXITS:
+                mismatches.append((label + infrastructure_label(ours[0], theirs[0]),
+                                   ours, theirs))
+            elif (ours[0] != theirs[0] or normalize(ours[1]) != normalize(theirs[1])
                     or normalize(ours[2]) != normalize(theirs[2])):
                 mismatches.append((label, ours, theirs))
 
             if args.pixels:
                 observed = []
+                exit_codes = []
                 for tag, command in (("cpp", command_of(args.cpp)), ("java", java_command)):
                     out_png = work_root / (corpus.worker_stem(suite, case_dir, target) + "-" + tag + ".png")
                     if out_png.exists():
@@ -147,6 +160,7 @@ def main():
                     argv = ["compile", document, "--asset-root", str(work), "-o", str(out_png),
                             "--deps", "-"]
                     code, out, err = run(command, argv + corpus.bind_args(values), work)
+                    exit_codes.append(code)
                     if code != 0:
                         # 失败也要可比：比**归一化后的完整 stderr**，不能截断——两个程序名
                         # 前缀长度不同，任何定长截断都会在相同诊断上切出不同的尾巴。
@@ -164,6 +178,11 @@ def main():
                 left, right = observed
                 if left is None or right is None:
                     continue  # A decode failure is already reported separately.
+                if exit_codes[0] not in ALLOWED_EXITS or exit_codes[1] not in ALLOWED_EXITS:
+                    compile_mismatches.append((
+                        label + infrastructure_label(exit_codes[0], exit_codes[1]),
+                        left, right))
+                    continue
                 left_error, right_error = left[0] == "exit", right[0] == "exit"
                 if left_error or right_error:
                     if left_error and right_error:

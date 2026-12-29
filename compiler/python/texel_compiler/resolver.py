@@ -120,6 +120,11 @@ class FileSystemResolver(object):
     def __init__(self, root):
         self.root = Path(root)
         self._container = self.root
+        #: logical_path -> 实际读到的宿主文件路径（含 Windows 扩展前缀）。
+        #: 输出冲突判定必须按这个身份比较：普通 Path(asset_root) / logical.resolve()
+        #: 会把尾点文件名折成无点兄弟（release 复审 F45-02）。
+        self._host_paths = {}
+        self._last_host_path = None
         if os.name == "nt":
             text = str(self.root)
             if os.path.isabs(text):
@@ -134,7 +139,15 @@ class FileSystemResolver(object):
         segments = [part for part in logical_path.split("/") if part]
         if not segments:
             return ESCAPE, None
-        return self._fetch_from(self._container, segments, 0, False, {})
+        self._last_host_path = None
+        result = self._fetch_from(self._container, segments, 0, False, {})
+        if result[0] == OK and self._last_host_path is not None:
+            self._host_paths[logical_path] = self._last_host_path
+        return result
+
+    def host_path(self, logical_path):
+        """该逻辑路径成功读取时实际打开的宿主文件路径；未读到时返回 None。"""
+        return self._host_paths.get(logical_path)
 
     @staticmethod
     def _directory_identity(path):
@@ -268,10 +281,12 @@ class FileSystemResolver(object):
         if folded:
             return CASE_MISMATCH, None
         try:
+            self._last_host_path = str(real_target)
             return OK, real_target.read_bytes()
         except RecursionError:
             raise
         except (FileNotFoundError, NotADirectoryError, RuntimeError):
+            self._last_host_path = None
             return MISSING, None
 
 #: Windows 扩展路径前缀：两个反斜杠 + 问号 + 反斜杠。
@@ -331,6 +346,38 @@ def _is_inside(target, root):
     # 合法文件被误判成越界（发布态复核 P2）。
     prefix = root_text if root_text.endswith(os.sep) else root_text + os.sep
     return target_text.startswith(prefix)
+
+
+def is_directory(path):
+    r"""该路径是否是已存在的目录；Windows 上还接受需要扩展拼写的尾点目录名。
+
+    CLI 的 ``--asset-root roots.`` 在只有 ``roots.`` 存在时，普通 ``Path.is_dir()`` 会被
+    Win32 去掉尾点而误报“不是目录”（F45-03 的 Python 侧）；按扩展拼写再探测一次。
+    宿主 I/O 失败仍按 Path.is_dir 的语义向上抛出，由 CLI 归为 CLI001。
+    """
+    root = Path(path)
+    if root.is_dir():
+        return True
+    if os.name == "nt":
+        return os.path.isdir(_extended(str(root)))
+    return False
+
+
+def host_identity(path):
+    r"""输出/源文件别名判定用的宿主身份：(规范比较键, (dev, ino) 或 None)。
+
+    按**调用方给的拼写**解析：普通拼写里分量末尾的点会被 Win32 规范化掉，扩展拼写
+    保留（与写文件时实际命中的目录项一致）；比较键去掉扩展前缀并做大小写归一，
+    因此 `\\?\E:\...\x.pxl.` 与等价的普通拼写不会因前缀不同漏判。
+    """
+    text = str(path)
+    resolved = Path(text).resolve()
+    try:
+        info = os.stat(text)
+        identity = (info.st_dev, info.st_ino)
+    except (OSError, ValueError):
+        identity = None
+    return _plain(resolved), identity
 
 
 def build_memory_resolver(root_directory, spelling=None):

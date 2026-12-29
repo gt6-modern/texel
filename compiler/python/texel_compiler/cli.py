@@ -17,7 +17,7 @@ from pathlib import Path
 
 from . import capabilities, pngenc, pxlcompile
 from .errors import PxlError
-from .resolver import FileSystemResolver
+from .resolver import FileSystemResolver, is_directory
 
 EXIT_OK = 0
 EXIT_BATCH_FAILED = 1
@@ -254,7 +254,7 @@ def _run_target(args):
     # 「有效 root 下入口不存在」会给出同一个码（复核第二节；后者必须保持 PXL009）。
     root_path = Path(root)
     try:
-        if not root_path.is_dir():
+        if not is_directory(root_path):
             _note("CLI001: I/O 失败: asset root 不是目录: " + str(root))
             return EXIT_IO
         resolver = FileSystemResolver(root_path)

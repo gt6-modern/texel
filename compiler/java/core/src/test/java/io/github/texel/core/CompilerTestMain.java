@@ -625,6 +625,70 @@ public final class CompilerTestMain {
                         "同一目录经多个别名重复到达时必须按目录身份记忆，不能指数级重复搜索");
             }
         });
+        run("v1.resolver-dotted-directory-junction-escape", new Body() {
+            public void run() throws Exception {
+                if (!System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT)
+                        .startsWith("windows")) {
+                    skipped("尾点目录与 junction 组合只在 Windows NTFS 上有意义");
+                }
+                // F45-01：root/literal./link 是 root 内尾点目录里的 junction，指向 root 外的 stub。
+                // NIO 看不见 literal.，若包含性检查退回到普通祖先 root，就会把根外文件读成成功。
+                java.nio.file.Path base = java.nio.file.Files.createTempDirectory("resolver-dotted-junction");
+                java.nio.file.Path root = base.resolve("root");
+                java.nio.file.Path stub = base.resolve("stub");
+                java.nio.file.Files.createDirectory(root);
+                java.nio.file.Files.createDirectory(stub);
+                java.nio.file.Files.write(stub.resolve("entry.pxl"), "x".getBytes(UTF8));
+                java.nio.file.Path plain = root.resolve("plain");
+                java.nio.file.Files.createDirectory(plain);
+                java.io.File dotted = null;
+                try {
+                    ProcessBuilder builder = new ProcessBuilder("cmd", "/c", "mklink", "/J",
+                            plain.toString() + "\\link", stub.toString());
+                    builder.redirectErrorStream(true);
+                    Process process = builder.start();
+                    java.io.InputStream stream = process.getInputStream();
+                    while (stream.read() >= 0) {
+                        // drain so the child can exit
+                    }
+                    if (process.waitFor() != 0) {
+                        skipped("该宿主无法创建 junction");
+                    }
+                    java.io.File verbatimPlain = new java.io.File("\\\\?\\" + plain.toString());
+                    dotted = new java.io.File("\\\\?\\" + root.toString() + "\\literal.");
+                    if (!verbatimPlain.renameTo(dotted)) {
+                        skipped("该宿主无法把 junction 目录改名为尾点目录");
+                    }
+                    String[] entries = dotted.list();
+                    if (entries == null || !java.util.Arrays.asList(entries).contains("link")) {
+                        skipped("该宿主无法保留尾点目录中的 junction 项");
+                    }
+                    FileAssetResolver resolver = FileAssetResolver.rootedAt(root);
+                    equal(AssetResolver.Status.ESCAPE,
+                            resolver.resolve("literal./link/entry.pxl").status(),
+                            "尾点目录下的 junction 指向 root 外必须判逃逸");
+                    equal(AssetResolver.Status.MISSING,
+                            resolver.resolve("plain/link/entry.pxl").status(),
+                            "改名之后原普通目录不再存在");
+                } finally {
+                    if (dotted != null) {
+                        deleteVerbatimTree(dotted);
+                    }
+                    deleteQuietly(base);
+                }
+            }
+        });
+    }
+
+    /** 递归删除扩展拼写（\\?\）路径下的目录项：NIO 看不见尾点目录，只能走 java.io.File。 */
+    private static void deleteVerbatimTree(java.io.File target) {
+        java.io.File[] children = target.listFiles();
+        if (children != null) {
+            for (java.io.File child : children) {
+                deleteVerbatimTree(child);
+            }
+        }
+        target.delete();
     }
 
     // ------------------------------------------------------------ 缓存不得绕过深度校验（§10.4）
@@ -2032,7 +2096,7 @@ public final class CompilerTestMain {
      * exit 0；CI 里 grep "COMPILER_UNITS=68" 会把「66 跑 + 2 跳过」和「68 全跑」混为一谈。
      * 断言 executed + SKIPPED == 总数，并限定跳过名单，才让这个数字可信。
      */
-    private static final int EXPECTED_TOTAL = 85;
+    private static final int EXPECTED_TOTAL = 86;
 
     private static final java.util.Set<String> ALLOWED_SKIPS =
             new java.util.HashSet<String>(java.util.Arrays.asList(
@@ -2040,6 +2104,7 @@ public final class CompilerTestMain {
                     "v1.resolver-rejects-symlink-escape",
                     "v1.resolver-case-alias-chain",
                     "v1.resolver-case-sibling-fallback",
+                    "v1.resolver-dotted-directory-junction-escape",
                     "v1.resolver-windows-trailing-dot"));
 
     private static void run(String name, Body body) {

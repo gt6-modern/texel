@@ -424,7 +424,9 @@ def identity_key(bound):
         elif value is False:
             text = "false"
         elif isinstance(value, int):
-            text = str(value)
+            # API 绑定可以是任意原生 int：str() 受解释器 4300 位限制，超限时抛
+            # ValueError 而不是给出一份规范表示。分段转十进制没有这个上限。
+            text = numlit.int_text(value)
         else:
             text = str(value)
         parts.append(name + "=" + text)
@@ -509,7 +511,7 @@ def substitute(root, params, bound, sprites, assets, forwarded=None):
 def _reify_numbers(node):
     """替换出来的整数必须变回 JsonNumber,好让后面的阶段仍按"字面量"判定。"""
     if isinstance(node, int) and not isinstance(node, bool):
-        return JsonNumber(str(node))
+        return JsonNumber(numlit.int_text(node))
     if isinstance(node, dict):
         return dict((key, _reify_numbers(value)) for key, value in node.items())
     if isinstance(node, list):

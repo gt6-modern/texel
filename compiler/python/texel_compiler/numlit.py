@@ -27,6 +27,34 @@ HUGE = _Huge()
 _MAX_SIGNIFICANT = 40
 
 
+def int_text(value):
+    """Return the decimal spelling of an int without relying on the host's
+    ``sys.set_int_max_str_digits`` limit (Python 3.11+ default 4300).
+
+    Bindings supplied through the API may be arbitrary native ints.  Converting
+    them with ``str(value)`` raises ValueError past the limit, which used to
+    escape as an unguarded traceback even for an unused parameter.
+    """
+    if value == 0:
+        return "0"
+    negative = value < 0
+    if negative:
+        value = -value
+    chunks = []
+    while value:
+        value, remainder = divmod(value, 10 ** 18)
+        chunks.append(remainder)
+    parts = []
+    for index in range(len(chunks) - 1, -1, -1):
+        remainder = chunks[index]
+        if index == len(chunks) - 1:
+            parts.append(str(remainder))
+        else:
+            parts.append("%018d" % remainder)
+    text = "".join(parts)
+    return "-" + text if negative else text
+
+
 def _exponent_value(text):
     """解析指数部分的十进制整数值;超过 18 位有效数字时按其符号返回哨兵(±10^18)。
 

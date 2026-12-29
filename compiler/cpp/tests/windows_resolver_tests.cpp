@@ -86,6 +86,13 @@ bool make_hardlink(const fs::path& target, const fs::path& link) {
   return CreateHardLinkW(wide(link).c_str(), wide(target).c_str(), nullptr) != 0;
 }
 
+// 扩展长度拼写：尾点目录项只能用 \\?\ 路径创建、写入与删除。
+fs::path verbatim_path(const fs::path& path) {
+  const fs::path::string_type& native = path.native();
+  if (native.size() >= 4 && native.compare(0, 4, LR"(\\?\)") == 0) return path;
+  return fs::path(LR"(\\?\)" + native);
+}
+
 }  // namespace
 
 int main() {
@@ -204,6 +211,42 @@ int main() {
       check(removed, "windows: remove dangling internal junction target");
       check(resolver.resolve("internal/missing.pxl", "").status == texel::ResolveStatus::kMissing,
             "windows: dangling internal junction is missing");
+    }
+  }
+
+  // 尾点 asset root（F45-03）：roots 与 roots. 是两个不同的真实目录；普通拼写、verbatim
+  // 拼写与相对路径都必须落到 roots.，不能静默读到无点兄弟。
+  {
+    fs::create_directories(sandbox / "roots");
+    write_file(sandbox / "roots" / "entry.pxl", "plain-root");
+    const fs::path dotted_root = sandbox / "roots.";
+    std::error_code dotted_error;
+    fs::create_directories(verbatim_path(dotted_root), dotted_error);
+    check(!dotted_error, "windows: create trailing-dot roots directory fixture");
+    if (!dotted_error) {
+      {
+        std::ofstream out(verbatim_path(dotted_root / "entry.pxl"), std::ios::binary);
+        out << "dotted-root";
+      }
+      const texel::FileResolver plain_abs = texel::FileResolver::rooted_at(dotted_root);
+      check(plain_abs.resolve("entry.pxl", "").bytes == "dotted-root",
+            "windows: plain absolute trailing-dot root keeps its identity");
+      const texel::FileResolver verbatim_abs =
+          texel::FileResolver::rooted_at(verbatim_path(dotted_root));
+      check(verbatim_abs.resolve("entry.pxl", "").bytes == "dotted-root",
+            "windows: verbatim trailing-dot root keeps its identity");
+      const fs::path previous = fs::current_path();
+      fs::current_path(sandbox);
+      bool relative_ok = false;
+      try {
+        const texel::FileResolver relative = texel::FileResolver::rooted_at(fs::path("roots."));
+        relative_ok = relative.resolve("entry.pxl", "").bytes == "dotted-root";
+      } catch (const std::exception&) {
+        relative_ok = false;
+      }
+      fs::current_path(previous);
+      check(relative_ok, "windows: relative trailing-dot root keeps its identity");
+      fs::remove_all(verbatim_path(dotted_root), ignored);
     }
   }
 

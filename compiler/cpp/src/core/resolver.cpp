@@ -89,6 +89,27 @@ fs::path extended_path(const fs::path& path) {
 #endif
 }
 
+#ifdef _WIN32
+// 该路径的任一分量是否需要扩展（verbatim）拼写才能准确保留：分量以点/空格结尾
+// （Win32 普通路径会削掉它们），或已经是扩展前缀路径。
+bool path_needs_extended(const fs::path& path) {
+  const fs::path::string_type& native = path.native();
+  if (native.size() >= 4
+      && (native.compare(0, 4, LR"(\\?\)") == 0
+          || native.compare(0, 4, LR"(\??\)") == 0)) {
+    return true;
+  }
+  for (const auto& part : path) {
+    const fs::path::string_type& text = part.native();
+    if (text.empty()) continue;
+    if (text == L"." || text == L"..") continue;
+    const wchar_t last = text.back();
+    if (last == L'.' || last == L' ') return true;
+  }
+  return false;
+}
+#endif
+
 // 扩展路径的普通拼写：去掉 \\?\（UNC 换成 \\）前缀，但不碰任何分量。用于组件比较与
 // 诊断输出——两种拼写指向同一个目录，而 verbatim 拼写里多出来的前缀分量会打乱按下标
 // 推进的包含判定。
@@ -1070,6 +1091,41 @@ FileResolver FileResolver::rooted_at(const std::string& root, ReadSources* sourc
 
 FileResolver FileResolver::rooted_at(const std::filesystem::path& root, ReadSources* sources) {
   std::error_code failure;
+#ifdef _WIN32
+  // Windows 上普通 Win32 路径会把分量末尾的点/空格削掉：`roots.` 会被当成 `roots`，
+  // 于是带尾点的根目录解析到另一个目录（release 复审 F45-03）。凡是需要扩展拼写的根，
+  // 绝对化只能用**词法**拼接（fs::absolute / fs::canonical 会走 GetFullPathNameW 剥点）。
+  const bool extended_root = path_needs_extended(root);
+  fs::path absolute;
+  if (root.is_absolute()) {
+    absolute = extended_root ? root.lexically_normal() : root;
+  } else if (extended_root) {
+    std::error_code cwd_failure;
+    const fs::path cwd = fs::current_path(cwd_failure);
+    if (cwd_failure) {
+      throw_io("asset root 路径不可解析: " + diagnostic_text(root));
+    }
+    absolute = (cwd / root).lexically_normal();
+  } else {
+    absolute = fs::absolute(root, failure);
+    if (failure) {
+      throw_io("asset root 路径不可解析: " + diagnostic_text(root));
+    }
+  }
+  const fs::path probe = extended_root ? extended_path(absolute) : absolute;
+  if (!fs::is_directory(probe, failure) || failure) {
+    throw_io("asset root 不是目录: " + diagnostic_text(absolute));
+  }
+  fs::path real = fs::canonical(probe, failure);
+  if (failure) {
+    throw_io("asset root 真实路径不可解析: " + diagnostic_text(absolute));
+  }
+  // 根目录按原生路径保存：不经过 UTF-8 往返（Windows 上名字可能含未配对代理项，
+  // 转成 UTF-8 会变成 U+FFFD 指向另一个目录）。
+  // Windows 上存扩展长度拼写：fs::canonical 会剥掉 \\?\ 前缀，之后 root_ / part
+  // 走普通 Win32 规范化，把分量末尾的点/空格吃掉（x.png. 打开成 x.png）。
+  return FileResolver(extended_path(real), sources);
+#else
   // 已经是绝对路径的 verbatim 根不能再交给 fs::absolute：Windows 上它走
   // GetFullPathNameW，会把扩展路径分量末尾的点/空格规范化掉，指向另一个目录。
   fs::path absolute = root.is_absolute() ? root : fs::absolute(root, failure);
@@ -1088,6 +1144,7 @@ FileResolver FileResolver::rooted_at(const std::filesystem::path& root, ReadSour
   // Windows 上存扩展长度拼写：fs::canonical 会剥掉 \?\ 前缀，之后 root_ / part
   // 走普通 Win32 规范化，把分量末尾的点/空格吃掉（x.png. 打开成 x.png）。
   return FileResolver(extended_path(real), sources);
+#endif
 }
 
 ResolveResult FileResolver::resolve(const std::string& logical_path,

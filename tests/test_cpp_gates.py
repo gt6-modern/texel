@@ -1706,6 +1706,50 @@ class DifferentialOnlyFilterTest(unittest.TestCase):
         self.assertIn("PIXEL MISMATCH v1/diff-stderr", out.getvalue())
         self.assertTrue(any("compile" in args for args in calls), calls)
 
+    def _single_case(self, name):
+        (self.tmp / "cases").mkdir(parents=True, exist_ok=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True, exist_ok=True)
+        case = self.tmp / "v1" / "cases" / name
+        case.mkdir(parents=True)
+        (case / "entry.pxl").write_text("{}", encoding="utf-8")
+        self.corpus.CONF = self.tmp
+
+    def test_check_shared_infrastructure_failure_is_rejected(self):
+        # F45-04: two identical exit 4 host I/O failures must not count as agreement.
+        self._single_case("diff-infra")
+        failure = (4, b"", b"CLI003: host io failed\n")
+        self.differential.run = lambda command, args, cwd: failure
+        argv = sys.argv
+        out = io.StringIO()
+        try:
+            sys.argv = ["differential.py", "--cpp", "fake-cpp", "--java", "fake-java",
+                        "--only", "diff-infra"]
+            with contextlib.redirect_stdout(out):
+                code = self.differential.main()
+        finally:
+            sys.argv = argv
+        self.assertEqual(1, code, out.getvalue())
+        self.assertIn("MISMATCH v1/diff-infra (infrastructure failure exit 4/4)", out.getvalue())
+        self.assertIn("compared 1, mismatches 1", out.getvalue())
+
+    def test_pixels_shared_crash_is_rejected(self):
+        # F45-04: both CLIs exiting by signal is a crash, not a comparable compile error.
+        self._single_case("diff-crash")
+        crashed = (-11, b"", b"")
+        self.differential.run = lambda command, args, cwd: crashed
+        argv = sys.argv
+        out = io.StringIO()
+        try:
+            sys.argv = ["differential.py", "--cpp", "fake-cpp", "--java", "fake-java",
+                        "--pixels", "--only", "diff-crash", "--work-dir", str(self.tmp / "work")]
+            with contextlib.redirect_stdout(out):
+                code = self.differential.main()
+        finally:
+            sys.argv = argv
+        self.assertEqual(1, code, out.getvalue())
+        self.assertIn("COMPILE MISMATCH v1/diff-crash (infrastructure failure exit -11/-11)",
+                      out.getvalue())
+
 class DefaultBinaryPathTest(unittest.TestCase):
     def setUp(self):
         self.conformance = load("conformance")

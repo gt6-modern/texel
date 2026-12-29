@@ -27,7 +27,7 @@ from . import jsonx, logicalpath, numlit, params as paramlib, pngdec
 from .doc import MAX_DOCUMENT_BYTES, Builder, ResolvedAsset
 from .errors import PxlError
 from .jsonx import JsonNumber
-from .resolver import CASE_MISMATCH, MISSING, OK
+from .resolver import CASE_MISMATCH, MISSING, OK, host_identity
 from .raster import clip_area
 
 SUPPORTED_VERSIONS = (1,)
@@ -50,13 +50,15 @@ def chain_text(steps):
 class Dependency(object):
     """§9.4 清单的一行。"""
 
-    __slots__ = ("role", "kind", "logical_path", "sha256")
+    __slots__ = ("role", "kind", "logical_path", "sha256", "host_path")
 
-    def __init__(self, role, kind, logical_path, sha256):
+    def __init__(self, role, kind, logical_path, sha256, host_path=None):
         self.role = role
         self.kind = kind
         self.logical_path = logical_path
         self.sha256 = sha256
+        #: 实际读到的宿主文件路径（解析器提供时）；只用于输出冲突判定，不进清单。
+        self.host_path = host_path
 
     def to_tsv(self):
         return "\t".join([self.role, self.kind, self.logical_path, self.sha256])
@@ -534,7 +536,9 @@ class Session(object):
         for path in sorted(self.files):
             role = "entry" if path == entry_path else "dependency"
             digest = hashlib.sha256(self.files[path]).hexdigest()
-            items.append(Dependency(role, self.kinds[path], path, digest))
+            lookup = getattr(self.resolver, "host_path", None)
+            host = lookup(path) if lookup is not None else None
+            items.append(Dependency(role, self.kinds[path], path, digest, host))
         entry = [item for item in items if item.role == "entry"]
         rest = [item for item in items if item.role != "entry"]
         return entry + rest
@@ -611,25 +615,44 @@ def conflicting_source(candidate, asset_root, dependencies):
     依赖清单就是"这次读了哪些文件"的权威答案:入口与全部依赖都在里面。只挡入口是不够的
     ——把输出指向被引用的素材,那份素材会被静默改写成 PNG,而编译还报成功。
 
-    比较按**真实路径**(Path.resolve):符号链接与宿主的大小写都归一。
+    比较按**宿主身份**(resolver.host_identity):按调用方给的拼写解析并把大小写归一，
+    同时看 (dev, ino)。依赖的实际宿主路径由 resolver 在读到时记录（host_path），
+    因此 Windows 上尾点文件名与无点兄弟不会被混为一谈（F45-02）。
 
     :return: 命中的逻辑路径;不冲突返回 None
     """
     if candidate is None or asset_root is None or dependencies is None:
         return None
     try:
-        target = Path(candidate).resolve()
+        target_key, target_id = host_identity(candidate)
     except (OSError, RuntimeError, ValueError):
         # ValueError = 宿主不接受这个路径（Windows 的 NUL、超长路径等）：不是"不冲突"，
         # 而是"这条路径根本用不了"。返回 None 让写入阶段把它报成受控的 I/O 失败，
         # 而不是在这里抛 traceback（审查 P2）。
         return None
+    try:
+        target = Path(candidate).resolve()
+    except (OSError, RuntimeError, ValueError):
+        target = None
     for item in dependencies:
         try:
-            source = (Path(asset_root) / item.logical_path).resolve()
+            host = getattr(item, "host_path", None)
+            if host is not None:
+                # 以编译时真正打开的宿主文件为准：普通 Path(asset_root)/logical.resolve()
+                # 会把尾随点折掉（Windows 上 x.pxl. 与 x.pxl 是不同文件），
+                # 于是输出指向带点的源文件时判定漏过并把源文件改写成 PNG（F45-02）。
+                source_key, source_id = host_identity(host)
+                if target_key == source_key:
+                    return item.logical_path
+                if (target_id is not None and source_id is not None
+                        and target_id == source_id):
+                    return item.logical_path
+                continue
+            else:
+                source = (Path(asset_root) / item.logical_path).resolve()
         except (OSError, RuntimeError, ValueError):
             continue
-        if target == source:
+        if target is not None and target == source:
             return item.logical_path
         # 路径相等只抓「同一个目录项」。硬链接是另一个目录项指向同一 inode，路径绝不相等，
         # 但写入会截断同一份内容——按文件身份再比一次（发布态复核 F-R6-05；Java 侧已有）。

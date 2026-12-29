@@ -521,14 +521,48 @@ public final class FileAssetResolver implements AssetResolver {
         return new File(extendedText(abs.toString()));
     }
 
+    /** 该路径分量是否以点/空格结尾（Win32 普通拼写会把它削掉）。 */
+    private static boolean extendedSegmentName(String part) {
+        return !part.isEmpty() && (part.endsWith(".") || part.endsWith(" "));
+    }
+
     /**
-     * 扩展路径的包含性检查：先在词法上确认在 root 之下，再把最近的普通前缀目录解析成
-     * 真实路径比对（普通前缀上的 symlink/junction 逃逸仍会被抓住）。
+     * 扩展路径的包含性检查。
+     *
+     * <p>需要扩展拼写的路径无法用 NIO 取得真实路径（NIO 会剥掉 {@code \\?\} 前缀，
+     * 短路径直接交给 Win32 时又会把分量末尾的点/空格削掉）。因此：
+     * <ul>
+     *   <li>先按词法确认在 root 之下；</li>
+     *   <li>root 以下的**非末分量**若自身以点/空格结尾，NIO 无法解析那个目录，
+     *       其下是否存在指向 root 外的 junction 无从证明——一律拒绝（F45-01）；</li>
+     *   <li>root 本身是普通路径时，末段（文件）可能带尾点，但其父目录是普通路径，
+     *       用父目录的 toRealPath() 证明目录链在 root 内；</li>
+     *   <li>root 本身带尾点/是 verbatim 时，NIO 也解析不了 root，退回对最近普通祖先
+     *       的真实路径比较（与既有行为一致）。</li>
+     * </ul>
      */
     private boolean extendedWithinRoot(Path path) {
         Path abs = path.toAbsolutePath();
         if (!abs.startsWith(root)) {
             return false;
+        }
+        Path relative = root.relativize(abs);
+        int count = relative.getNameCount();
+        for (int index = 0; index < count - 1; index++) {
+            if (extendedSegmentName(relative.getName(index).toString())) {
+                return false;
+            }
+        }
+        if (!needsExtended(root)) {
+            Path parent = abs.getParent();
+            if (parent == null) {
+                return false;
+            }
+            try {
+                return parent.toRealPath().startsWith(root.toRealPath());
+            } catch (IOException failure) {
+                return false;
+            }
         }
         Path probe = abs;
         while (probe != null && needsExtended(probe)) {

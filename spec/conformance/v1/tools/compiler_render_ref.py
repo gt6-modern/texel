@@ -176,7 +176,7 @@ def _render_version_1(data, document):
     复用边界(规范 §13.4):光栅仍只经 base oracle —— 图层混合直接调 base._blend_layer,
     本文件在 base raster semantics 上增加 current component semantics:
     参数白名单替换、逻辑路径、依赖遍历(含循环)、asset stamp 的位图写入。
-    未覆盖的 op 显式抛 NotImplementedError,绝不返回"近似结果"。
+    八条 op 的绘制委托给 base._apply_op; asset stamp 先经 PXL 子文档绘制再叠到位图。
     """
     resolver = _CURRENT["resolver"]
     if resolver is None:
@@ -1047,14 +1047,6 @@ def _validate_asset_paths(document, logical):
             _resolve_path(logical, decl["path"])
 
 
-def _slot_color(palette, slot):
-    if slot == 0:
-        return (0, 0, 0, 0)
-    if slot < 1 or slot > len(palette):
-        _fail("PXL005", "slot = %d 越过 palette 长度 %d" % (slot, len(palette)))
-    return base._tuple(palette[slot - 1])
-
-
 def _clip_area(width, height, x, y, w, h):
     x0 = max(0, x)
     y0 = max(0, y)
@@ -1272,12 +1264,15 @@ def _draw_pxl(raw, resolver, logical, stack, bindings):
     width = concrete["width"]
     height_px = concrete["height"]
     palette = concrete.get("palette") or []
+    values = [base.TRANSPARENT] + [bytes.fromhex(item) for item in palette]
+    encoding = concrete["encoding"]
+    sprites = concrete.get("sprites") or {}
     accumulator = bytearray(4 * width * height_px)
     for layer in concrete["layers"]:
         buffer = bytearray(4 * width * height_px)
         for op in layer["ops"]:
-            _apply_v1_op(buffer, width, height_px, op, palette, assets, resolver, logical,
-                         stack + [logical])
+            _apply_v1_op(buffer, width, height_px, op, values, sprites, encoding,
+                         assets, resolver, logical, stack + [logical])
         base._blend_layer(accumulator, buffer, layer.get("blend", "normal"))
     result = (width, height_px, bytes(accumulator))
     rendered[node_key] = result
@@ -1313,7 +1308,8 @@ def _charge_raster(units):
         _CURRENT["budget"]["raster"] = True
 
 
-def _apply_v1_op(buffer, width, height, op, palette, assets, resolver, logical, stack):
+def _apply_v1_op(buffer, width, height, op, values, sprites, encoding,
+                 assets, resolver, logical, stack):
     kind = op["op"]
     if kind == "stamp" and "asset" in op:
         decl = assets.get(op["asset"])
@@ -1324,16 +1320,13 @@ def _apply_v1_op(buffer, width, height, op, palette, assets, resolver, logical, 
         cw, ch, crgba = _draw_pxl(child_raw, resolver, child_path, stack, child_bindings)
         _draw_bitmap(buffer, width, height, op, cw, ch, crgba)
         return
-    if kind == "fill":
-        slot = op["slot"]
-        if not isinstance(slot, int) or isinstance(slot, bool):
-            _fail("PXL002", "fill.slot 必须是整数值")
-        pixel = bytes(_slot_color(palette, slot))
-        for offset in range(0, len(buffer), 4):
-            buffer[offset:offset + 4] = pixel
-        return
-    raise NotImplementedError(
-        "v1 oracle 目前只实现 asset stamp 与 fill;遇到 op=%r 请用 compiler 侧判定" % (kind,))
+    # §3.7: flipX/flipY 为可选成员(缺省 false);base._apply_mirror/_apply_stamp
+    # 直接读这两个键,所以这里只在副本上补默认值,不改动已校验的具体文档。
+    op_copy = dict(op)
+    if kind in ("mirror", "stamp"):
+        op_copy.setdefault("flipX", False)
+        op_copy.setdefault("flipY", False)
+    base._apply_op(buffer, width, height, op_copy, values, sprites, encoding)
 
 
 def _draw_bitmap(buffer, width, height, op, cw, ch, rgba):
