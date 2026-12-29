@@ -261,6 +261,58 @@ class SharedResolverConcurrencyTest(unittest.TestCase):
                          resolver.host_path("entry.pxl"))
 
 
+class NtPrefixedRootTest(unittest.TestCase):
+    """F47-01：\\??\\ 前缀的 asset root 不得被再次包装成 \\\\?\\ 拼写。"""
+
+    def setUp(self):
+        if os.name != "nt":
+            self.skipTest("原生 NT 前缀只在 Windows 上有意义")
+        WORK.mkdir(parents=True, exist_ok=True)
+        self.base = WORK / ("r36_nt_" + uuid.uuid4().hex[:8])
+        self.base.mkdir()
+        self.root = self.base / "root"
+        os.makedirs(VB + str(self.root / "safe."))
+        os.makedirs(VB + str(self.root / "onlyplain"))
+        for path in (self.root / "entry.pxl",
+                     self.root / "safe." / "entry.pxl",
+                     self.root / "onlyplain" / "entry.pxl"):
+            with open(VB + str(path), "wb") as stream:
+                stream.write(DOC.encode("utf-8"))
+        self.addCleanup(_remove_tree, self.base)
+
+    def _nt(self, path):
+        return chr(92) + "??" + chr(92) + str(path)
+
+    def _run(self, args, cwd):
+        environment = dict(os.environ)
+        environment["PYTHONPATH"] = str(COMPILER)
+        environment["PYTHONIOENCODING"] = "utf-8"
+        return subprocess.run([sys.executable, "-m", "texel_compiler"] + args,
+                              cwd=str(cwd), env=environment,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def test_nt_prefixed_plain_root_compiles(self):
+        completed = self._run(["check", "entry.pxl", "--asset-root", self._nt(self.root)], self.base)
+        self.assertEqual(0, completed.returncode, completed.stderr)
+
+    def test_nt_prefixed_dotted_root_compiles(self):
+        dotted = self._nt(self.root) + chr(92) + "safe."
+        completed = self._run(["check", "entry.pxl", "--asset-root", dotted], self.base)
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        resolver = FileSystemResolver(Path(dotted))
+        self.assertEqual("OK", resolver.fetch("entry.pxl")[0])
+        self.assertEqual(VB + str(self.root / "safe.") + chr(92) + "entry.pxl",
+                         resolver.host_path("entry.pxl"))
+
+    def test_nt_prefixed_missing_dotted_root_does_not_fall_back(self):
+        dotted = self._nt(self.root) + chr(92) + "onlyplain."
+        completed = self._run(["check", "entry.pxl", "--asset-root", dotted], self.base)
+        self.assertEqual(4, completed.returncode, completed.stderr)
+        self.assertIn(b"CLI001", completed.stderr)
+        resolver = FileSystemResolver(Path(dotted))
+        self.assertEqual(("MISSING", None), resolver.fetch("entry.pxl"))
+
+
 class HugeNativeBindingTest(unittest.TestCase):
     """B-01：原生 int 绑定超过 4300 位时不得泄漏 ValueError。"""
 

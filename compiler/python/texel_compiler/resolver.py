@@ -299,17 +299,22 @@ class FileSystemResolver(object):
 
 #: Windows 扩展路径前缀：两个反斜杠 + 问号 + 反斜杠。
 EXTENDED_PREFIX = chr(92) * 2 + chr(63) + chr(92)
+#: Windows 原生 NT 前缀：一个反斜杠 + 两个问号 + 反斜杠。
+NT_PREFIX = chr(92) + "??" + chr(92)
 
 
 def _extended(path):
-    """Windows 扩展长度路径：保留尾随点/空格，不做 Win32 名字规范化。
+    r"""Windows 扩展长度路径：保留尾随点/空格，不做 Win32 名字规范化。
 
     绝对路径只做词法 ``normpath``：``os.path.abspath`` 走 Win32 ``GetFullPathNameW``，
     会把末段的尾随点/空格剥掉（``root.`` -> ``root``），root 自身含尾随点时同样会读到
     错误的目录项。
+
+    已经是 ``\\?\`` 或 ``\??\`` 的路径原样返回：两者都是扩展拼写，再拼一次前缀会
+    指向不存在的名字（F47-01）。
     """
     text = str(path)
-    if text.startswith(EXTENDED_PREFIX):
+    if text.startswith(EXTENDED_PREFIX) or text.startswith(NT_PREFIX):
         return text
     drive, _ = os.path.splitdrive(text)
     if os.path.isabs(text) and (drive or text.startswith(chr(92) * 2)):
@@ -317,7 +322,7 @@ def _extended(path):
     else:
         # 相对路径与「只有根分隔符」的盘符相对路径（``\foo``）都拼上 cwd 再词法规范化。
         absolute = os.path.normpath(os.path.join(os.getcwd(), text))
-    if absolute.startswith(EXTENDED_PREFIX):
+    if absolute.startswith(EXTENDED_PREFIX) or absolute.startswith(NT_PREFIX):
         return absolute
     if absolute.startswith(chr(92) * 2):
         # UNC 路径必须写成 \\?\UNC\server\share\... 而不是 \\?\\\server\...
@@ -338,7 +343,10 @@ def _plain(path):
     text = str(path)
     if text.startswith(EXTENDED_PREFIX + "UNC" + chr(92)):
         text = chr(92) * 2 + text[8:]
-    elif text.startswith(EXTENDED_PREFIX):
+    elif text.startswith(NT_PREFIX + "UNC" + chr(92)):
+        text = chr(92) * 2 + text[8:]
+    elif text.startswith(EXTENDED_PREFIX) or text.startswith(NT_PREFIX):
+        # ``\??\`` 是原生 NT 拼写，剥掉前缀后同样不能交给 abspath（会削尾点）。
         text = text[4:]
     else:
         text = os.path.abspath(text)
@@ -365,7 +373,7 @@ def needs_extended(path):
     if os.name != "nt":
         return False
     text = str(path)
-    if text.startswith(EXTENDED_PREFIX) or text.startswith(chr(92) + "??" + chr(92)):
+    if text.startswith(EXTENDED_PREFIX) or text.startswith(NT_PREFIX):
         return True
     for part in text.replace("/", chr(92)).split(chr(92)):
         if not part or part in (".", ".."):

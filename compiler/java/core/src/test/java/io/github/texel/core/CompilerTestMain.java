@@ -252,6 +252,10 @@ public final class CompilerTestMain {
                     FileAssetResolver resolver = FileAssetResolver.rootedAt(root);
                     equal(AssetResolver.Status.ESCAPE, resolver.resolve("safe./entry.pxl").status(),
                             "无法证明尾点目录内无 junction 时保守拒绝");
+                    // F47-02：拒绝必须发生在列举之前，而不是先 list 再按下一段判定，
+                    // 否则目标不存在时会在 ESCAPE / MISSING 之间摇摆，还会枚举它指向的目录。
+                    equal(AssetResolver.Status.ESCAPE, resolver.resolve("safe./absent.pxl").status(),
+                            "未知尾点目录在枚举前就拒绝，不因目标缺失变成 MISSING");
                     equal(AssetResolver.Status.MISSING, resolver.resolve("plain.pxl").status(),
                             "普通缺失路径不受影响");
                 } finally {

@@ -159,6 +159,16 @@ public final class FileAssetResolver implements AssetResolver {
                         stack.remove(stack.size() - 1);
                         break;
                     }
+                    if (needsExtended(frame.current)) {
+                        // F47-02：要进入的目录本身需要扩展拼写（如 root/junction. 或 root/safe.），
+                        // java.base 无法证明它不是重解析点、也看不到它真正的目录项；在列举之前
+                        // 就拒绝，避免经由它会跟随 junction 的 File.list() 枚举 root 外目录，
+                        // 也避免结果因目标名字是否存在而在 ESCAPE / MISSING 之间摇摆。
+                        pending = Result.of(Status.ESCAPE);
+                        remember(frame, pending, memo);
+                        stack.remove(stack.size() - 1);
+                        break;
+                    }
                     // 每段只列一次目录：精确项（若有）排第一且不折叠；随后是**全部**仅大小写折叠
                     // 命中的兄弟项（按 list() 的排序）。精确分支在后续段走不通时，仍要继续试折叠
                     // 兄弟项——否则 root/parts/（空目录）与 root/Parts/blade.pxl 并存时会把
@@ -533,12 +543,15 @@ public final class FileAssetResolver implements AssetResolver {
      * 前缀，NIO 的 Win32 路径在短路径上直接交给会把分量末尾点/空格削掉的 API、长路径又经过
      * {@code GetFullPathName}，{@code File.getCanonicalPath()} 对所有 verbatim 路径抛
      * {@code Bad pathname}，而 {@code java.io.File} 的属性/列举会跟随重解析点却不暴露其类型。
-     * 因此纯 {@code java.base} 无法证明某个尾点目录不是 junction，也无法证明它下面没有
-     * junction。判定只能保守：
+     * 目录枚举（{@code Files.find}）能从 {@code WIN32_FIND_DATA} 带回一层目录项的
+     * {@code isOther()}，但进入尾点目录后的 NIO 访问会落到无点兄弟（实测返回兄弟目录的条目），
+     * 且无法覆盖其全部后代。因此 Java 8 公共 API 在当前 Windows provider 下无法对需要
+     * verbatim 拼写的目录及其完整后代链做可靠的真实路径和重解析点验证；判定只能保守：
      * <ul>
      *   <li>先按词法确认在 root 之下；</li>
      *   <li>root 本身带尾点/空格（或 verbatim）时，root 的真实路径与其中的重解析点都不可证明，
-     *       任何解析都判为不在 root 内（F46-01）——不再退回“最近普通祖先相同”的旧比较；</li>
+     *       任何解析都判为不在 root 内（F46-01）——不再退回“最近普通祖先相同”的旧比较；
+     *       这是 Java 实现的已知平台限制：合法的尾点 root 与尾点中间目录都被保守拒绝；</li>
      *   <li>root 是普通路径时，非末分量若自身以点/空格结尾，进入那个目录只能靠会跟随重解析点的
      *       {@code java.io.File}，无法区分真实普通目录与 junction，同样保守拒绝（F46-02 受限）；</li>
      *   <li>其余情形（root 与中间目录都是普通路径）末段文件可能带尾点，用父目录的
