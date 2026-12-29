@@ -71,23 +71,26 @@ class ResolverHostIoTest(unittest.TestCase):
 
         return patch.object(Path, method, injected)
 
-    def resolve_boundary(self, target, failure):
+    def resolve_boundary(self, target, failure, occurrence=None):
         """Inject at the resolution seam the resolver actually uses (``resolver._realpath``).
 
         Windows traverses through extended paths, where ``Path.resolve`` is bypassed, so
-        fault injection has to target ``_realpath``. The failure is raised for every
-        resolution of ``target``: first during the per-segment containment check
-        (``_escapes``), then during terminal validation (``_fetch_terminal``); both
-        boundaries deliberately turn missing/loop resolution into the PXL009 family and let
-        permission/host errors escape to CLI001.
+        fault injection has to target ``_realpath``. ``occurrence`` picks which resolution
+        of ``target`` fails: ``1`` is the per-segment containment check (``_escapes``),
+        ``2`` is the terminal validation in ``_fetch_terminal``; ``None`` fails every
+        resolution. Both boundaries deliberately turn missing/loop resolution into the
+        PXL009 family and let permission/host errors escape to CLI001.
         """
         from texel_compiler import resolver as resolver_module
         original = resolver_module._realpath
+        seen = [0]
 
         def injected(path):
             name = path.name if isinstance(path, Path) else Path(str(path)).name
             if name == target.name:
-                raise failure
+                seen[0] += 1
+                if occurrence is None or seen[0] == occurrence:
+                    raise failure
             return original(path)
 
         return patch.object(resolver_module, "_realpath", injected)
@@ -143,11 +146,15 @@ class ResolverHostIoTest(unittest.TestCase):
             self.assert_failure(4, "CLI001")
 
     def test_non_strict_resolve_failure_is_cli001(self):
-        with self.resolve_boundary(self.source, PermissionError(13, "real path denied")):
+        with self.resolve_boundary(self.source, PermissionError(13, "real path denied"),
+                                   occurrence=1):
             self.assert_failure(4, "CLI001")
 
     def test_strict_resolve_failure_is_cli001(self):
-        with self.resolve_boundary(self.source, OSError(5, "real path failed")):
+        # F50-03：第二个解析点是 _fetch_terminal 的终点校验，异常必须同样归 CLI001，
+        # 不能被吞成 PXL009（occurence=1 只命中逐段 _escapes，覆盖不到这里）。
+        with self.resolve_boundary(self.source, OSError(5, "real path failed"),
+                                   occurrence=2):
             self.assert_failure(4, "CLI001")
 
     def test_directory_stat_failure_is_cli001(self):
@@ -171,7 +178,7 @@ class ResolverHostIoTest(unittest.TestCase):
                 return link_stat
             return original(path, *args, **kwargs)
 
-        with self.resolve_boundary(self.source, FileNotFoundError(2, "dangling link")):
+        with self.resolve_boundary(self.source, FileNotFoundError(2, "dangling link"), occurrence=2):
             with patch.object(Path, "lstat", injected):
                 with patch("texel_compiler.resolver.os.readlink", side_effect=PermissionError(13, "link read denied")):
                     self.assert_failure(4, "CLI001")

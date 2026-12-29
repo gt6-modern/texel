@@ -638,14 +638,22 @@ def conflicting_source(candidate, asset_root, dependencies):
         try:
             host = getattr(item, "host_path", None)
             if host is not None:
-                # 以编译时真正打开的宿主文件为准：普通 Path(asset_root)/logical.resolve()
-                # 会把尾随点折掉（Windows 上 x.pxl. 与 x.pxl 是不同文件），
-                # 于是输出指向带点的源文件时判定漏过并把源文件改写成 PNG（F45-02）。
+                # 以编译时真正打开的宿主文件为准（F45-02）：host_path 是 resolver 实际读到的
+                # 扩展路径；候选则按 CLI 实际发布时的 Path(candidate) 语义取真实身份。
                 source_key, source_id = host_identity(host)
+                if target_id is not None and source_id is not None:
+                    # 两边都真实存在：只认宿主身份。路径键可能把 Win32 会区分开的两个
+                    # 目录项混为一谈（F50-01/02），而 (dev, ino) 相同才是真覆盖。
+                    if target_id == source_id:
+                        return item.logical_path
+                    continue
+                if target_id is None and source_id is not None:
+                    # 候选路径还没有对应的目录项：os.replace 只会新建一个名字，改不了
+                    # 任何已存在的源（F49-01）。若它会解析到已有文件，上面的 os.stat
+                    # 就已拿到身份，不会走到这里。
+                    continue
+                # 身份不可得（例如源宿主文件已消失）时才退回路径键比较。
                 if target_key == source_key:
-                    return item.logical_path
-                if (target_id is not None and source_id is not None
-                        and target_id == source_id):
                     return item.logical_path
                 continue
             else:

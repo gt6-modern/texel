@@ -360,26 +360,6 @@ def _extended(path):
     return EXTENDED_PREFIX + absolute
 
 
-def _win32_plain_text(text):
-    r"""按 Win32 **普通拼写**的语义规范化路径文本：每个分量末尾的点/空格会被削掉。
-
-    扩展拼写（``\\?\`` / ``\??\``）原样保留（逐字访问不改名）。普通拼写经
-    Win32 创建/访问时，``b.pxl.`` 实际命中的是 ``b.pxl``（无点兄弟），所以输出冲突
-    判定的比较键必须反映这一点（F49-01）；包含性比较不能用它（F48-02）。
-    """
-    if text.startswith(EXTENDED_PREFIX) or text.startswith(NT_PREFIX):
-        return text
-    drive, rest = os.path.splitdrive(text)
-    parts = rest.replace("/", chr(92)).split(chr(92))
-    cleaned = []
-    for part in parts:
-        if part in ("", ".", ".."):
-            cleaned.append(part)
-        else:
-            cleaned.append(part.rstrip(". "))
-    return drive + chr(92).join(cleaned)
-
-
 def _plain(path):
     """把路径规范化成可比较的字符串。
 
@@ -457,24 +437,24 @@ def host_identity(path):
     """
     raw = str(path)
     if os.name == "nt":
-        if raw.startswith(EXTENDED_PREFIX) or raw.startswith(NT_PREFIX):
-            # 扩展/NT 拼写逐字保留分量名：\?...\b.pxl. 就是那个真实尾点文件。
-            text = _to_extended_text(raw)
-        else:
-            # 普通拼写按 Win32 名字规范化：b.pxl. 经 Win32 创建/访问命中的是 b.pxl
-            # （无点兄弟），不会与真实的尾点源文件 b.pxl. 撞名（F49-01）。
-            text = _win32_plain_text(raw)
+        # 与 CLI 实际发布用的 Path(candidate) 保持一致：Path 把 //?/ 这类混合拼写规范化成
+        # \\?\ 并保留尾点（F50-02）；普通拼写原样交给 Win32，不自行逐段削点——Win32 对
+        # 中间分量的规范化与逐段 rstrip 并不相同（F50-01）。真实身份由 os.stat 给出。
+        text = str(Path(raw))
+        if text.startswith(NT_PREFIX):
+            text = _to_extended_text(text)
     else:
         text = raw
-    try:
-        resolved = _realpath(text)
-    except (FileNotFoundError, NotADirectoryError):
-        resolved = Path(text)
     try:
         info = os.stat(text)
         identity = (info.st_dev, info.st_ino)
     except (OSError, ValueError):
-        identity = None
+        # 路径尚不存在（典型：还未创建的输出）：只有路径键可用，没有文件身份。
+        return _plain(text), None
+    try:
+        resolved = _realpath(text)
+    except (FileNotFoundError, NotADirectoryError, RuntimeError):
+        resolved = Path(text)
     return _plain(resolved), identity
 
 

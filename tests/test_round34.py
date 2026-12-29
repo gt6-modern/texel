@@ -197,6 +197,102 @@ class PlainOutputIdentityTest(unittest.TestCase):
         self.assertTrue(sibling.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertEqual(DOC.encode("utf-8"), _read_dotted(self.dotted), "尾点源必须保持原样")
 
+    # F50-04：上一版测试只传了无点兄弟作为输出，父提交也能通过。这里输出用**普通拼写
+    # 本身带尾点**的路径，且无点兄弟不存在——这才是 432684c 误判 CLI002 的形态。
+    def test_plain_dotted_output_spelling_creates_sibling(self):
+        sibling = self.root / "b.pxl"
+        self.assertFalse(sibling.exists())
+        completed = self._run(["compile", "b.pxl.", "--asset-root", str(self.root),
+                               "-o", str(self.dotted)])
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertTrue(sibling.exists(), "普通尾点输出拼写必须创建无点兄弟")
+        self.assertTrue(sibling.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(DOC.encode("utf-8"), _read_dotted(self.dotted), "尾点源必须保持原样")
+
+    def test_plain_dotted_deps_spelling_creates_sibling(self):
+        sibling = self.root / "b.pxl"
+        self.assertFalse(sibling.exists())
+        completed = self._run(["check", "b.pxl.", "--asset-root", str(self.root),
+                               "--deps", str(self.dotted)])
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertTrue(sibling.exists(), "普通尾点 --deps 拼写必须创建无点兄弟")
+        self.assertIn(b"b.pxl.", sibling.read_bytes())
+        self.assertEqual(DOC.encode("utf-8"), _read_dotted(self.dotted), "尾点源必须保持原样")
+
+    def test_slash_verbatim_output_to_dotted_source_is_cli002(self):
+        # F50-02：//?/ 前缀经 Path() 变成真正的 \\?\ 逐字路径；身份检查必须与发布一致。
+        before = _read_dotted(self.dotted)
+        slash = "//?/" + self.root.as_posix().replace(chr(92), "/") + "/b.pxl."
+        completed = self._run(["compile", "b.pxl.", "--asset-root", str(self.root),
+                               "-o", slash])
+        self.assertEqual(2, completed.returncode, completed.stderr)
+        self.assertIn(b"CLI002", completed.stderr)
+        self.assertEqual(before, _read_dotted(self.dotted), "尾点源必须保持原样")
+
+    def test_slash_verbatim_deps_to_dotted_source_is_cli002(self):
+        before = _read_dotted(self.dotted)
+        slash = "//?/" + self.root.as_posix().replace(chr(92), "/") + "/b.pxl."
+        completed = self._run(["check", "b.pxl.", "--asset-root", str(self.root),
+                               "--deps", slash])
+        self.assertEqual(2, completed.returncode, completed.stderr)
+        self.assertIn(b"CLI002", completed.stderr)
+        self.assertEqual(before, _read_dotted(self.dotted), "尾点源必须保持原样")
+
+
+class MidDottedDirectoryIdentityTest(unittest.TestCase):
+    """F50-01：中间目录的尾点/空格由宿主解析；身份检查不得逐段 rstrip 造成误判。"""
+
+    def setUp(self):
+        if os.name != "nt":
+            self.skipTest("尾点多点目录只在 Windows NTFS 上有意义")
+        WORK.mkdir(parents=True, exist_ok=True)
+        self.base = WORK / ("r42_mid_" + uuid.uuid4().hex[:8])
+        self.base.mkdir()
+        self.root = self.base / "root"
+        self.root.mkdir()
+        os.makedirs(VB + str(self.root / "safe.."))
+        _write_dotted(self.root / "safe.." / "entry.pxl", DOC.encode("utf-8"))
+        self.addCleanup(_remove_tree, self.base)
+
+    def _run(self, args):
+        environment = dict(os.environ)
+        environment["PYTHONPATH"] = str(COMPILER)
+        environment["PYTHONIOENCODING"] = "utf-8"
+        return subprocess.run([sys.executable, "-m", "texel_compiler"] + args,
+                              cwd=str(REPO), env=environment,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def test_output_into_safe_dotdot_directory_is_cli002(self):
+        # 源是 root/safe../entry.pxl；普通拼写 safe.. 就是它本身，覆盖它必须被拦。
+        before = _read_dotted(self.root / "safe.." / "entry.pxl")
+        completed = self._run(["compile", "safe../entry.pxl", "--asset-root", str(self.root),
+                               "-o", str(self.root / "safe.." / "entry.pxl")])
+        self.assertEqual(2, completed.returncode, completed.stderr)
+        self.assertIn(b"CLI002", completed.stderr)
+        self.assertEqual(before, _read_dotted(self.root / "safe.." / "entry.pxl"),
+                         "尾点多点目录中的源不得被改写")
+
+    def test_deps_into_safe_dotdot_directory_is_cli002(self):
+        before = _read_dotted(self.root / "safe.." / "entry.pxl")
+        completed = self._run(["check", "safe../entry.pxl", "--asset-root", str(self.root),
+                               "--deps", str(self.root / "safe.." / "entry.pxl")])
+        self.assertEqual(2, completed.returncode, completed.stderr)
+        self.assertIn(b"CLI002", completed.stderr)
+        self.assertEqual(before, _read_dotted(self.root / "safe.." / "entry.pxl"),
+                         "尾点多点目录中的源不得被改写")
+
+    def test_output_to_plain_safe_directory_is_allowed_and_distinct(self):
+        # root/safe/entry.pxl 与 root/safe../entry.pxl 是两个不同的文件。
+        plain = self.root / "safe"
+        plain.mkdir()
+        (plain / "entry.pxl").write_bytes(b"{}")
+        completed = self._run(["compile", "safe../entry.pxl", "--asset-root", str(self.root),
+                               "-o", str(self.root / "safe" / "entry.pxl")])
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertTrue((plain / "entry.pxl").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(DOC.encode("utf-8"), _read_dotted(self.root / "safe.." / "entry.pxl"),
+                         "另一个目录的源不得被改写")
+
 
 class DottedAssetRootTest(unittest.TestCase):
     """F45-03 Python 侧：只有 roots. 存在时，普通/相对拼写都必须认这个目录。"""
