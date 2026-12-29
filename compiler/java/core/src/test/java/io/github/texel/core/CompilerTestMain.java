@@ -225,6 +225,43 @@ public final class CompilerTestMain {
                 }
             }
         });
+        run("v1.resolver-dotted-directory-conservative-refusal", new Body() {
+            public void run() throws Exception {
+                if (!System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT)
+                        .startsWith("windows")) {
+                    skipped("尾点目录只在 Windows NTFS 上有意义");
+                }
+                // F46-02 的已知限制：纯 java.base 无法进入尾点目录取得真实路径，也无法区分它
+                // 是不是 junction（见 FileAssetResolver.extendedWithinRoot），因此保守判为 ESCAPE，
+                // 而不是像 C++/Python 那样接受 root/safe./entry.pxl。
+                java.nio.file.Path root = java.nio.file.Files.createTempDirectory("resolver-dotted-safe");
+                java.io.File dotted = null;
+                try {
+                    java.io.File rootFile = root.toFile();
+                    dotted = new java.io.File("\\\\?\\" + root.toString() + "\\safe.");
+                    if (!dotted.mkdir()) {
+                        skipped("该宿主无法创建尾点目录");
+                    }
+                    java.io.File entry = new java.io.File(dotted, "entry.pxl");
+                    java.io.FileOutputStream out = new java.io.FileOutputStream(entry);
+                    try {
+                        out.write("x".getBytes(UTF8));
+                    } finally {
+                        out.close();
+                    }
+                    FileAssetResolver resolver = FileAssetResolver.rootedAt(root);
+                    equal(AssetResolver.Status.ESCAPE, resolver.resolve("safe./entry.pxl").status(),
+                            "无法证明尾点目录内无 junction 时保守拒绝");
+                    equal(AssetResolver.Status.MISSING, resolver.resolve("plain.pxl").status(),
+                            "普通缺失路径不受影响");
+                } finally {
+                    if (dotted != null) {
+                        deleteVerbatimTree(dotted);
+                    }
+                    deleteQuietly(root);
+                }
+            }
+        });
     }
 
     // ------------------------------------------------------------ 第17轮：resolver 显式栈（P2）
@@ -670,6 +707,12 @@ public final class CompilerTestMain {
                     equal(AssetResolver.Status.MISSING,
                             resolver.resolve("plain/link/entry.pxl").status(),
                             "改名之后原普通目录不再存在");
+                    // F46-01：尾点目录本身就是 asset root 时，java.base 无法取得它的真实路径，
+                    // 也无法判断其下是否有 junction；保守拒绝，绝不返回 OK。
+                    java.nio.file.Path dottedRoot = cmdPath(dotted);
+                    equal(AssetResolver.Status.ESCAPE,
+                            FileAssetResolver.rootedAt(dottedRoot).resolve("link/entry.pxl").status(),
+                            "尾点 root 下的 junction 必须判定为逃逸（无法证明在 root 内）");
                 } finally {
                     if (dotted != null) {
                         deleteVerbatimTree(dotted);
@@ -680,6 +723,14 @@ public final class CompilerTestMain {
         });
     }
 
+    /** 把扩展拼写（\\\\?\\...\\literal.）的 File 还原成保留尾点的 Path 拼写。 */
+    private static java.nio.file.Path cmdPath(java.io.File verbatim) {
+        String text = verbatim.getPath();
+        if (text.startsWith("\\\\?\\")) {
+            text = text.substring(4);
+        }
+        return java.nio.file.Paths.get(text);
+    }
     /** 递归删除扩展拼写（\\?\）路径下的目录项：NIO 看不见尾点目录，只能走 java.io.File。 */
     private static void deleteVerbatimTree(java.io.File target) {
         java.io.File[] children = target.listFiles();
@@ -2096,7 +2147,7 @@ public final class CompilerTestMain {
      * exit 0；CI 里 grep "COMPILER_UNITS=68" 会把「66 跑 + 2 跳过」和「68 全跑」混为一谈。
      * 断言 executed + SKIPPED == 总数，并限定跳过名单，才让这个数字可信。
      */
-    private static final int EXPECTED_TOTAL = 86;
+    private static final int EXPECTED_TOTAL = 87;
 
     private static final java.util.Set<String> ALLOWED_SKIPS =
             new java.util.HashSet<String>(java.util.Arrays.asList(
@@ -2105,6 +2156,7 @@ public final class CompilerTestMain {
                     "v1.resolver-case-alias-chain",
                     "v1.resolver-case-sibling-fallback",
                     "v1.resolver-dotted-directory-junction-escape",
+                    "v1.resolver-dotted-directory-conservative-refusal",
                     "v1.resolver-windows-trailing-dot"));
 
     private static void run(String name, Body body) {

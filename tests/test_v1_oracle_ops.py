@@ -95,6 +95,34 @@ class V1OracleOpsTest(unittest.TestCase):
         ])
         self.assertMatchesBase(doc)
 
+    # F46-06：组合测试里后续的全画布 grid 会覆盖前面的绘制结果，fill/pixel/line 即使被
+    # 静默忽略也测不出来。这里每个 op 单独成文档并要求独立的预期 RGBA8。
+    def test_fill_op_expected_bytes(self):
+        doc = _doc(PALETTE4, [{"op": "fill", "slot": 1}])
+        expected = _rgba("FF0000FF", "FF0000FF", "FF0000FF", "FF0000FF")
+        self.assertEqual((2, 2, expected), self.render_v1(doc))
+        self.assertEqual(expected, base.render_text(_bytes(doc))[2])
+
+    def test_pixel_op_expected_bytes(self):
+        doc = _doc(PALETTE4, [{"op": "pixel", "x": 1, "y": 1, "slot": 3}])
+        expected = _rgba(TRANSPARENT, TRANSPARENT, TRANSPARENT, "0000FFFF")
+        self.assertEqual((2, 2, expected), self.render_v1(doc))
+        self.assertEqual(expected, base.render_text(_bytes(doc))[2])
+
+    def test_line_op_expected_bytes(self):
+        doc = _doc(PALETTE4, [{"op": "line", "x0": 0, "y0": 1, "x1": 1, "y1": 1,
+                              "slot": 4}])
+        expected = _rgba(TRANSPARENT, TRANSPARENT, "FFFFFFFF", "FFFFFFFF")
+        self.assertEqual((2, 2, expected), self.render_v1(doc))
+        self.assertEqual(expected, base.render_text(_bytes(doc))[2])
+
+    def test_rect_op_expected_bytes(self):
+        doc = _doc(PALETTE4, [{"op": "rect", "x": 0, "y": 0, "w": 2, "h": 1,
+                              "slot": 2}])
+        expected = _rgba("00FF00FF", "00FF00FF", TRANSPARENT, TRANSPARENT)
+        self.assertEqual((2, 2, expected), self.render_v1(doc))
+        self.assertEqual(expected, base.render_text(_bytes(doc))[2])
+
     def test_sprite_stamp_without_flip_fields_matches_base(self):
         doc = _doc(PALETTE4, [
             {"op": "stamp", "sprite": "s", "x": 0, "y": 0},

@@ -235,6 +235,15 @@ int main() {
           texel::FileResolver::rooted_at(verbatim_path(dotted_root));
       check(verbatim_abs.resolve("entry.pxl", "").bytes == "dotted-root",
             "windows: verbatim trailing-dot root keeps its identity");
+      // Native NT prefix (\??\) must stay usable for both plain and dotted roots (F46-03).
+      const fs::path nt_plain = fs::path(LR"(\??\)" + (sandbox / "roots").native());
+      const texel::FileResolver nt_plain_resolver = texel::FileResolver::rooted_at(nt_plain);
+      check(nt_plain_resolver.resolve("entry.pxl", "").bytes == "plain-root",
+            "windows: NT-prefixed plain root keeps its identity");
+      const fs::path nt_dotted = fs::path(LR"(\??\)" + dotted_root.native());
+      const texel::FileResolver nt_dotted_resolver = texel::FileResolver::rooted_at(nt_dotted);
+      check(nt_dotted_resolver.resolve("entry.pxl", "").bytes == "dotted-root",
+            "windows: NT-prefixed trailing-dot root keeps its identity");
       const fs::path previous = fs::current_path();
       fs::current_path(sandbox);
       bool relative_ok = false;

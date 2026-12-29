@@ -124,7 +124,6 @@ class FileSystemResolver(object):
         #: 输出冲突判定必须按这个身份比较：普通 Path(asset_root) / logical.resolve()
         #: 会把尾点文件名折成无点兄弟（release 复审 F45-02）。
         self._host_paths = {}
-        self._last_host_path = None
         if os.name == "nt":
             text = str(self.root)
             if os.path.isabs(text):
@@ -132,17 +131,24 @@ class FileSystemResolver(object):
             else:
                 absolute = os.path.normpath(os.path.join(os.getcwd(), text))
             extended = _extended(absolute)
-            if os.path.isdir(extended):
+            if needs_extended(self.root):
+                # 需要扩展拼写才能定位的根（尾点/尾空格分量或已经是 \\?\）：只能用
+                # 扩展目录项访问；不存在时也不能退回普通拼写，否则 Win32 会落到
+                # 无点兄弟目录上（F46-04）。
+                self._container = Path(extended)
+            elif os.path.isdir(extended):
                 self._container = Path(extended)
 
     def fetch(self, logical_path):
         segments = [part for part in logical_path.split("/") if part]
         if not segments:
             return ESCAPE, None
-        self._last_host_path = None
-        result = self._fetch_from(self._container, segments, 0, False, {})
-        if result[0] == OK and self._last_host_path is not None:
-            self._host_paths[logical_path] = self._last_host_path
+        # 单次读取的宿主路径放在调用局部容器里传递，不用实例字段：同一个 resolver
+        # 被多个线程/重入调用共享时，实例字段会让 A 的 host_path 被 B 覆盖（F46-05）。
+        capture = [None]
+        result = self._fetch_from(self._container, segments, 0, False, {}, capture)
+        if result[0] == OK and capture[0] is not None:
+            self._host_paths[logical_path] = capture[0]
         return result
 
     def host_path(self, logical_path):
@@ -162,7 +168,7 @@ class FileSystemResolver(object):
             return None
         return (info.st_dev, info.st_ino)
 
-    def _fetch_from(self, current, segments, index, folded_any, memo):
+    def _fetch_from(self, current, segments, index, folded_any, memo, capture=None):
         """带记忆的入口：把失败（MISSING / ESCAPE）的子树搜索按「目录身份 + 剩余路径起点」
         记下，同一目录经不同大小写别名再次到达时直接复用，避免歧义分支沿别名指数级重复
         搜索（契约 2）。成功分支直接返回，不缓存；包含/逃逸检查每次进入前照常执行。
@@ -240,7 +246,7 @@ class FileSystemResolver(object):
                     frame.escaped = False
                     break
                 if result is None and frame.candidates is None:
-                    result = self._fetch_terminal(frame.current, frame.folded)
+                    result = self._fetch_terminal(frame.current, frame.folded, capture)
                 if result is None:
                     continue
             # 帧结束：失败记入 memo（成功不缓存）；成功或栈空立即返回，
@@ -254,7 +260,7 @@ class FileSystemResolver(object):
                 stack[-1].escaped = True
         return MISSING, None
 
-    def _fetch_terminal(self, current, folded):
+    def _fetch_terminal(self, current, folded, capture=None):
         """终点（段已走完）：校验落点在 root 内且是常规文件，再按折叠标志给结果。"""
         try:
             real_root = self._container.resolve(strict=True)
@@ -281,12 +287,14 @@ class FileSystemResolver(object):
         if folded:
             return CASE_MISMATCH, None
         try:
-            self._last_host_path = str(real_target)
+            if capture is not None:
+                capture[0] = str(real_target)
             return OK, real_target.read_bytes()
         except RecursionError:
             raise
         except (FileNotFoundError, NotADirectoryError, RuntimeError):
-            self._last_host_path = None
+            if capture is not None:
+                capture[0] = None
             return MISSING, None
 
 #: Windows 扩展路径前缀：两个反斜杠 + 问号 + 反斜杠。
@@ -348,6 +356,25 @@ def _is_inside(target, root):
     return target_text.startswith(prefix)
 
 
+def needs_extended(path):
+    r"""Windows 上该路径是否必须按扩展拼写访问才能保持身份（不只是修饰）:
+
+    任一分量以点/空格结尾，或已经是 ``\\?\`` 前缀路径。对这类路径不能先退回
+    普通拼写：Win32 会把分量末尾的点/空格削掉，指向另一个目录项（F46-04）。
+    """
+    if os.name != "nt":
+        return False
+    text = str(path)
+    if text.startswith(EXTENDED_PREFIX) or text.startswith(chr(92) + "??" + chr(92)):
+        return True
+    for part in text.replace("/", chr(92)).split(chr(92)):
+        if not part or part in (".", ".."):
+            continue
+        if part.endswith(".") or part.endswith(" "):
+            return True
+    return False
+
+
 def is_directory(path):
     r"""该路径是否是已存在的目录；Windows 上还接受需要扩展拼写的尾点目录名。
 
@@ -356,11 +383,10 @@ def is_directory(path):
     宿主 I/O 失败仍按 Path.is_dir 的语义向上抛出，由 CLI 归为 CLI001。
     """
     root = Path(path)
-    if root.is_dir():
-        return True
-    if os.name == "nt":
+    if os.name == "nt" and needs_extended(root):
+        # 尾点根目录只能按扩展拼写判断；普通 is_dir 会削点指向无点兄弟（F46-04）。
         return os.path.isdir(_extended(str(root)))
-    return False
+    return root.is_dir()
 
 
 def host_identity(path):

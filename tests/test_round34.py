@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import unittest
 import uuid
 from pathlib import Path
@@ -16,7 +17,7 @@ if str(COMPILER) not in sys.path:
     sys.path.insert(0, str(COMPILER))
 
 from texel_compiler import PxlError, cli, pxlcompile  # noqa: E402
-from texel_compiler.resolver import FileSystemResolver, MemoryResolver  # noqa: E402
+from texel_compiler.resolver import FileSystemResolver, MemoryResolver, is_directory  # noqa: E402
 
 VB = chr(92) * 2 + chr(63) + chr(92)
 WORK = REPO / "tests" / "_tmp"
@@ -177,6 +178,87 @@ class DottedAssetRootTest(unittest.TestCase):
     def test_relative_plain_dotted_root_compiles(self):
         completed = self._run(["check", "a.pxl", "--asset-root", "roots."], self.base)
         self.assertEqual(0, completed.returncode, completed.stderr)
+
+    def test_plain_sibling_is_not_used_when_dotted_root_is_absent(self):
+        # F46-04：只有无点兄弟 onlyplain 存在时，--asset-root onlyplain. 不得静默读它。
+        plain = self.base / "onlyplain"
+        plain.mkdir()
+        (plain / "entry.pxl").write_text(DOC, encoding="utf-8")
+        self.assertFalse(is_directory(self.base / "onlyplain."))
+        self.assertTrue(is_directory(plain))
+        self.assertEqual(("MISSING", None),
+                         FileSystemResolver(self.base / "onlyplain.").fetch("entry.pxl"))
+        completed = self._run(["check", "entry.pxl", "--asset-root", "onlyplain."], self.base)
+        self.assertEqual(4, completed.returncode, completed.stderr)
+        self.assertIn(b"CLI001", completed.stderr)
+
+    def test_resolver_has_no_instance_level_read_state(self):
+        # F46-05：单次读取的宿主路径不得走实例字段，否则共享 resolver 的并发 fetch 会串写。
+        resolver = FileSystemResolver(self.root)
+        self.assertFalse(hasattr(resolver, "_last_host_path"))
+
+
+class SharedResolverConcurrencyTest(unittest.TestCase):
+    """F46-05：同一 FileSystemResolver 被两个线程交错调用时，host_path 不得串写。"""
+
+    def setUp(self):
+        if os.name != "nt":
+            self.skipTest("尾点文件名只在 Windows NTFS 上有意义")
+        WORK.mkdir(parents=True, exist_ok=True)
+        self.base = WORK / ("r35_shared_" + uuid.uuid4().hex[:8])
+        self.base.mkdir()
+        self.root = self.base / "root"
+        self.root.mkdir()
+        (self.root / "entry.pxl").write_bytes(b"plain")
+        self.dotted = self.root / "file.pxl."
+        _write_dotted(self.dotted, DOC.encode("utf-8"))
+        self.addCleanup(_remove_tree, self.base)
+
+    def test_interleaved_fetch_keeps_each_host_path(self):
+        resolver = FileSystemResolver(self.root)
+        first_entered = threading.Event()
+        second_done = threading.Event()
+        original_read_bytes = Path.read_bytes
+        dotted_suffix = "file.pxl."
+
+        def coordinated_read(path):
+            if str(path).endswith(dotted_suffix) and not first_entered.is_set():
+                first_entered.set()
+                second_done.wait(5)
+            return original_read_bytes(path)
+
+        Path.read_bytes = coordinated_read
+        results = {}
+        errors = []
+
+        def first():
+            try:
+                results["first"] = resolver.fetch("file.pxl.")
+            except BaseException as failure:  # noqa: BLE001
+                errors.append(failure)
+
+        def second():
+            try:
+                first_entered.wait(5)
+                results["second"] = resolver.fetch("entry.pxl")
+            except BaseException as failure:  # noqa: BLE001
+                errors.append(failure)
+            finally:
+                second_done.set()
+
+        try:
+            worker = threading.Thread(target=first)
+            worker.start()
+            second()
+            worker.join(10)
+        finally:
+            Path.read_bytes = original_read_bytes
+        self.assertEqual([], errors)
+        self.assertEqual("OK", results["first"][0])
+        self.assertEqual("OK", results["second"][0])
+        self.assertEqual(VB + str(self.dotted), resolver.host_path("file.pxl."))
+        self.assertEqual(VB + str(self.root / "entry.pxl"),
+                         resolver.host_path("entry.pxl"))
 
 
 class HugeNativeBindingTest(unittest.TestCase):

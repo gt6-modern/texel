@@ -529,16 +529,20 @@ public final class FileAssetResolver implements AssetResolver {
     /**
      * 扩展路径的包含性检查。
      *
-     * <p>需要扩展拼写的路径无法用 NIO 取得真实路径（NIO 会剥掉 {@code \\?\} 前缀，
-     * 短路径直接交给 Win32 时又会把分量末尾的点/空格削掉）。因此：
+     * <p>需要扩展拼写的路径无法用 NIO 取得真实路径：{@code Paths.get("\\\\?\\...")} 会剥掉
+     * 前缀，NIO 的 Win32 路径在短路径上直接交给会把分量末尾点/空格削掉的 API、长路径又经过
+     * {@code GetFullPathName}，{@code File.getCanonicalPath()} 对所有 verbatim 路径抛
+     * {@code Bad pathname}，而 {@code java.io.File} 的属性/列举会跟随重解析点却不暴露其类型。
+     * 因此纯 {@code java.base} 无法证明某个尾点目录不是 junction，也无法证明它下面没有
+     * junction。判定只能保守：
      * <ul>
      *   <li>先按词法确认在 root 之下；</li>
-     *   <li>root 以下的**非末分量**若自身以点/空格结尾，NIO 无法解析那个目录，
-     *       其下是否存在指向 root 外的 junction 无从证明——一律拒绝（F45-01）；</li>
-     *   <li>root 本身是普通路径时，末段（文件）可能带尾点，但其父目录是普通路径，
-     *       用父目录的 toRealPath() 证明目录链在 root 内；</li>
-     *   <li>root 本身带尾点/是 verbatim 时，NIO 也解析不了 root，退回对最近普通祖先
-     *       的真实路径比较（与既有行为一致）。</li>
+     *   <li>root 本身带尾点/空格（或 verbatim）时，root 的真实路径与其中的重解析点都不可证明，
+     *       任何解析都判为不在 root 内（F46-01）——不再退回“最近普通祖先相同”的旧比较；</li>
+     *   <li>root 是普通路径时，非末分量若自身以点/空格结尾，进入那个目录只能靠会跟随重解析点的
+     *       {@code java.io.File}，无法区分真实普通目录与 junction，同样保守拒绝（F46-02 受限）；</li>
+     *   <li>其余情形（root 与中间目录都是普通路径）末段文件可能带尾点，用父目录的
+     *       {@code toRealPath()} 证明目录链在 root 内。</li>
      * </ul>
      */
     private boolean extendedWithinRoot(Path path) {
@@ -546,37 +550,25 @@ public final class FileAssetResolver implements AssetResolver {
         if (!abs.startsWith(root)) {
             return false;
         }
+        if (needsExtended(root)) {
+            // F46-01：root 自身需要扩展拼写时，java.base 既拿不到它的真实路径，也无法枚举
+            // 其下是否有指向 root 外的 junction；无法证明时不得返回 OK。
+            return false;
+        }
         Path relative = root.relativize(abs);
         int count = relative.getNameCount();
         for (int index = 0; index < count - 1; index++) {
             if (extendedSegmentName(relative.getName(index).toString())) {
+                // F46-02：尾点中间目录可能是 junction，NIO 无法进入、File 无法判型，保守拒绝。
                 return false;
             }
         }
-        if (!needsExtended(root)) {
-            Path parent = abs.getParent();
-            if (parent == null) {
-                return false;
-            }
-            try {
-                return parent.toRealPath().startsWith(root.toRealPath());
-            } catch (IOException failure) {
-                return false;
-            }
-        }
-        Path probe = abs;
-        while (probe != null && needsExtended(probe)) {
-            probe = probe.getParent();
-        }
-        Path rootBase = root;
-        while (rootBase != null && needsExtended(rootBase)) {
-            rootBase = rootBase.getParent();
-        }
-        if (probe == null || rootBase == null) {
+        Path parent = abs.getParent();
+        if (parent == null) {
             return false;
         }
         try {
-            return probe.toRealPath().startsWith(rootBase.toRealPath());
+            return parent.toRealPath().startsWith(root.toRealPath());
         } catch (IOException failure) {
             return false;
         }

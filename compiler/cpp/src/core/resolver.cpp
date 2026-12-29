@@ -78,7 +78,11 @@ void append_read_bytes(std::string* out, const char* chunk, std::size_t count, b
 fs::path extended_path(const fs::path& path) {
 #ifdef _WIN32
   const fs::path::string_type& native = path.native();
-  if (native.size() >= 4 && native.compare(0, 4, LR"(\\?\)") == 0) return path;
+  // \\?\ (Win32 verbatim) and \??\ (native NT) are both already extended spellings:
+  // prefixing either again would point at a non-existent name (F46-03).
+  if (native.size() >= 4
+      && (native.compare(0, 4, LR"(\\?\)") == 0
+          || native.compare(0, 4, LR"(\??\)") == 0)) return path;
   if (!path.is_absolute()) return path;
   if (native.size() >= 2 && native[0] == L'\\' && native[1] == L'\\') {
     return fs::path(LR"(\\?\UNC\)" + native.substr(2));
