@@ -1,0 +1,10 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Discuss alternatives here. Link a feature issue once the change is concrete.
+        Remove private data from examples and attachments. [Support](https://github.com/gt6-modern/texel/blob/master/SUPPORT.md) · [中文](https://github.com/gt6-modern/texel/blob/master/SUPPORT.zh-CN.md)
+  - type: textarea
+    attributes:
+      label: 场景与取舍 / Use case and trade-offs
+      description: Who needs this and how would it affect PXL compatibility or existing tools?

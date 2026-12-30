@@ -1,6 +1,11 @@
 
 ## Summary
 
+<!-- Review the full diff and attachments against AGENTS.md before requesting review.
+     If you use AI, have it check and fix its own changes first. Recheck revisions.
+     Credit human authors, omit AI signatures and redact private data.
+     Link the issue or discussion if applicable. Report remaining gaps below. -->
+
 ## Specification and corpus
 - [ ] Normative specification updated first, if behavior changed
 - [ ] Positive and negative conformance cases added or updated

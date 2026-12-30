@@ -5,7 +5,9 @@ labels: ["bug"]
 body:
   - type: markdown
     attributes:
-      value: "Please search existing issues and do not include secrets."
+      value: |
+        Search existing issues first. Use a minimal shareable PNG or PXL input. Redact private filenames, metadata, paths and credentials. For suspected vulnerabilities use private reporting.
+        [Contributing](https://github.com/gt6-modern/texel/blob/master/CONTRIBUTING.md) · [Support](https://github.com/gt6-modern/texel/blob/master/SUPPORT.md)
 
   - type: textarea
     id: reproduction

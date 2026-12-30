@@ -13,6 +13,20 @@ Thank you for improving Texel. By participating, you agree to the [Code of Condu
 4. Add no production runtime dependency. A release-tool dependency requires an explicit decision record.
 5. Preserve deterministic output and report exactly which checks were run.
 
+## Before submitting
+
+Review the final diff, including new files, commit messages and attachments. If you use AI, have it run the [self-review](AGENTS.md#self-review-before-handoff) first. Check the result yourself and repeat affected checks after revisions. Record relevant evidence and gaps in the PR.
+
+- **Repository.** Leave out local settings, backups, debugging output and unused patches. Preserve intentional non-canonical corpus inputs, generated fixtures and sample attribution.
+- **Documentation.** Update the existing guide. Avoid duplicate instructions, personal work logs and unconfirmed claims. Keep both public languages aligned with the normative Chinese specification.
+- **Safeguards.** Check for real failure modes, preserve useful diagnostics and avoid redundant checks or hidden failures. Preserve file safety, input validation and explicit format errors. Explain any new or stricter security restriction, its rationale, affected workflows and compatibility impact. Obtain explicit maintainer approval before implementing it.
+- **Scope.** Solve the current problem with the smallest adequate change. Reuse helpers within each implementation. Keep the Java and Python compilers independent. Separate unrelated refactoring. Avoid speculative abstractions, options and dependencies.
+- **Commits.** Keep one purpose per commit. Name the component and change. Credit the actual authors, preserving human co-authors, sign-offs, licenses and sources. AI tools and models may change without changing authorship. Omit tool prefixes, AI credits and generation notices.
+- **Comments.** Explain non-obvious constraints and trade-offs. Remove boilerplate and stale explanations. Keep details needed to understand pixel semantics and intentional malformed cases.
+- **Redaction.** Check patches, posts, replies, logs, screenshots and files for credentials, personal data, private paths and addresses. Use a shareable minimal input and retain the relevant command, versions and error.
+
+Use Discussions for questions and early design ideas. Search existing threads, use the [issue forms](https://github.com/gt6-modern/texel/issues/new/choose) for actionable reports and link related work. See [support](SUPPORT.md) for details.
+
 ## Development setup
 
 - Python 3.8 or newer

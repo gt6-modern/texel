@@ -1,0 +1,10 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Verify the release link, version and compatibility claims.
+        Remove private data from examples and attachments. [Support](https://github.com/gt6-modern/texel/blob/master/SUPPORT.md) · [中文](https://github.com/gt6-modern/texel/blob/master/SUPPORT.zh-CN.md)
+  - type: textarea
+    attributes:
+      label: 变更与影响 / Changes and impact
+      description: What changed, who is affected, and what should users do? Link the release or decision.

@@ -1,0 +1,10 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share a minimal input you can publish and mark the answer that works.
+        Remove private data from examples and attachments. [Support](https://github.com/gt6-modern/texel/blob/master/SUPPORT.md) · [中文](https://github.com/gt6-modern/texel/blob/master/SUPPORT.zh-CN.md)
+  - type: textarea
+    attributes:
+      label: 问题与环境 / Question and environment
+      description: Include the Texel version, implementation, OS, exact command and what happened.
