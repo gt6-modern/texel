@@ -8,7 +8,9 @@ budgets here. It never imports compiler production code.
 Use ``--selftest`` for version/error dispatch checks, or pass an entry document.
 """
 import json
+import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -237,11 +239,45 @@ class _DirResolver(object):
                     logical_name, actual_name = line.split("\t", 1)
                     self.spelling[logical_name] = actual_name
 
+    # -- 宿主拼写（R9-5）----------------------------------------------------
+    # Windows 上 Path.is_file()/read_bytes() 走普通 Win32 规范化，会把分量末尾的
+    # 点/空格削掉：目录项明明叫 paint.pxl.，读到的是无点兄弟 paint.pxl。目录枚举
+    # 按精确拼写匹配之后，类型判断与读取必须用同一个逐字拼写（\\?\ 扩展前缀）。
+    @staticmethod
+    def _host_text(path):
+        text = str(path)
+        if sys.platform != "win32" or text.startswith("\\\\?\\"):
+            return text
+        # 不能用 os.path.abspath/normpath：它们会把分量末尾的点/空格削掉（正是本修复
+        # 要绕开的 Win32 规范化）。只做前缀补全。
+        if not os.path.isabs(text):
+            text = os.path.join(os.getcwd(), text)
+        return "\\\\?\\" + text
+
+    @classmethod
+    def _is_dir(cls, path):
+        try:
+            return stat.S_ISDIR(os.stat(cls._host_text(path)).st_mode)
+        except OSError:
+            return False
+
+    @classmethod
+    def _is_file(cls, path):
+        try:
+            return stat.S_ISREG(os.stat(cls._host_text(path)).st_mode)
+        except OSError:
+            return False
+
+    @classmethod
+    def _read_bytes(cls, path):
+        with open(cls._host_text(path), "rb") as stream:
+            return stream.read()
+
     def read(self, logical):
         actual = self.spelling.get(logical, logical)
         if actual != logical:
             target = self.base.joinpath(*actual.split("/"))
-            if target.is_file():
+            if self._is_file(target):
                 _fail("PXL008", "依赖的实际拼写与逻辑路径不符: %s" % logical)
             _fail("PXL009", "依赖不存在: %s" % logical)
         # 逐段按目录项的真实拼写匹配(与 C++/Java resolver 同判据):精确命中才 OK;
@@ -252,14 +288,14 @@ class _DirResolver(object):
             _fail("PXL009", "依赖不存在: %s" % logical)
         if status == "folded":
             _fail("PXL008", "依赖的实际拼写与逻辑路径不符: %s" % logical)
-        return target.read_bytes()
+        return self._read_bytes(target)
 
     def _walk(self, segments):
         """显式栈深度优先:精确分支优先,折叠兄弟项按名字排序;返回 (status, path)。
 
         不用递归:合法逻辑路径最长 4096 字节,段数可以远超 Python 的递归预算。"""
         def candidates(current, segment):
-            if not current.is_dir():
+            if not self._is_dir(current):
                 return []
             names = sorted(item.name for item in current.iterdir())
             out = []
@@ -283,7 +319,7 @@ class _DirResolver(object):
             folded_any = frame[2] or is_folded
             index = frame[1]
             if index + 1 == len(segments):
-                if nxt.is_file():
+                if self._is_file(nxt):
                     return ("folded" if folded_any else "ok", nxt)
                 continue
             child = candidates(nxt, segments[index + 1])

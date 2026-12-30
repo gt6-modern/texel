@@ -203,12 +203,24 @@ public final class PxlCompiler {
         private final String kind;
         private final String logicalPath;
         private final String sha256;
+        /** 实际读取的宿主文件拼写（尾点/扩展路径冲突判定用；旧调用方为 null）。 */
+        private final String hostPath;
 
         Dependency(String role, String kind, String logicalPath, String sha256) {
+            this(role, kind, logicalPath, sha256, null);
+        }
+
+        Dependency(String role, String kind, String logicalPath, String sha256, String hostPath) {
             this.role = role;
             this.kind = kind;
             this.logicalPath = logicalPath;
             this.sha256 = sha256;
+            this.hostPath = hostPath;
+        }
+
+        /** 实际读取时的宿主拼写（例如 Windows 的 \\?\...paint.pxl.）；无记录时为 null。 */
+        public String hostPath() {
+            return hostPath;
         }
 
         public String role() {
@@ -914,7 +926,7 @@ public final class PxlCompiler {
                 if (files.add(logicalPath)) {
                     fileBudget.add(1L, logicalPath, chainOf(logicalPath));
                 }
-                recordFile(role, kind, logicalPath, content);
+                recordFile(role, kind, logicalPath, content, result.hostPath());
                 return content;
             }
             if (status == AssetResolver.Status.TOO_LARGE) {
@@ -933,11 +945,12 @@ public final class PxlCompiler {
             throw fail(Codes.PXL008, "依赖路径不符合逻辑路径的实际拼写: " + logicalPath);
         }
 
-        private void recordFile(String role, String kind, String logicalPath, byte[] raw) {
+        private void recordFile(String role, String kind, String logicalPath, byte[] raw,
+                String hostPath) {
             if (manifest.containsKey(logicalPath)) {
                 return;
             }
-            manifest.put(logicalPath, new Dependency(role, kind, logicalPath, sha256(raw)));
+            manifest.put(logicalPath, new Dependency(role, kind, logicalPath, sha256(raw), hostPath));
         }
 
         List<Dependency> manifest() {
@@ -1006,26 +1019,73 @@ public final class PxlCompiler {
         if (candidate == null || assetRoot == null || dependencies == null) {
             return null;
         }
-        java.nio.file.Path target = realPath(candidate);
+        String targetKey = identityKey(candidate);
+        boolean targetVerbatim = isVerbatimText(candidate);
         for (Dependency item : dependencies) {
-            java.nio.file.Path source =
-                    realPath(new java.io.File(assetRoot, item.logicalPath()).getPath());
-            if (target.equals(source)) {
+            // R9-3：以 resolver 实际读到的宿主拼写为准（尾点叶文件在 Windows 上需要 \\?\
+            // 拼写；用 logicalPath 重建会把 paint.pxl. 折成无点兄弟）。没有记录时退回旧做法。
+            String sourceText = item.hostPath();
+            if (sourceText == null) {
+                sourceText = new java.io.File(assetRoot, item.logicalPath()).getPath();
+            }
+            if (targetKey.equals(identityKey(sourceText))) {
                 return item.logicalPath();
             }
             // 路径相等只能抓住"同一个目录项"。硬链接是**另一个目录项指向同一个 inode**，
             // 路径绝不相等，但写入会截断同一份内容——所以必须再按文件身份比一次。
-            if (java.nio.file.Files.exists(target) && java.nio.file.Files.exists(source)) {
-                try {
-                    if (java.nio.file.Files.isSameFile(target, source)) {
-                        return item.logicalPath();
+            // NIO 会剥掉 \\?\ 前缀，尾点文件的 toPath() 会折成无点兄弟，故 verbatim
+            // 拼写不走 isSameFile，只按上面的逐字键判定。
+            if (!targetVerbatim && !isVerbatimText(sourceText)) {
+                java.nio.file.Path target = realPath(candidate);
+                java.nio.file.Path source = realPath(sourceText);
+                if (java.nio.file.Files.exists(target) && java.nio.file.Files.exists(source)) {
+                    try {
+                        if (java.nio.file.Files.isSameFile(target, source)) {
+                            return item.logicalPath();
+                        }
+                    } catch (java.io.IOException ignored) {
+                        // 身份查不出来就退化为路径比较（上面的判断已经做过）。
                     }
-                } catch (java.io.IOException ignored) {
-                    // 身份查不出来就退化为路径比较（上面的判断已经做过）。
                 }
             }
         }
         return null;
+    }
+
+    /** Windows verbatim (\\?\ / //?/) 或原生 NT 拼写：关闭了 Win32 名字规范化。 */
+    private static boolean isVerbatimText(String path) {
+        return path.startsWith("\\\\?\\") || path.startsWith("//?/")
+                || path.startsWith("\\??\\");
+    }
+
+    /**
+     * 冲突判定的规范化键：verbatim 拼写保留分量末尾的点/空格（\??\ 与 \\?\ 视为同一
+     * 逐字命名空间）；普通拼写走 toRealPath（展开链接并归一宿主大小写），不存在时退化为
+     * 绝对 + normalize。
+     */
+    private static String identityKey(String path) {
+        if (isVerbatimText(path)) {
+            String text = path;
+            if (text.startsWith("//?/")) {
+                text = "\\\\?\\" + text.substring(4);
+            }
+            String rest = text.substring(4).replace('/', '\\');
+            if (rest.startsWith("UNC\\")) {
+                rest = "\\\\" + rest.substring(4);
+            }
+            // 与普通拼写共用同一命名空间：\\?\...\entry.pxl 与解析后的 entry.pxl 是
+            // 同一个文件；而尾点（\...\paint.pxl.）保留在键里，不会和无点兄弟相等。
+            return foldCase(rest);
+        }
+        return foldCase(realPath(path).toString());
+    }
+
+    private static final boolean WINDOWS = System.getProperty("os.name", "")
+            .toLowerCase(java.util.Locale.ROOT).startsWith("windows");
+
+    /** 只在 Windows 上折叠大小写：POSIX 上 A.pxl 与 a.pxl 是两个文件。 */
+    private static String foldCase(String text) {
+        return WINDOWS ? text.toLowerCase(java.util.Locale.ROOT) : text;
     }
 
     /** 真实路径（存在时解符号链接并归一大小写）；不存在时退化为"绝对 + normalize"。 */

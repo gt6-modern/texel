@@ -266,6 +266,18 @@ class PublishDirectory {
   bool pin(const std::filesystem::path& target, std::string* failure) {
     original_ = target.parent_path();
     if (original_.empty()) original_ = ".";
+#ifdef _WIN32
+    // R9-1: Win32 parses a component as an intermediate component differently
+    // from a path that ends at it. "dir..\\out.png" resolves the directory
+    // "dir..", while CreateFileW("dir..") opens "dir". Appending a separator
+    // makes the directory open follow the same normalization path as the
+    // full output target, so staging, the lock file and the final replace all
+    // live in the directory Win32 actually selects for the target.
+    const auto& native = original_.native();
+    if (!native.empty() && native.back() != L'\\' && native.back() != L'/') {
+      original_ += L'\\';
+    }
+#endif
     if (pin()) return true;
     *failure = path_text(original_) + ": 无法固定输出目录";
     return false;
@@ -275,8 +287,12 @@ class PublishDirectory {
     auto leaf = path.filename();
 #ifdef _WIN32
     // The pinned path uses Win32's extended syntax, which otherwise preserves
-    // suffixes that ordinary DOS paths strip.
-    if (path.native().compare(0, 4, LR"(\\?\)") != 0) {
+    // suffixes that ordinary DOS paths strip. Native NT \??\ is the same
+    // verbatim namespace as \\?\ (R9-2), so it must not drop dots either.
+    const auto& native = path.native();
+    const bool verbatim = native.compare(0, 4, LR"(\\?\)") == 0
+        || native.compare(0, 4, LR"(\??\)") == 0;
+    if (!verbatim) {
       auto spelling = leaf.native();
       const auto last = spelling.find_last_not_of(L". ");
       if (last != std::wstring::npos) leaf = spelling.substr(0, last + 1);
@@ -531,8 +547,9 @@ std::filesystem::path realish(const std::filesystem::path& path) {
   // 剥掉这个前缀，随后 comparable_spelling 就按普通路径去尾点，把两个不同文件判成同一个。
   // verbatim 路径已经是绝对且不做规范化的，直接原样保留。
   const std::filesystem::path::string_type& native = path.native();
-  if (native.size() >= 4 && native[0] == L'\\' && native[1] == L'\\'
-      && native[2] == L'?' && native[3] == L'\\') {
+  if (native.size() >= 4 && native[0] == L'\\'
+      && ((native[1] == L'\\' && native[2] == L'?' && native[3] == L'\\')
+          || (native[1] == L'?' && native[2] == L'?' && native[3] == L'\\'))) {
     return path;
   }
 #endif
@@ -592,6 +609,12 @@ NativeKey comparable_spelling(const std::filesystem::path& path, bool verbatim_h
   } else if (text.size() >= 4 && text.compare(0, 4, LR"(\\?\)") == 0) {
     text = text.substr(4);
     verbatim = true;
+  } else if (text.size() >= 8 && text.compare(0, 8, LR"(\??\UNC\)") == 0) {
+    text = LR"(\\)" + text.substr(8);
+    verbatim = true;
+  } else if (text.size() >= 4 && text.compare(0, 4, LR"(\??\)") == 0) {
+    text = text.substr(4);
+    verbatim = true;
   }
   NativeKey folded;
   folded.reserve(text.size());
@@ -634,6 +657,12 @@ NativeString strip_verbatim_prefix(const NativeString& native, bool* verbatim) {
     text = LR"(\\)" + text.substr(8);
     flag = true;
   } else if (text.size() >= 4 && text.compare(0, 4, LR"(\\?\)") == 0) {
+    text = text.substr(4);
+    flag = true;
+  } else if (text.size() >= 8 && text.compare(0, 8, LR"(\??\UNC\)") == 0) {
+    text = LR"(\\)" + text.substr(8);
+    flag = true;
+  } else if (text.size() >= 4 && text.compare(0, 4, LR"(\??\)") == 0) {
     text = text.substr(4);
     flag = true;
   }
@@ -766,8 +795,9 @@ std::filesystem::path lock_path(const std::filesystem::path& target) {
   bool verbatim = false;
 #ifdef _WIN32
   const NativeString& native = target.native();
-  verbatim = native.size() >= 4 && native[0] == L'\\' && native[1] == L'\\'
-      && native[2] == L'?' && native[3] == L'\\';
+  verbatim = native.size() >= 4 && native[0] == L'\\'
+      && ((native[1] == L'\\' && native[2] == L'?' && native[3] == L'\\')
+          || (native[1] == L'?' && native[2] == L'?' && native[3] == L'\\'));
 #endif
   return target.parent_path() /
       (".texel-lock." + native_key_bytes_hex(comparable_spelling(target.filename(), verbatim)));
@@ -1202,12 +1232,52 @@ bool uses_internal_namespace(const std::filesystem::path& path) {
   return false;
 }
 
+// R9-1：Win32 只在路径分量后面还有分隔符时按“中间分量”的规则解析（dir..\\out.png
+// 里的 dir.. 是字面目录 dir..，而 CreateFileW/CreateDirectoryW 单独打开或创建 dir.. 会
+// 命中无点的 dir）。建目录必须对每个前缀带上尾随分隔符，才能建出完整目标路径真正使用的
+// 那一层。扩展/原生 NT 前缀本身已是逐字语义，直接用 create_directories。
+bool create_parent_directories(const std::filesystem::path& parent, std::error_code* failure) {
+#ifdef _WIN32
+  const NativeString& native = parent.native();
+  const bool verbatim = native.size() >= 4 && native[0] == L'\\'
+      && ((native[1] == L'\\' && native[2] == L'?' && native[3] == L'\\')
+          || (native[1] == L'?' && native[2] == L'?' && native[3] == L'\\'));
+  if (verbatim) {
+    std::filesystem::create_directories(parent, *failure);
+    return !*failure;
+  }
+  // 不能用 std::filesystem::absolute：它的 GetFullPathNameW 会把分量末尾的点/空格削掉
+  // （fresh.. -> fresh），也就建错了目录。原生 parent 本身已是输出路径的父目录拼写，
+  // 直接按它的分量逐级创建。
+  std::filesystem::path absolute = parent;
+  const std::filesystem::path root = absolute.root_path();
+  std::filesystem::path current = root;
+  for (const auto& component : absolute.relative_path()) {
+    current /= component;
+    NativeString prefix = current.native();
+    if (prefix.empty() || (prefix.back() != L'\\' && prefix.back() != L'/')) {
+      prefix.push_back(L'\\');
+    }
+    if (CreateDirectoryW(prefix.c_str(), nullptr) != 0) continue;
+    const DWORD error = GetLastError();
+    if (error == ERROR_ALREADY_EXISTS) continue;
+    *failure = std::error_code(static_cast<int>(error), std::system_category());
+    return false;
+  }
+  return true;
+#else
+  std::filesystem::create_directories(parent, *failure);
+  return !*failure;
+#endif
+}
+
 int ensure_output_parent(const std::filesystem::path& target) {
   const auto parent = target.parent_path();
   if (parent.empty()) return 0;
   std::error_code code;
-  std::filesystem::create_directories(parent, code);
-  if (code) return io_failure("CLI003", path_text(parent) + ": 无法创建输出目录: " + texel::error_message_utf8(code));
+  if (!create_parent_directories(parent, &code)) {
+    return io_failure("CLI003", path_text(parent) + ": 无法创建输出目录: " + texel::error_message_utf8(code));
+  }
   return 0;
 }
 

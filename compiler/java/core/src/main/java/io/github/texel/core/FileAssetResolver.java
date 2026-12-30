@@ -354,7 +354,7 @@ public final class FileAssetResolver implements AssetResolver {
                     return Result.tooLarge(false);
                 }
             }
-            return Result.ok(Files.readAllBytes(real));
+            return Result.ok(Files.readAllBytes(real), real.toString());
         } catch (NoSuchFileException missing) {
             // 悬垂的外链仍必须报 ESCAPE，与其目标存在时相同。
             return Result.of(danglingEscapes(current) ? Status.ESCAPE : Status.MISSING);
@@ -614,7 +614,7 @@ public final class FileAssetResolver implements AssetResolver {
                     return Result.tooLarge(false);
                 }
             }
-            return Result.ok(readAllBytes(file));
+            return Result.ok(readAllBytes(file), file.getPath());
         } catch (java.io.FileNotFoundException missing) {
             if (!file.exists()) {
                 return Result.of(Status.MISSING);

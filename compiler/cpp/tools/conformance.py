@@ -2444,10 +2444,12 @@ def select_profile(profile):
         if len(cells) != 4:
             raise SystemExit("profiles.tsv 不是四列: " + line)
         name, suite, action, case = cells
+        # 公共选择器（spec/conformance/tools/profile_select.py）只认 base 与 components；
+        # "v1" 只是本 runner 内部的目录名，不是合法 suite 名（R9-4）。
+        if suite not in ("base", "components"):
+            raise SystemExit("profiles.tsv 引用了不存在的 suite: " + suite)
         if suite == "components":
             suite = "v1"
-        if suite not in ("base", "v1"):
-            raise SystemExit("profiles.tsv 引用了不存在的 suite: " + suite)
         if action not in ("include_all", "include", "exclude"):
             raise SystemExit("profiles.tsv 的 action 非法: " + action)
         if action == "include_all" and case != "-":
@@ -2475,7 +2477,15 @@ def select_profile(profile):
     # 精确 include/exclude 必须指向该 suite 索引里真实存在的 case:过期条目不能静默忽略,
     # 否则档案声明的集合与实际跑的集合不一致(与 spec/conformance/tools/profile_select.py 同判据)。
     for suite, bucket in selection.items():
+        index = CONF / ("CASES.tsv" if suite == "base" else "v1/CASES.tsv")
+        if not index.is_file():
+            # 公共选择器要求每个被选中的套件都有索引（R9-4：缺失索引时此前静默
+            # 当成空集合，include_all 反而放行所有发现的用例）。
+            raise SystemExit("profiles.tsv 引用了缺少索引的 suite: " + suite
+                             + " (" + str(index) + ")")
         known = set(case for case, _cells in _index_rows(suite))
+        if bucket["include_all"] and not known:
+            raise SystemExit("profiles.tsv 选中了空索引的 suite: " + suite)
         for case in sorted(bucket["include"] | bucket["exclude"]):
             if case not in known:
                 raise SystemExit("profiles.tsv 引用了不存在的 case: " + suite + "/" + case)
@@ -2509,7 +2519,9 @@ def _profile_selected(suite, case_dir, selection):
     if key in bucket["include"]:
         return True
     if bucket["include_all"]:
-        return key in known or rel not in known
+        # 只包含索引登记过的用例（批成员已上溯到批父目录）；未登记的目录即使被发现
+        # 也不属于档案声明的集合（R9-4：旧条件 rel not in known 恒真会多跑孤儿副本）。
+        return key in known
     return False
 
 

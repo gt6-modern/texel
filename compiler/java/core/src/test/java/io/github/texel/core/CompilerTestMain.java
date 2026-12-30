@@ -2151,7 +2151,7 @@ public final class CompilerTestMain {
      * exit 0；CI 里 grep "COMPILER_UNITS=68" 会把「66 跑 + 2 跳过」和「68 全跑」混为一谈。
      * 断言 executed + SKIPPED == 总数，并限定跳过名单，才让这个数字可信。
      */
-    private static final int EXPECTED_TOTAL = 87;
+    private static final int EXPECTED_TOTAL = 88;
 
     private static final java.util.Set<String> ALLOWED_SKIPS =
             new java.util.HashSet<String>(java.util.Arrays.asList(
@@ -2304,6 +2304,50 @@ public final class CompilerTestMain {
                 // 对照：签名正确但结构非法（只有 IHDR）→ PXL006，不是 PXL009。
                 files.put("art/tile.png", ihdrOnlyPng(1, 1));
                 expectCompileFailure("entry.pxl", files, Codes.PXL006, "有签名但缺 IDAT/IEND");
+            }
+        });
+        run("v1.conflict-source-uses-read-host-path", new Body() {
+            public void run() throws Exception {
+                // R9-3: the resolver reads paint.pxl. through an extended path; conflict
+                // detection must use that host path instead of rebuilding a plain path
+                // that Windows folds onto the paint.pxl sibling.
+                if (!System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT)
+                        .startsWith("windows")) {
+                    skipped("trailing-dot leaf files only exist on Windows NTFS");
+                }
+                java.nio.file.Path root = java.nio.file.Files.createTempDirectory("texel-dotted-alias");
+                try {
+                    String doc = currentDocument(1, 1, "[\"FF0000FF\"]", "[{\"op\":\"fill\",\"slot\":1}]");
+                    java.nio.file.Files.write(root.resolve("entry.pxl"),
+                            v1Document(1, 1, "{\"a\":{\"kind\":\"pxl\",\"path\":\"paint.pxl.\"}}",
+                                    "[{\"op\":\"stamp\",\"asset\":\"a\",\"x\":0,\"y\":0}]")
+                                    .getBytes(UTF8));
+                    java.io.File dotted = new java.io.File(
+                            "\\\\?\\" + root.toString() + "\\paint.pxl.");
+                    java.io.FileOutputStream stream = new java.io.FileOutputStream(dotted);
+                    try {
+                        stream.write(doc.getBytes(UTF8));
+                    } finally {
+                        stream.close();
+                    }
+                    java.nio.file.Files.write(root.resolve("paint.pxl"),
+                            currentDocument(1, 1, "[\"0000FFFF\"]", "[{\"op\":\"fill\",\"slot\":1}]")
+                                    .getBytes(UTF8));
+                    PxlCompiler.Compiled compiled = PxlCompiler.compile("entry.pxl",
+                            FileAssetResolver.rootedAt(root));
+                    String sibling = root.resolve("paint.pxl").toString();
+                    equal(null, PxlCompiler.conflictingSource(sibling, root.toFile(),
+                            compiled.dependencies()),
+                            "输出到无点兄弟不得误报 CLI002（那会破坏可重复构建）");
+                    equal("paint.pxl.", PxlCompiler.conflictingSource(
+                            "\\\\?\\" + root.toString() + "\\paint.pxl.", root.toFile(),
+                            compiled.dependencies()),
+                            "输出到真实带点源必须仍判冲突");
+                } finally {
+                    // 尾点文件要用扩展前缀删；NIO walk 会折到无点兄弟。
+                    new java.io.File("\\\\?\\" + root.toString() + "\\paint.pxl.").delete();
+                    deleteQuietly(root);
+                }
             }
         });
         run("v1.output-alias-covers-dependencies", new Body() {

@@ -1,0 +1,298 @@
+"""Round-9 review regressions: Win32 parent/NT prefix publishing, Java dotted conflict,
+C++ conformance profile selection, v1 reference oracle verbatim reads."""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+import uuid
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+WORK = REPO / "tests" / "_tmp"
+VB = chr(92) * 2 + chr(63) + chr(92)
+NT = chr(92) + "??" + chr(92)
+CANDIDATES = (
+    REPO / "build" / "cpp" / "Release" / "texel-compiler-cpp.exe",
+    REPO / "build" / "cpp" / "texel-compiler-cpp.exe",
+    REPO / "build" / "cpp" / "Release" / "texel-compiler-cpp",
+    REPO / "build" / "cpp" / "texel-compiler-cpp",
+)
+ENTRY = ('{"format":"PXL","version":1,"encoding":"char","width":1,"height":1,'
+         '"palette":["FF0000FF"],"layers":[{"name":"base","blend":"normal",'
+         '"ops":[{"op":"fill","slot":1}]}]}')
+
+
+def _write_verbatim(path, payload):
+    with open(VB + str(path), "wb") as stream:
+        stream.write(payload)
+
+
+def _read_verbatim(path):
+    with open(VB + str(path), "rb") as stream:
+        return stream.read()
+
+
+def _remove_tree(base):
+    stack = [VB + str(base)]
+    while stack:
+        current = stack.pop()
+        try:
+            names = os.listdir(current)
+        except OSError:
+            continue
+        if not names:
+            try:
+                os.rmdir(current)
+            except OSError:
+                pass
+            continue
+        for name in names:
+            child = current + chr(92) + name
+            is_dir = False
+            try:
+                is_dir = bool(os.stat(child).st_mode & 0o040000)
+            except OSError:
+                continue
+            if is_dir:
+                stack.append(current)
+                stack.append(child)
+                break
+            try:
+                os.unlink(child)
+            except OSError:
+                pass
+        else:
+            try:
+                os.rmdir(current)
+            except OSError:
+                pass
+
+
+def _find_cpp_cli():
+    override = os.environ.get("TEXEL_CPP_CLI")
+    for candidate in ([Path(override)] if override else []) + list(CANDIDATES):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+class CppParentAndVerbatimTest(unittest.TestCase):
+    """R9-1/R9-2: dotted intermediate directories and native NT prefixes publish where Win32
+    actually resolves the full target, never into a sibling directory or sibling file."""
+
+    def setUp(self):
+        if os.name != "nt":
+            self.skipTest("Win32 尾点/尾空格目录与 verbatim 前缀只在 Windows 有意义")
+        self.cli = _find_cpp_cli()
+        if self.cli is None:
+            self.skipTest("texel-compiler-cpp 未构建")
+        WORK.mkdir(parents=True, exist_ok=True)
+        self.base = WORK / ("r9_cpp_" + uuid.uuid4().hex[:8])
+        self.base.mkdir()
+        self.root = self.base / "root"
+        self.root.mkdir()
+        (self.root / "entry.pxl").write_text(ENTRY, encoding="utf-8")
+        self.addCleanup(_remove_tree, self.base)
+
+    def _run(self, args):
+        return subprocess.run([str(self.cli)] + args,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def test_dotted_intermediate_directory_is_not_redirected_to_sibling(self):
+        # R9-1: Win32 把 dir..\out.png 的 dir.. 当字面中间目录；旧实现用 parent_path()
+        # 单独打开 dir..，命中无点的 dir，把产物写进兄弟目录。
+        os.mkdir(VB + str(self.base / "dir"))
+        # 只挑 Win32 在中间分量位置保留原名、而在单独打开父目录时会被削成 dir 的拼写。
+        names = ["dir..", "dir.. ", "dir "]
+        for name in names:
+            os.mkdir(VB + str(self.base / name))
+        for index, name in enumerate(names):
+            for option in ("-o", "--deps"):
+                leaf = "p%d-%s.file" % (index, "compile" if option == "-o" else "check")
+                target = self.base / name / leaf
+                sibling = self.base / "dir" / leaf
+                _write_verbatim(target, b"dotted data")
+                _write_verbatim(sibling, b"sibling data")
+                mode, opt = ("compile", "-o") if option == "-o" else ("check", "--deps")
+                completed = self._run([mode, "entry.pxl", "--asset-root", str(self.root),
+                                       opt, str(target)])
+                self.assertEqual(0, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+                data = _read_verbatim(target)
+                if opt == "-o":
+                    self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+                else:
+                    self.assertIn(b"entry\tpxl\tentry.pxl", data)
+                self.assertEqual(b"sibling data", _read_verbatim(sibling),
+                                 name + " / " + opt + ": 兄弟目录不得被改写")
+
+    def test_missing_dotted_parent_is_created_literally(self):
+        # R9-1 建目录侧：dir.. 不存在时，必须建出字面的 dir.. 目录而不是无点 dir。
+        out = self.base / "fresh.." / "out.png"
+        completed = self._run(["compile", "entry.pxl", "--asset-root", str(self.root),
+                               "-o", str(out)])
+        self.assertEqual(0, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+        self.assertTrue(_read_verbatim(out).startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertFalse((self.base / "fresh").exists(), "不得创建无点的兄弟目录")
+        self.assertIn("fresh..", os.listdir(VB + str(self.base)))
+
+    def test_native_nt_prefix_keeps_trailing_dot_leaf(self):
+        # R9-2: \??\ 与 \\?\ 同为逐字命名空间；旧实现只认 \\?\，把 out.png. 剥成
+        # out.png，Win32 打开带点文件、C++ 却改写无点兄弟。
+        for option in ("-o", "--deps"):
+            stem = "nt-" + ("out" if option == "-o" else "deps")
+            dotted = self.base / (stem + ".file.")
+            sibling = self.base / (stem + ".file")
+            _write_verbatim(dotted, b"dotted data")
+            _write_verbatim(sibling, b"sibling data")
+            mode, opt = ("compile", "-o") if option == "-o" else ("check", "--deps")
+            completed = self._run([mode, "entry.pxl", "--asset-root", str(self.root),
+                                   opt, NT + str(dotted)])
+            self.assertEqual(0, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+            data = _read_verbatim(dotted)
+            if opt == "-o":
+                self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"), option)
+            else:
+                self.assertIn(b"entry\tpxl\tentry.pxl", data)
+            self.assertEqual(b"sibling data", _read_verbatim(sibling),
+                             option + ": 无点兄弟不得被改写")
+
+
+class CppConformanceProfileSelectionTest(unittest.TestCase):
+    """R9-4: profile mode follows spec/conformance/tools/profile_select.py semantics."""
+
+    def setUp(self):
+        self.tmp = WORK / ("r9_profile_" + uuid.uuid4().hex[:8])
+        (self.tmp / "cases").mkdir(parents=True)
+        (self.tmp / "v1" / "cases").mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, str(self.tmp), True)
+
+    def _write_case(self, name):
+        case = self.tmp / "v1" / "cases" / name
+        case.mkdir()
+        (case / "entry.pxl").write_text(ENTRY, encoding="utf-8")
+
+    def _run_runner(self):
+        return subprocess.run(
+            [sys.executable, str(REPO / "compiler" / "cpp" / "tools" / "conformance.py"),
+             "--conformance-dir", str(self.tmp), "--profile", "pxl-v1", "--list"],
+            cwd=str(REPO), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def _index(self, case_names):
+        lines = ["case\tform\tdefect\texpected\tnotes"]
+        for name in case_names:
+            lines.append(name + "\tsingle\t-\tentry.pxl,pixels\tn")
+        (self.tmp / "v1" / "CASES.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def test_orphan_directory_not_registered_in_index_is_not_selected(self):
+        self._index(["single-fill-4x4"])
+        self._write_case("single-fill-4x4")
+        self._write_case("orphan-copy")
+        (self.tmp / "profiles.tsv").write_text("pxl-v1\tcomponents\tinclude_all\t-\n",
+                                               encoding="utf-8")
+        completed = self._run_runner()
+        self.assertEqual(0, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+        self.assertTrue(completed.stdout.decode("utf-8").strip().startswith("total 1 {"),
+                        completed.stdout)
+
+    def test_selected_suite_without_index_is_rejected(self):
+        self._write_case("single-fill-4x4")
+        (self.tmp / "profiles.tsv").write_text(
+            "pxl-v1\tcomponents\tinclude_all\t-\npxl-v1\tbase\tinclude_all\t-\n",
+            encoding="utf-8")
+        completed = self._run_runner()
+        self.assertNotEqual(0, completed.returncode)
+        self.assertNotIn(b"passed 1", completed.stdout)
+
+    def test_unknown_v1_suite_alias_is_rejected(self):
+        self._index(["single-fill-4x4"])
+        self._write_case("single-fill-4x4")
+        (self.tmp / "profiles.tsv").write_text("pxl-v1\tv1\tinclude_all\t-\n",
+                                               encoding="utf-8")
+        completed = self._run_runner()
+        self.assertNotEqual(0, completed.returncode)
+        self.assertNotIn(b"passed 1", completed.stdout)
+
+
+class V1OracleDottedAssetTest(unittest.TestCase):
+    """R9-5: the reference oracle must read the exact directory entry named by the document."""
+
+    def test_dotted_asset_is_not_read_as_plain_sibling(self):
+        if os.name != "nt":
+            self.skipTest("尾点文件只在 Windows NTFS 上有意义")
+        sys.path.insert(0, str(REPO / "spec" / "conformance" / "v1" / "tools"))
+        sys.path.insert(0, str(REPO / "spec" / "conformance" / "tools"))
+        import compiler_render_ref as oracle
+        WORK.mkdir(parents=True, exist_ok=True)
+        base = WORK / ("r9_oracle_" + uuid.uuid4().hex[:8])
+        base.mkdir()
+        self.addCleanup(_remove_tree, base)
+        doc = {"format": "PXL", "version": 1, "width": 1, "height": 1, "encoding": "char",
+               "palette": ["FF0000FF"],
+               "layers": [{"name": "base", "blend": "normal", "ops": [{"op": "fill", "slot": 1}]}]}
+        _write_verbatim(base / "paint.pxl.", json.dumps(doc).encode("utf-8"))
+        blue = dict(doc, palette=["0000FFFF"])
+        (base / "paint.pxl").write_text(json.dumps(blue), encoding="utf-8")
+        entry = dict(doc, assets={"paint": {"kind": "pxl", "path": "paint.pxl."}},
+                     layers=[{"name": "base", "blend": "normal",
+                              "ops": [{"op": "stamp", "asset": "paint", "x": 0, "y": 0}]}])
+        (base / "entry.pxl").write_text(json.dumps(entry), encoding="utf-8")
+        rendered = oracle.render_entry(base)
+        self.assertEqual("ff0000ff", rendered[2].hex(), "oracle 必须读带点素材（红），不是蓝色兄弟")
+
+
+class JavaDottedAssetRebuildTest(unittest.TestCase):
+    """R9-3: Java conflicts must use the resolver's actual host path; repeated builds stay green."""
+
+    def setUp(self):
+        if os.name != "nt":
+            self.skipTest("尾点素材只在 Windows NTFS 上有意义")
+        cli_jar = REPO / "compiler" / "java" / "cli" / "build" / "libs" / "cli-0.1.0.jar"
+        core_jar = REPO / "compiler" / "java" / "core" / "build" / "libs" / "core-0.1.0.jar"
+        if not cli_jar.is_file() or not core_jar.is_file():
+            self.skipTest("Java jars 未构建")
+        self.cp = str(cli_jar) + ";" + str(core_jar)
+        WORK.mkdir(parents=True, exist_ok=True)
+        self.base = WORK / ("r9_java_" + uuid.uuid4().hex[:8])
+        self.base.mkdir()
+        self.addCleanup(_remove_tree, self.base)
+
+    def _run_java(self, args):
+        return subprocess.run(["java", "-cp", self.cp, "io.github.texel.cli.Main"] + args,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def test_repeated_compile_and_check_with_dotted_asset(self):
+        doc = {'format': 'PXL', 'version': 1, 'width': 1, 'height': 1, 'encoding': 'char',
+               'palette': ['FF0000FF'],
+               'layers': [{'name': 'base', 'blend': 'normal', 'ops': [{'op': 'fill', 'slot': 1}]}]}
+        entry = dict(doc, assets={'paint': {'kind': 'pxl', 'path': 'paint.pxl.'}},
+                     layers=[{'name': 'base', 'blend': 'normal',
+                              'ops': [{'op': 'stamp', 'asset': 'paint', 'x': 0, 'y': 0}]}])
+        for mode in ("compile", "check"):
+            folder = self.base / mode
+            folder.mkdir()
+            (folder / "entry.pxl").write_text(json.dumps(entry), encoding="utf-8")
+            target = folder / "paint.pxl"
+            source = folder / "paint.pxl."
+            _write_verbatim(source, json.dumps(doc).encode("utf-8"))
+            before = hashlib.sha256(_read_verbatim(source)).hexdigest()
+            args = [mode, "entry.pxl", "--asset-root", str(folder),
+                    "-o" if mode == "compile" else "--deps", str(target)]
+            for attempt in (1, 2):
+                completed = self._run_java(args)
+                self.assertEqual(0, completed.returncode,
+                                 "%s #%d: %s" % (mode, attempt,
+                                                 completed.stderr.decode("utf-8", "replace")))
+                self.assertEqual(before, hashlib.sha256(_read_verbatim(source)).hexdigest())
+            data = target.read_bytes()
+            if mode == "compile":
+                self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+            else:
+                self.assertIn(b"entry\tpxl\tentry.pxl", data)
+
+
+if __name__ == "__main__":
+    unittest.main()
