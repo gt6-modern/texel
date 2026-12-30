@@ -623,41 +623,35 @@ def conflicting_source(candidate, asset_root, dependencies):
     """
     if candidate is None or asset_root is None or dependencies is None:
         return None
-    try:
-        target_key, target_id = host_identity(candidate)
-    except (OSError, RuntimeError, ValueError):
-        # ValueError = 宿主不接受这个路径（Windows 的 NUL、超长路径等）：不是"不冲突"，
-        # 而是"这条路径根本用不了"。返回 None 让写入阶段把它报成受控的 I/O 失败，
-        # 而不是在这里抛 traceback（审查 P2）。
-        return None
+    # F51-01：这里不吞 OSError/ValueError。取不到目标/源的身份不等于“不冲突”，
+    # 调用方必须把它报成受控 I/O 错误并拒绝写出。
+    target_key, target_id = host_identity(candidate)
     try:
         target = Path(candidate).resolve()
     except (OSError, RuntimeError, ValueError):
         target = None
     for item in dependencies:
-        try:
-            host = getattr(item, "host_path", None)
-            if host is not None:
-                # 以编译时真正打开的宿主文件为准（F45-02）：host_path 是 resolver 实际读到的
-                # 扩展路径；候选则按 CLI 实际发布时的 Path(candidate) 语义取真实身份。
-                source_key, source_id = host_identity(host)
-                if target_id is not None and source_id is not None:
-                    # 两边都真实存在：只认宿主身份。路径键可能把 Win32 会区分开的两个
-                    # 目录项混为一谈（F50-01/02），而 (dev, ino) 相同才是真覆盖。
-                    if target_id == source_id:
-                        return item.logical_path
-                    continue
-                if target_id is None and source_id is not None:
-                    # 候选路径还没有对应的目录项：os.replace 只会新建一个名字，改不了
-                    # 任何已存在的源（F49-01）。若它会解析到已有文件，上面的 os.stat
-                    # 就已拿到身份，不会走到这里。
-                    continue
-                # 身份不可得（例如源宿主文件已消失）时才退回路径键比较。
-                if target_key == source_key:
+        host = getattr(item, "host_path", None)
+        if host is not None:
+            # 以编译时真正打开的宿主文件为准（F45-02）：host_path 是 resolver 实际读到的
+            # 扩展路径；候选则按 CLI 实际发布时的 Path(candidate) 语义取真实身份。
+            source_key, source_id = host_identity(host)
+            if target_id is not None and source_id is not None:
+                # 两边都真实存在：只认宿主身份。路径键可能把 Win32 会区分开的两个
+                # 目录项混为一谈（F50-01/02），而 (dev, ino) 相同才是真覆盖。
+                if target_id == source_id:
                     return item.logical_path
                 continue
-            else:
-                source = (Path(asset_root) / item.logical_path).resolve()
+            if target_id is None and source_id is not None:
+                # 候选路径没有对应的目录项（含 staging 创建缺失父目录之后的最终落点）：
+                # os.replace 只会新建一个名字，改不了任何已存在的源（F49-01、F51-03）。
+                continue
+            # 身份不可得（例如源宿主文件已消失）时才退回路径键比较。
+            if target_key == source_key:
+                return item.logical_path
+            continue
+        try:
+            source = (Path(asset_root) / item.logical_path).resolve()
         except (OSError, RuntimeError, ValueError):
             continue
         if target is not None and target == source:

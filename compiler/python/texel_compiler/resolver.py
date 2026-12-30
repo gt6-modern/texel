@@ -428,34 +428,73 @@ def is_directory(path):
     return Path(raw).is_dir()
 
 
+def _final_write_path(path):
+    r"""staging 创建缺失父目录之后，这个输出路径实际命中的宿主路径（F51-03）。
+
+    已经存在的分量跟随链接解析（与内核一致）；缺失的分量会被 ``mkdir(parents=True)``
+    建成真实目录，所以 ``missing/../entry.pxl`` 里的 ``..`` 会回到父目录。
+    这里只做词法推进，不创建任何目录；最终是否存在由调用方的 ``os.stat`` 判断。
+    """
+    p = Path(str(path))
+    anchor = p.anchor
+    if anchor:
+        cur = Path(anchor)
+        parts = p.parts[len(cur.parts):]
+    else:
+        cur = Path(os.getcwd())
+        parts = p.parts
+    for part in parts:
+        if part in ("", ".", os.sep, "/"):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        nxt = cur / part
+        try:
+            os.lstat(str(nxt))
+        except (FileNotFoundError, NotADirectoryError):
+            cur = nxt
+            continue
+        try:
+            cur = _realpath(nxt)
+        except (FileNotFoundError, NotADirectoryError, RuntimeError):
+            cur = nxt
+    return cur
+
+
 def host_identity(path):
     r"""输出/源文件别名判定用的宿主身份：(规范比较键, (dev, ino) 或 None)。
 
-    按**调用方给的拼写**解析：普通拼写里分量末尾的点会被 Win32 规范化掉，扩展拼写
-    保留（与写文件时实际命中的目录项一致）；比较键去掉扩展前缀并做大小写归一，
-    因此 `\\?\E:\...\x.pxl.` 与等价的普通拼写不会因前缀不同漏判。
+    身份探测与发布阶段使用同一路径拼写：尾随 ``/``、``/.`` 与 ``//?/`` 前缀都按
+    ``Path(candidate)`` 规范化（F50-02、F51-02）；已存在路径按宿主真实 (dev, ino)
+    判定，明确缺失的路径再按 staging 会创建的父目录推算最终落点（F51-03）。
+    非缺失类的宿主错误向上抛出，不能当作“不存在”（F51-01）。
     """
     raw = str(path)
     if os.name == "nt":
-        # 与 CLI 实际发布用的 Path(candidate) 保持一致：Path 把 //?/ 这类混合拼写规范化成
-        # \\?\ 并保留尾点（F50-02）；普通拼写原样交给 Win32，不自行逐段削点——Win32 对
-        # 中间分量的规范化与逐段 rstrip 并不相同（F50-01）。真实身份由 os.stat 给出。
-        text = str(Path(raw))
-        if text.startswith(NT_PREFIX):
-            text = _to_extended_text(text)
+        text = _to_extended_text(raw) if raw.startswith(NT_PREFIX) else str(Path(raw))
     else:
-        text = raw
+        text = str(Path(raw))
     try:
         info = os.stat(text)
-        identity = (info.st_dev, info.st_ino)
-    except (OSError, ValueError):
-        # 路径尚不存在（典型：还未创建的输出）：只有路径键可用，没有文件身份。
-        return _plain(text), None
+    except (FileNotFoundError, NotADirectoryError):
+        info = None
+    if info is not None:
+        try:
+            resolved = _realpath(text)
+        except (FileNotFoundError, NotADirectoryError, RuntimeError):
+            resolved = Path(text)
+        return _plain(resolved), (info.st_dev, info.st_ino)
+    final = _final_write_path(text)
     try:
-        resolved = _realpath(text)
+        info = os.stat(str(final))
+    except (FileNotFoundError, NotADirectoryError):
+        return _plain(final), None
+    try:
+        resolved = _realpath(str(final))
     except (FileNotFoundError, NotADirectoryError, RuntimeError):
-        resolved = Path(text)
-    return _plain(resolved), identity
+        resolved = final
+    return _plain(resolved), (info.st_dev, info.st_ino)
 
 
 def build_memory_resolver(root_directory, spelling=None):

@@ -276,15 +276,20 @@ def _run_target(args):
 
     # PRD §13.2 CLI002:输出与清单都不得落到**入口或任何依赖**上。判定用的是本次编译的依赖
     # 清单,所以入口与全部被读到的素材一起被挡住;比较按真实路径。判在写任何文件之前。
+    # F51-01：身份查询失败（EIO/EACCES 等）不是“不冲突”，必须作为受控 I/O 失败拒绝写出。
+    candidates = []
     if deps is not None and deps != "-":
-        clash = pxlcompile.conflicting_source(deps, root, compiled.dependencies)
-        if clash is not None:
-            _note("CLI002: --deps 路径与源文件相同: " + deps + "(" + clash + ")")
-            return EXIT_USAGE
+        candidates.append(("--deps 路径", deps))
     if not check:
-        clash = pxlcompile.conflicting_source(output, root, compiled.dependencies)
+        candidates.append(("输出路径", output))
+    for label, candidate in candidates:
+        try:
+            clash = pxlcompile.conflicting_source(candidate, root, compiled.dependencies)
+        except (OSError, RuntimeError, ValueError) as failure:
+            _note("CLI003: I/O 失败: 无法确认" + label + "是否覆盖源文件: " + str(failure))
+            return EXIT_IO
         if clash is not None:
-            _note("CLI002: 输出路径与源文件相同: " + output + "(" + clash + ")")
+            _note("CLI002: " + label + "与源文件相同: " + candidate + "(" + clash + ")")
             return EXIT_USAGE
     # 输出路径上出现符号链接环时一律拒绝：环的解析依赖宿主，允许跟随会让同一
     # 输入在不同平台写到不同位置（复核第二节 + §5.4）。
@@ -315,6 +320,24 @@ def _run_target(args):
         if deps is not None and deps != "-":
             staged.append((_stage_bytes(Path(deps), compiled.manifest_text().encode("utf-8"),
                                        "deps"), Path(deps)))
+        # F51-03：staging 可能创建了缺失的父目录（例如 missing/../entry.pxl 里的 missing），
+        # 让原本 ENOENT 的目标重新解析到已有源文件上。发布前按**落盘后**的路径再确认一次
+        # 身份与冲突；有冲突或身份查询失败就丢弃暂存文件，绝不 os.replace。
+        for label, candidate in candidates:
+            try:
+                clash = pxlcompile.conflicting_source(candidate, root, compiled.dependencies)
+            except (OSError, RuntimeError, ValueError) as failure:
+                for temporary, _target in staged:
+                    _discard(temporary)
+                staged = []
+                _note("CLI003: I/O 失败: 无法确认" + label + "是否覆盖源文件: " + str(failure))
+                return EXIT_IO
+            if clash is not None:
+                for temporary, _target in staged:
+                    _discard(temporary)
+                staged = []
+                _note("CLI002: " + label + "与源文件相同: " + candidate + "(" + clash + ")")
+                return EXIT_USAGE
         _publish(staged)
         staged = []
         if deps == "-":
@@ -814,9 +837,18 @@ def _run_legacy(args):
     # 每个输出都要对**所有**入口的依赖清单比一遍，然后整批拒绝——与"输出撞输入"同一类
     # 冲突（CLI002，写任何文件之前中止），而不是只跳过撞上的那一个。
     conflicts = []
+    identity_failures = []
     for source, target, _parent, _manifest in manifests:
         for other_source, _other_target, other_parent, other_manifest in manifests:
-            clash = pxlcompile.conflicting_source(target, other_parent, other_manifest)
+            try:
+                clash = pxlcompile.conflicting_source(target, other_parent, other_manifest)
+            except (OSError, RuntimeError, ValueError) as failure:
+                # F51-01：身份查询失败不能当作“不冲突”放行。整批拒绝写入（与冲突同一
+                # 屏障），作为逐文件 I/O 失败报告，不落到裸 traceback。
+                identity_failures.append(str(source) + ": I/O 失败: 无法确认输出 "
+                                         + str(target) + " 是否覆盖源文件: " + str(failure))
+                clash = None
+                break
             if clash is not None:
                 # 码放在最前：下游按 `CLI00x` 前缀分流（2026-11-14 审查 P2），Java 侧
                 # 的批量冲突也是这个形状（`texel-compiler: CLI002: <源>: 输出 …`）。
@@ -824,16 +856,20 @@ def _run_legacy(args):
                                  + " 会覆盖 " + str(other_source) + " 的编译依赖 "
                                  + clash + "（未写入）")
                 break
-    if conflicts:
+    if conflicts or identity_failures:
         # 先把解析失败的入口说出来：冲突是用法错（exit 2），但不能因此把一个"文件本身坏了"
         # 的事实藏起来——使用者修完冲突再看下一轮，等于多跑一次。
         for source, _target in planned:
             if source in broken:
                 _note(broken[source])
+        for message in identity_failures:
+            _note(message)
         for message in conflicts:
             _note(message)
-        _note("检测到 %d 处输出覆盖编译依赖，整批未写入任何文件" % len(conflicts))
-        return EXIT_USAGE
+        if conflicts:
+            _note("检测到 %d 处输出覆盖编译依赖，整批未写入任何文件" % len(conflicts))
+            return EXIT_USAGE
+        return EXIT_BATCH_FAILED
 
     if broken:
         # 预扫失败的入口说明我们**不知道它的完整依赖集**：相位 A 在读 png 素材之前就会

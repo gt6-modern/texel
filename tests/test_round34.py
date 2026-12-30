@@ -498,6 +498,113 @@ class HugeNativeBindingTest(unittest.TestCase):
         compiled = pxlcompile.compile_target("entry.pxl", resolver, {"n": 10 ** 4300})
         self.assertEqual(bytes.fromhex("FFFFFFFF"), compiled.rgba)
 
+class HostIdentityFailureTest(unittest.TestCase):
+    """F51：身份查询失败必须拒绝写出，不能当作“不冲突”；缺失父目录的 .. 落点也要拦。"""
+
+    def setUp(self):
+        WORK.mkdir(parents=True, exist_ok=True)
+        self.root = WORK / ("r51_identity_" + uuid.uuid4().hex[:8])
+        self.root.mkdir()
+        self.entry = self.root / "entry.pxl"
+        self.entry.write_bytes(DOC.encode("utf-8"))
+        self.addCleanup(_remove_tree, self.root)
+
+    def _inject_stat_failure(self, case):
+        import errno as _errno
+        from unittest import mock
+        from texel_compiler import resolver as resolver_module
+        real_os = resolver_module.os
+        seen = []
+
+        class HostProxy(object):
+            name = os.name
+
+            def __getattr__(self, key):
+                return getattr(real_os, key)
+
+            def stat(self, path, *args, **kwargs):
+                if sys._getframe(1).f_code.co_name == "host_identity":
+                    seen.append(str(path))
+                    if case is not None and len(seen) == 1:
+                        number = getattr(_errno, case)
+                        raise OSError(number, os.strerror(number), path)
+                return real_os.stat(path, *args, **kwargs)
+
+        return mock.patch.object(resolver_module, "os", HostProxy()), seen
+
+    def _run_in_process(self, argv):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = cli.main(argv)
+        return code, err.getvalue()
+
+    def test_stat_eio_rejects_output_and_deps(self):
+        # F51-01：第一次身份 stat 抛 EIO 不是“不存在”。
+        for mode, option in (("compile", "-o"), ("check", "--deps")):
+            patcher, seen = self._inject_stat_failure("EIO")
+            with patcher:
+                code, err = self._run_in_process(
+                    [mode, "entry.pxl", "--asset-root", str(self.root), option, str(self.entry)])
+            self.assertEqual(4, code, err)
+            self.assertIn("CLI003", err)
+            self.assertNotIn("Traceback", err)
+            self.assertTrue(seen, "身份查询必须真的被调用")
+            self.assertEqual(DOC.encode("utf-8"), self.entry.read_bytes(), "源文件必须保持原样")
+            self.assertEqual(["entry.pxl"], sorted(p.name for p in self.root.iterdir()))
+
+    def test_stat_eacces_rejects_output(self):
+        patcher, seen = self._inject_stat_failure("EACCES")
+        with patcher:
+            code, err = self._run_in_process(
+                ["compile", "entry.pxl", "--asset-root", str(self.root), "-o", str(self.entry)])
+        self.assertEqual(4, code, err)
+        self.assertIn("CLI003", err)
+        self.assertEqual(DOC.encode("utf-8"), self.entry.read_bytes())
+        self.assertEqual(["entry.pxl"], sorted(p.name for p in self.root.iterdir()))
+
+    def test_conflicting_source_propagates_identity_errors(self):
+        # 核心 helper 不再吞异常返回 None（F51-01 根因）。
+        from unittest import mock
+        from texel_compiler import resolver as resolver_module
+        import texel_compiler.pxlcompile as pxlcompile_module
+
+        class Entry(object):
+            logical_path = "entry.pxl"
+            host_path = str(self.entry)
+
+        def boom(path):
+            raise OSError(5, "injected identity failure")
+
+        with mock.patch.object(pxlcompile_module, "host_identity", side_effect=boom):
+            with self.assertRaises(OSError):
+                pxlcompile.conflicting_source(str(self.entry), self.root, [Entry()])
+
+    def test_identity_failure_is_absent_after_missing_directory(self):
+        # F51-03：missing 不存在时 missing/../entry.pxl 首次 stat ENOENT；staging 会创建
+        # missing 并把落点送回已有源，因此必须在任何写出前识别为冲突、且不建目录。
+        for mode, option in (("compile", "-o"), ("check", "--deps")):
+            target = str(self.root) + os.sep + "missing" + os.sep + ".." + os.sep + "entry.pxl"
+            code, err = self._run_in_process(
+                [mode, "entry.pxl", "--asset-root", str(self.root), option, target])
+            self.assertEqual(2, code, err)
+            self.assertIn("CLI002", err)
+            self.assertEqual(DOC.encode("utf-8"), self.entry.read_bytes(), "源文件必须保持原样")
+            self.assertFalse((self.root / "missing").exists(), "拒绝前不得创建 missing 目录")
+            self.assertEqual(["entry.pxl"], sorted(p.name for p in self.root.iterdir()))
+
+    def test_trailing_slash_and_dot_spellings_rejected(self):
+        # F51-02：发布阶段 Path(candidate) 去掉尾随 / 与 /.，身份探测必须同一规范化。
+        base = str(self.root) + os.sep + "entry.pxl"
+        for spelling in (base + os.sep, base + os.sep + "."):
+            for mode, option in (("compile", "-o"), ("check", "--deps")):
+                code, err = self._run_in_process(
+                    [mode, "entry.pxl", "--asset-root", str(self.root), option, spelling])
+                self.assertEqual(2, code, err)
+                self.assertIn("CLI002", err)
+                self.assertEqual(DOC.encode("utf-8"), self.entry.read_bytes())
+                self.assertEqual(["entry.pxl"], sorted(p.name for p in self.root.iterdir()))
+
+
 
 if __name__ == "__main__":
     unittest.main()
