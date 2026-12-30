@@ -282,6 +282,14 @@ def _run_target(args):
         candidates.append(("--deps 路径", deps))
     if not check:
         candidates.append(("输出路径", output))
+    # 输出路径上出现符号链接环时一律拒绝：环的解析依赖宿主，允许跟随会让同一
+    # 输入在不同平台写到不同位置（复核第二节 + §5.4）。必须在身份查询之前判掉——
+    # 对环做 stat 拿到 ELOOP/1921，那是“拒绝写出”而不是“无法确认是否覆盖源文件”的 I/O 错。
+    for target in ((deps if deps not in (None, "-") else None),
+                   (output if not check else None)):
+        if target is not None and _symlink_cycle(target):
+            _note("CLI002: 输出路径包含符号链接环，拒绝写出: " + target)
+            return EXIT_USAGE
     for label, candidate in candidates:
         try:
             clash = pxlcompile.conflicting_source(candidate, root, compiled.dependencies)
@@ -290,13 +298,6 @@ def _run_target(args):
             return EXIT_IO
         if clash is not None:
             _note("CLI002: " + label + "与源文件相同: " + candidate + "(" + clash + ")")
-            return EXIT_USAGE
-    # 输出路径上出现符号链接环时一律拒绝：环的解析依赖宿主，允许跟随会让同一
-    # 输入在不同平台写到不同位置（复核第二节 + §5.4）。
-    for target in ((deps if deps not in (None, "-") else None),
-                   (output if not check else None)):
-        if target is not None and _symlink_cycle(target):
-            _note("CLI002: 输出路径包含符号链接环，拒绝写出: " + target)
             return EXIT_USAGE
     # 目标已经存在却**不是普通文件**（目录、设备 …）必须先挡住：走到改名那一步才发现的话，
     # 两份产物里先改名的那份已经替换成功，命令失败却留下了新产物（2026-11-20 审查 P2）。
