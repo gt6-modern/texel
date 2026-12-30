@@ -2161,7 +2161,8 @@ public final class CompilerTestMain {
                     "v1.resolver-case-sibling-fallback",
                     "v1.resolver-dotted-directory-junction-escape",
                     "v1.resolver-dotted-directory-conservative-refusal",
-                    "v1.resolver-windows-trailing-dot"));
+                    "v1.resolver-windows-trailing-dot",
+                    "v1.conflict-source-uses-read-host-path"));
 
     private static void run(String name, Body body) {
         executed++;
