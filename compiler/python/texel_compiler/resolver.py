@@ -333,6 +333,19 @@ def _to_extended_text(text):
     return text
 
 
+def publish_spelling(path):
+    r"""CLI 输出/清单路径构造前的统一宿主拼写（F54-04）。
+
+    Windows 原生 NT 前缀 ``\??\`` 与扩展前缀 ``\\?\`` 指向同一个对象，但 pathlib
+    在各 Python 版本对前者的处理不一致（会拼到 cwd 下或报 WinError 123）。冲突判定、
+    暂存与最终发布必须使用同一拼写，所以 CLI 在构造任何 Path 之前先统一。
+    """
+    text = str(path)
+    if os.name == "nt":
+        return _to_extended_text(text)
+    return text
+
+
 def _extended(path):
     r"""Windows 扩展长度路径：保留尾随点/空格，不做 Win32 名字规范化。
 

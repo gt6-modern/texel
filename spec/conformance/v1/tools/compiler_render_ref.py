@@ -276,6 +276,10 @@ def _windows_host_text(text):
             # F53-02：卷 GUID 根是合法绝对路径（\\?\Volume{GUID}\...）。去掉前缀后
             # 不能当相对路径拼到 cwd；保留卷根，只清理其后的路径分量。
             end = rest.index("}") + 1
+            # F54-02：`} 后必须紧跟根分隔符；缺少它时原路径在宿主上不存在，
+            # 不能再自动补反斜杠把它变成有效目录。
+            if end >= len(rest) or rest[end] != "\\":
+                return "\\\\?\\" + rest
             root = rest[:end]
             tail = "\\".join(_lexical_parts(rest[end:]))
             return "\\\\?\\" + root + "\\" + tail

@@ -261,6 +261,25 @@ class CppConformanceProfileSelectionTest(unittest.TestCase):
             self.assertNotIn(b"passed 1", completed.stdout)
 
 
+    def test_non_lf_separator_after_indented_comment_does_not_swallow_rows(self):
+        # F54-01：splitlines() 对齐公共选择器；\u2028/\x0c 后的有效行不能被缩进注释吞掉。
+        self._index(["red", "blue"])
+        self._write_case("red")
+        self._write_case("blue")
+        (self.tmp / "profiles.tsv").write_text(
+            "pxl-v1\tcomponents\tinclude\tred\n"
+            "\t# note\u2028pxl-v1\tcomponents\tinclude\tblue\n",
+            encoding="utf-8")
+        completed = self._run_runner()
+        self.assertEqual(0, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+        self.assertTrue(completed.stdout.decode("utf-8").strip().startswith("total 2 {"),
+                        completed.stdout)
+        # 非法结构（\x0c 不是单元格分隔符）不能被当成四列通过。
+        (self.tmp / "profiles.tsv").write_text(
+            "pxl-v1\t\x0ccomponents\tinclude_all\t-\n", encoding="utf-8")
+        completed = self._run_runner()
+        self.assertNotEqual(0, completed.returncode, "\x0c 不得被当作 tab 分隔符")
+
 class V1OracleDottedAssetTest(unittest.TestCase):
     """R9-5: the reference oracle must read the exact directory entry named by the document."""
 
@@ -361,6 +380,32 @@ class V1OracleDottedAssetTest(unittest.TestCase):
         self.assertEqual("ff0000ff", rendered[2].hex(),
                          "卷 GUID 基目录必须读同一份红色入口")
 
+
+    def test_volume_guid_without_separator_is_rejected(self):
+        # F54-02：缺少 `}` 后的根分隔符时原路径不存在，oracle 不得自动补 \ 变成有效目录。
+        if os.name != "nt":
+            self.skipTest("卷 GUID 路径只在 Windows 上有意义")
+        sys.path.insert(0, str(REPO / "spec" / "conformance" / "v1" / "tools"))
+        sys.path.insert(0, str(REPO / "spec" / "conformance" / "tools"))
+        import compiler_render_ref as oracle
+        WORK.mkdir(parents=True, exist_ok=True)
+        base = WORK / ("r9_oraclenosep_" + uuid.uuid4().hex[:8])
+        base.mkdir()
+        self.addCleanup(_remove_tree, base)
+        (base / "entry.pxl").write_text(ENTRY, encoding="utf-8")
+        drive = os.path.splitdrive(str(base))[0] + chr(92)
+        try:
+            completed = subprocess.run(["mountvol", drive, "/L"],
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as failure:
+            self.skipTest("无法取得卷 GUID: " + str(failure))
+        volume = completed.stdout.decode("utf-8", "replace").strip()
+        if completed.returncode != 0 or not volume.startswith(VB + "Volume{"):
+            self.skipTest("mountvol 未返回卷 GUID: " + volume[:60])
+        bad = volume.rstrip(chr(92)) + str(base)[len(drive):]
+        with self.assertRaises(Exception) as raised:
+            oracle.render_entry(bad)
+        self.assertIn("PXL009", str(raised.exception))
 
 class JavaDottedAssetRebuildTest(unittest.TestCase):
     """R9-3: Java conflicts must use the resolver's actual host path; repeated builds stay green."""

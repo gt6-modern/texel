@@ -2437,7 +2437,9 @@ def select_profile(profile):
         raise SystemExit("缺少 " + str(path))
     selection = {}
     seen_actions = {}
-    for line in path.read_text(encoding="utf-8").split("\n"):
+    # F54-01：与公共选择器 profile_select._read_rows 的 splitlines() 一致；
+    # 只按 \n 拆分会把 \u2028/\x0c 等换行符留在行内，导致带缩进注释吞掉后续有效行。
+    for line in path.read_text(encoding="utf-8").splitlines():
         # F53-03：与公共选择器 profile_select._read_rows 一致——空白行/带前导空白的
         # 注释都跳过，四列分别 strip 后再按档案名过滤与校验语义，避免 " pxl-v1" 这类
         # 属于当前档案的非法行被当成别的档案跳过。

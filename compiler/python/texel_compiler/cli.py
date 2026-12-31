@@ -17,7 +17,7 @@ from pathlib import Path
 
 from . import capabilities, pngenc, pxlcompile
 from .errors import PxlError
-from .resolver import FileSystemResolver, is_directory
+from .resolver import FileSystemResolver, is_directory, publish_spelling
 
 EXIT_OK = 0
 EXIT_BATCH_FAILED = 1
@@ -250,6 +250,12 @@ def _run_target(args):
         return _usage("check 不接受输出路径")
     if not check and output is None:
         return _usage("compile 需要一个显式 -o 输出路径")
+    # F54-04：原生 NT 前缀输出（\??\...）在构造 Path 之前统一成 \\?\ 逐字拼写，
+    # 否则 pathlib 会把它当相对路径拼到 cwd 下，或在实际 staging 时才报 WinError 123。
+    if output is not None:
+        output = publish_spelling(output)
+    if deps is not None and deps != "-":
+        deps = publish_spelling(deps)
     # asset root 无效是**宿主 I/O 错误**，不是「依赖缺失」：否则无效 root 与
     # 「有效 root 下入口不存在」会给出同一个码（复核第二节；后者必须保持 PXL009）。
     root_path = Path(root)
@@ -765,6 +771,8 @@ def _run_legacy(args):
     sources = sorted(set(sources), key=_sort_key)
     if output is not None and len(sources) > 1:
         return _usage("-o 只允许在恰好一个输入时使用")
+    if output is not None:
+        output = publish_spelling(output)
     # -o 的值必须先按用途判一次再用：空串会被 Path("") 当成当前目录，指向一个
     # **已存在的目录**则会一路走到「临时文件 + 改名」，把内部临时文件名和改名目标
     # 一起印给使用者，退出码还是 1（"某个文件处理失败"）。这两条在 Java 侧的批量

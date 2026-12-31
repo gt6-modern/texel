@@ -346,7 +346,8 @@ class DottedSiblingOutputTest(unittest.TestCase):
         root.mkdir(parents=True)
         entry = root / "entry.pxl"
         entry.write_bytes(DOC.encode("utf-8"))
-        dest = case / "entry.pxl."
+        # F54-03：输出与入口同父目录；旧实现若剥掉尾点就会命中入口，测试才抓得住回归。
+        dest = root / "entry.pxl."
         target = VB + str(dest)
         completed = self._run(["compile", "entry.pxl", "--asset-root", str(root), "-o", target])
         self.assertEqual(0, completed.returncode, completed.stderr)
@@ -553,6 +554,26 @@ class NtPrefixedRootTest(unittest.TestCase):
         resolver = FileSystemResolver(Path(dotted))
         self.assertEqual(("MISSING", None), resolver.fetch("entry.pxl"))
 
+
+    def test_nt_prefixed_output_and_deps_publish_literal_target_without_cwd_side_effects(self):
+        # F54-04：原生 NT 前缀输出/清单在构造 Path 前必须统一成 \\?\ 逐字拼写，
+        # 否则 staging 会把 \??\ 当相对路径拼到 cwd 下（3.8/3.9）或报 WinError 123（3.12/3.14）。
+        work = self.base / "ntout"
+        work.mkdir()
+        target = self.root / "entry.pxl."
+        completed = self._run(["compile", "entry.pxl", "--asset-root", str(self.root),
+                               "-o", self._nt(target)], work)
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertTrue(_read_dotted(target).startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(DOC.encode("utf-8"), (self.root / "entry.pxl").read_bytes())
+        self.assertEqual([], sorted(work.iterdir()), "不得在 cwd 下创建 \\??\\ 拼写出的目录树")
+        os.unlink(VB + str(target))
+        completed = self._run(["check", "entry.pxl", "--asset-root", str(self.root),
+                               "--deps", self._nt(target)], work)
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertIn(b"entry\tpxl\tentry.pxl", _read_dotted(target))
+        self.assertEqual(DOC.encode("utf-8"), (self.root / "entry.pxl").read_bytes())
+        self.assertEqual([], sorted(work.iterdir()))
 
 class HugeNativeBindingTest(unittest.TestCase):
     """B-01：原生 int 绑定超过 4300 位时不得泄漏 ValueError。"""
