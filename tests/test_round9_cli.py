@@ -247,6 +247,19 @@ class CppConformanceProfileSelectionTest(unittest.TestCase):
         self.assertNotEqual(0, completed.returncode)
         self.assertNotIn(b"passed 1", completed.stdout)
 
+    def test_whitespace_around_profile_name_is_stripped_before_filter(self):
+        # F53-03：与 profile_select 一致先 strip 各列；" pxl-v1" 属于当前档案，其非法
+        # suite/action 必须被拒绝，不能当成别的档案跳过。
+        self._index(["single-fill-4x4"])
+        self._write_case("single-fill-4x4")
+        for second in (" pxl-v1\tv1\tinclude_all\t-\n",
+                       "pxl-v1 \tcomponents\tINVALID\t-\n"):
+            (self.tmp / "profiles.tsv").write_text(
+                "pxl-v1\tcomponents\tinclude_all\t-\n" + second, encoding="utf-8")
+            completed = self._run_runner()
+            self.assertNotEqual(0, completed.returncode, second)
+            self.assertNotIn(b"passed 1", completed.stdout)
+
 
 class V1OracleDottedAssetTest(unittest.TestCase):
     """R9-5: the reference oracle must read the exact directory entry named by the document."""
@@ -320,6 +333,33 @@ class V1OracleDottedAssetTest(unittest.TestCase):
         for form in (str(base / "sub" / ".."), os.path.splitdrive(str(base))[1]):
             rendered = oracle.render_entry(form)
             self.assertEqual("ff0000ff", rendered[2].hex(), form)
+
+    def test_volume_guid_base_path_reads_same_entry(self):
+        # F53-02：合法的 \\?\Volume{GUID}\ 基目录不能被当成相对路径拼到 cwd。
+        if os.name != "nt":
+            self.skipTest("卷 GUID 路径只在 Windows 上有意义")
+        sys.path.insert(0, str(REPO / "spec" / "conformance" / "v1" / "tools"))
+        sys.path.insert(0, str(REPO / "spec" / "conformance" / "tools"))
+        import compiler_render_ref as oracle
+        WORK.mkdir(parents=True, exist_ok=True)
+        base = WORK / ("r9_oraclevol_" + uuid.uuid4().hex[:8])
+        base.mkdir()
+        self.addCleanup(_remove_tree, base)
+        (base / "entry.pxl").write_text(ENTRY, encoding="utf-8")
+        drive = os.path.splitdrive(str(base))[0] + chr(92)
+        try:
+            completed = subprocess.run(["mountvol", drive, "/L"],
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as failure:
+            self.skipTest("无法取得卷 GUID: " + str(failure))
+        volume = completed.stdout.decode("utf-8", "replace").strip()
+        if completed.returncode != 0 or not volume.startswith(VB + "Volume{"):
+            self.skipTest("mountvol 未返回卷 GUID: " + volume[:60])
+        volume_base = volume.rstrip(chr(92)) + chr(92) + str(base)[len(drive):]
+        self.assertTrue(os.path.samefile(volume_base, str(base)))
+        rendered = oracle.render_entry(volume_base)
+        self.assertEqual("ff0000ff", rendered[2].hex(),
+                         "卷 GUID 基目录必须读同一份红色入口")
 
 
 class JavaDottedAssetRebuildTest(unittest.TestCase):

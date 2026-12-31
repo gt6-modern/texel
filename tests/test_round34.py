@@ -338,6 +338,43 @@ class DottedSiblingOutputTest(unittest.TestCase):
         for spelling in ("dir..", "dir ", "dir.. "):
             self._check(spelling)
 
+    def test_explicit_verbatim_output_keeps_literal_leaf(self):
+        # F53-01：显式 \\?\ 输出必须保留逐字语义，不能把缺失的 entry.pxl. 折成
+        # 无点的入口源而误拒（与 F50-04 普通拼写方向相反）。
+        case = self.base / "verbatim"
+        root = case / "root"
+        root.mkdir(parents=True)
+        entry = root / "entry.pxl"
+        entry.write_bytes(DOC.encode("utf-8"))
+        dest = case / "entry.pxl."
+        target = VB + str(dest)
+        completed = self._run(["compile", "entry.pxl", "--asset-root", str(root), "-o", target])
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertTrue(_read_dotted(dest).startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(DOC.encode("utf-8"), entry.read_bytes(), "入口不得被改写")
+        os.unlink(target)
+        completed = self._run(["check", "entry.pxl", "--asset-root", str(root),
+                               "--deps", target])
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertTrue(_read_dotted(dest).startswith(b"entry\tpxl\t"))
+        self.assertEqual(DOC.encode("utf-8"), entry.read_bytes(), "入口不得被改写")
+
+    def test_explicit_verbatim_dotted_parent_is_distinct_from_plain_source(self):
+        # F53-01：逐字 dir.\entry.pxl 指向字面 dir. 目录；普通 dir\entry.pxl 是入口，
+        # 不能预测成同一个文件而误拒。
+        case = self.base / "verbdir"
+        plain = case / "dir"
+        plain.mkdir(parents=True)
+        entry = plain / "entry.pxl"
+        entry.write_bytes(DOC.encode("utf-8"))
+        dotted_dir = case / "dir."
+        os.mkdir(VB + str(dotted_dir))
+        target = VB + str(dotted_dir) + chr(92) + "entry.pxl"
+        completed = self._run(["compile", "entry.pxl", "--asset-root", str(plain), "-o", target])
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertTrue(_read_dotted(dotted_dir / "entry.pxl").startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(DOC.encode("utf-8"), entry.read_bytes(), "普通入口不得被改写")
+
 
 class DottedAssetRootTest(unittest.TestCase):
     """F45-03 Python 侧：只有 roots. 存在时，普通/相对拼写都必须认这个目录。"""

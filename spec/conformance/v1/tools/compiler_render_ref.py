@@ -226,6 +226,20 @@ def _resolve_path(base_document, reference):
     return _normalize_path(head + reference, "asset path")
 
 
+def _lexical_parts(text):
+    """拆路径分量并消解结构性 . 与 ..；保留分量自身的尾点/尾空格。"""
+    parts = []
+    for part in text.split("\\"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(part)
+    return parts
+
+
 def _windows_lexical_absolute(text):
     """词法绝对化：只消解结构性的 . 与 ..，保留分量自身的尾点/尾空格（F52-06）。"""
     text = text.replace("/", "\\")
@@ -246,16 +260,7 @@ def _windows_lexical_absolute(text):
             rest = cwd_rest.strip("\\") + "\\" + rest
         else:
             rest = os.path.abspath(drive + ".")[len(drive):].strip("\\") + "\\" + rest
-    parts = []
-    for part in rest.split("\\"):
-        if part in ("", "."):
-            continue
-        if part == "..":
-            if parts:
-                parts.pop()
-            continue
-        parts.append(part)
-    return drive + "\\" + "\\".join(parts)
+    return drive + "\\" + "\\".join(_lexical_parts(rest))
 
 
 def _windows_host_text(text):
@@ -264,8 +269,16 @@ def _windows_host_text(text):
     low = raw.lower()
     if low.startswith("\\\\?\\") or low.startswith("\\??\\"):
         rest = raw[4:]
-        if rest.lower().startswith("unc\\"):
+        low_rest = rest.lower()
+        if low_rest.startswith("unc\\"):
             absolute = "\\\\" + rest[4:]
+        elif low_rest.startswith("volume{") and "}" in rest:
+            # F53-02：卷 GUID 根是合法绝对路径（\\?\Volume{GUID}\...）。去掉前缀后
+            # 不能当相对路径拼到 cwd；保留卷根，只清理其后的路径分量。
+            end = rest.index("}") + 1
+            root = rest[:end]
+            tail = "\\".join(_lexical_parts(rest[end:]))
+            return "\\\\?\\" + root + "\\" + tail
         else:
             absolute = _windows_lexical_absolute(rest)
     else:
@@ -273,7 +286,6 @@ def _windows_host_text(text):
     if absolute.startswith("\\\\"):
         return "\\\\?\\UNC\\" + absolute[2:]
     return "\\\\?\\" + absolute
-
 
 class _DirResolver(object):
     """从目录读素材:逻辑路径 -> 文件字节。拼写不匹配与缺失分别报 PXL008 / PXL009。"""

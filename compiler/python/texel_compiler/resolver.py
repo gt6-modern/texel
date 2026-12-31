@@ -442,6 +442,10 @@ def _final_write_path(path):
     ``Path.resolve``。
     """
     p = Path(str(path))
+    # F53-01：输入本身是显式逐字拼写（\\?\...）时，中间目录解析后必须保留逐字语义，
+    # 否则缺失的叶名（如 entry.pxl.）会被 Win32 剥点、误命中无点兄弟源。普通拼写
+    # 仍走“去掉前缀后按末段普通规则解析”，保住 F50-04 与 F52-03。
+    verbatim = os.name == "nt" and str(p).startswith(EXTENDED_PREFIX)
     anchor = p.anchor
     if anchor:
         cur = Path(anchor)
@@ -472,14 +476,15 @@ def _final_write_path(path):
                 resolver = getattr(os.path, "_getfinalpathname", None)
                 if resolver is not None:
                     text = resolver(probe)
-                    # _getfinalpathname 返回 \\?\ 扩展拼写；继续推进时去掉前缀，
-                    # 让最后一段重新按 Win32 普通语义解析（b.pxl. 作为末段写成无点
-                    # 兄弟，而不是命中逐字尾点源）。中间分量 dir.. 保留原名即可继续
-                    # 按中间分量规则解析（F52-03 与 F50-04 的边界）。
-                    if text[:8].upper() == "\\\\?\\UNC\\":
-                        text = chr(92) * 2 + text[8:]
-                    elif text[:4] == chr(92) * 2 + "?" + chr(92):
-                        text = text[4:]
+                    # _getfinalpathname 返回 \\?\ 扩展拼写。普通输出（verbatim=False）
+                    # 去掉前缀，让最后一段重新按 Win32 普通语义解析（b.pxl. 作为末段
+                    # 写成无点兄弟，而不是命中逐字尾点源，F50-04）；显式逐字输出
+                    # （verbatim=True）保留前缀，缺失叶按字面身份判断（F53-01）。
+                    if not verbatim:
+                        if text[:8].upper() == "\\\\?\\UNC\\":
+                            text = chr(92) * 2 + text[8:]
+                        elif text[:4] == chr(92) * 2 + "?" + chr(92):
+                            text = text[4:]
                     cur = Path(text)
                 else:
                     cur = _realpath(probe)

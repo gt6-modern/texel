@@ -2438,12 +2438,15 @@ def select_profile(profile):
     selection = {}
     seen_actions = {}
     for line in path.read_text(encoding="utf-8").split("\n"):
-        if not line or line.startswith("#"):
+        # F53-03：与公共选择器 profile_select._read_rows 一致——空白行/带前导空白的
+        # 注释都跳过，四列分别 strip 后再按档案名过滤与校验语义，避免 " pxl-v1" 这类
+        # 属于当前档案的非法行被当成别的档案跳过。
+        if not line.strip() or line.lstrip().startswith("#"):
             continue
         cells = line.split("\t")
         if len(cells) != 4:
             raise SystemExit("profiles.tsv 不是四列: " + line)
-        name, suite, action, case = cells
+        name, suite, action, case = (cell.strip() for cell in cells)
         # F52-08：与公共选择器（profile_select.py）一致，先按档案名过滤，再检查该档案
         # 自己的 suite/action 语义；别的档案里写什么都不影响本档案的选择。
         if name != profile:
