@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Search existing issues first. Link the page and explain the expected correction. For a translation issue cite the Chinese specification. Redact examples and screenshots.
+        Search existing issues first. Link the page and explain the expected correction. For a PXL specification translation issue cite the Chinese specification. Redact examples and screenshots.
         [Contributing](https://github.com/gt6-modern/texel/blob/master/CONTRIBUTING.md) · [Support](https://github.com/gt6-modern/texel/blob/master/SUPPORT.md)
 
   - type: input
