@@ -274,7 +274,15 @@ class PublishDirectory {
     // full output target, so staging, the lock file and the final replace all
     // live in the directory Win32 actually selects for the target.
     const auto& native = original_.native();
-    if (!native.empty() && native.back() != L'\\' && native.back() != L'/') {
+    // F52-02: "E:review.png" 的父路径是 "E:"（该盘当前目录），补分隔符会变成
+    // "E:\\" = 卷根目录，把合法输出重定向到别处。只有盘符（root_name == 整条路径、
+    // 没有 root_directory/relative_path）时保留原拼写；其余仍补尾随分隔符，让
+    // "dir..\\out.png" 里的 "dir.." 按中间分量解析。
+    const bool bare_drive = !original_.root_name().empty()
+        && original_.root_directory().empty()
+        && original_.relative_path().empty()
+        && original_.native() == original_.root_name().native();
+    if (!bare_drive && !native.empty() && native.back() != L'\\' && native.back() != L'/') {
       original_ += L'\\';
     }
 #endif

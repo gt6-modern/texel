@@ -226,6 +226,55 @@ def _resolve_path(base_document, reference):
     return _normalize_path(head + reference, "asset path")
 
 
+def _windows_lexical_absolute(text):
+    """词法绝对化：只消解结构性的 . 与 ..，保留分量自身的尾点/尾空格（F52-06）。"""
+    text = text.replace("/", "\\")
+    drive, rest = os.path.splitdrive(text)
+    cwd = os.getcwd().replace("/", "\\")
+    cwd_drive, cwd_rest = os.path.splitdrive(cwd)
+    if not drive:
+        if text.startswith("\\"):
+            drive = cwd_drive
+            rest = text.lstrip("\\")
+        else:
+            drive = cwd_drive
+            rest = cwd_rest.strip("\\") + "\\" + text
+    elif not rest.startswith("\\"):
+        if drive.startswith("\\\\"):
+            rest = "\\" + rest
+        elif drive.lower() == cwd_drive.lower():
+            rest = cwd_rest.strip("\\") + "\\" + rest
+        else:
+            rest = os.path.abspath(drive + ".")[len(drive):].strip("\\") + "\\" + rest
+    parts = []
+    for part in rest.split("\\"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(part)
+    return drive + "\\" + "\\".join(parts)
+
+
+def _windows_host_text(text):
+    r"""Windows 扩展长度拼写：绝对化 + \\?\ 前缀（UNC 用 \\?\UNC\）。"""
+    raw = text.replace("/", "\\")
+    low = raw.lower()
+    if low.startswith("\\\\?\\") or low.startswith("\\??\\"):
+        rest = raw[4:]
+        if rest.lower().startswith("unc\\"):
+            absolute = "\\\\" + rest[4:]
+        else:
+            absolute = _windows_lexical_absolute(rest)
+    else:
+        absolute = _windows_lexical_absolute(raw)
+    if absolute.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + absolute[2:]
+    return "\\\\?\\" + absolute
+
+
 class _DirResolver(object):
     """从目录读素材:逻辑路径 -> 文件字节。拼写不匹配与缺失分别报 PXL008 / PXL009。"""
 
@@ -233,26 +282,31 @@ class _DirResolver(object):
         self.base = Path(base_dir)
         self.spelling = {}
         spelling_path = self.base / "spelling.tsv"
-        if spelling_path.is_file():
-            for line in spelling_path.read_text(encoding="utf-8").splitlines():
-                if line and "\t" in line:
-                    logical_name, actual_name = line.split("\t", 1)
-                    self.spelling[logical_name] = actual_name
+        if self._is_file(spelling_path):
+            with open(self._host_text(spelling_path), "r", encoding="utf-8") as stream:
+                for line in stream.read().splitlines():
+                    if line and "\t" in line:
+                        logical_name, actual_name = line.split("\t", 1)
+                        self.spelling[logical_name] = actual_name
 
     # -- 宿主拼写（R9-5）----------------------------------------------------
     # Windows 上 Path.is_file()/read_bytes() 走普通 Win32 规范化，会把分量末尾的
-    # 点/空格削掉：目录项明明叫 paint.pxl.，读到的是无点兄弟 paint.pxl。目录枚举
-    # 按精确拼写匹配之后，类型判断与读取必须用同一个逐字拼写（\\?\ 扩展前缀）。
+    # 点/空格削掉：目录项明明叫 paint.pxl.，读到的是无点兄弟 paint.pxl。目录枚举、
+    # 类型判断与读取必须用同一个逐字拼写（\\?\ 扩展前缀）。F52-05/06：相对基目录的
+    # ".."、根相对 \src\... 与 UNC 根也要先变成真正的绝对逐字路径。
     @staticmethod
     def _host_text(path):
         text = str(path)
-        if sys.platform != "win32" or text.startswith("\\\\?\\"):
+        if sys.platform != "win32":
             return text
-        # 不能用 os.path.abspath/normpath：它们会把分量末尾的点/空格削掉（正是本修复
-        # 要绕开的 Win32 规范化）。只做前缀补全。
-        if not os.path.isabs(text):
-            text = os.path.join(os.getcwd(), text)
-        return "\\\\?\\" + text
+        return _windows_host_text(text)
+
+    @classmethod
+    def _names(cls, path):
+        try:
+            return sorted(os.listdir(cls._host_text(path)))
+        except OSError:
+            return []
 
     @classmethod
     def _is_dir(cls, path):
@@ -297,7 +351,7 @@ class _DirResolver(object):
         def candidates(current, segment):
             if not self._is_dir(current):
                 return []
-            names = sorted(item.name for item in current.iterdir())
+            names = self._names(current)
             out = []
             if segment in names:
                 out.append((current / segment, False))

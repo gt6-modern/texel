@@ -2444,8 +2444,12 @@ def select_profile(profile):
         if len(cells) != 4:
             raise SystemExit("profiles.tsv 不是四列: " + line)
         name, suite, action, case = cells
-        # 公共选择器（spec/conformance/tools/profile_select.py）只认 base 与 components；
-        # "v1" 只是本 runner 内部的目录名，不是合法 suite 名（R9-4）。
+        # F52-08：与公共选择器（profile_select.py）一致，先按档案名过滤，再检查该档案
+        # 自己的 suite/action 语义；别的档案里写什么都不影响本档案的选择。
+        if name != profile:
+            continue
+        # 公共选择器只认 base 与 components；"v1" 只是本 runner 内部的目录名，
+        # 不是合法 suite 名（R9-4）。
         if suite not in ("base", "components"):
             raise SystemExit("profiles.tsv 引用了不存在的 suite: " + suite)
         if suite == "components":
@@ -2456,8 +2460,6 @@ def select_profile(profile):
             raise SystemExit("include_all 的 case 列必须写 -")
         if action != "include_all" and case == "-":
             raise SystemExit("include/exclude 必须给出精确 case")
-        if name != profile:
-            continue
         bucket = selection.setdefault(suite, {"include_all": False, "include": set(),
                                               "exclude": set()})
         key = (suite, case)

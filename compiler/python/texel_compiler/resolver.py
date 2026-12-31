@@ -434,6 +434,12 @@ def _final_write_path(path):
     已经存在的分量跟随链接解析（与内核一致）；缺失的分量会被 ``mkdir(parents=True)``
     建成真实目录，所以 ``missing/../entry.pxl`` 里的 ``..`` 会回到父目录。
     这里只做词法推进，不创建任何目录；最终是否存在由调用方的 ``os.stat`` 判断。
+
+    Windows 上中间分量的解析规则与末段不同：``dir..entry.pxl`` 里的 ``dir..`` 是
+    字面目录名，而单独打开 ``dir..``（不带分隔符）会被 Win32 折成无点的 ``dir``
+    （R9-1 的同类问题，F52-03）。因此推进现有目录时探测串必须带尾随分隔符，并用
+    宿主实际解析结果（``_getfinalpathname``）而不是把该分量当末段交给
+    ``Path.resolve``。
     """
     p = Path(str(path))
     anchor = p.anchor
@@ -443,20 +449,42 @@ def _final_write_path(path):
     else:
         cur = Path(os.getcwd())
         parts = p.parts
-    for part in parts:
+    final_part = len(parts) - 1
+    for index, part in enumerate(parts):
         if part in ("", ".", os.sep, "/"):
             continue
         if part == "..":
             cur = cur.parent
             continue
         nxt = cur / part
+        intermediate = index != final_part
+        if os.name == "nt" and intermediate:
+            probe = str(nxt) + chr(92)
+        else:
+            probe = str(nxt)
         try:
-            os.lstat(str(nxt))
+            os.lstat(probe)
         except (FileNotFoundError, NotADirectoryError):
             cur = nxt
             continue
         try:
-            cur = _realpath(nxt)
+            if os.name == "nt" and intermediate:
+                resolver = getattr(os.path, "_getfinalpathname", None)
+                if resolver is not None:
+                    text = resolver(probe)
+                    # _getfinalpathname 返回 \\?\ 扩展拼写；继续推进时去掉前缀，
+                    # 让最后一段重新按 Win32 普通语义解析（b.pxl. 作为末段写成无点
+                    # 兄弟，而不是命中逐字尾点源）。中间分量 dir.. 保留原名即可继续
+                    # 按中间分量规则解析（F52-03 与 F50-04 的边界）。
+                    if text[:8].upper() == "\\\\?\\UNC\\":
+                        text = chr(92) * 2 + text[8:]
+                    elif text[:4] == chr(92) * 2 + "?" + chr(92):
+                        text = text[4:]
+                    cur = Path(text)
+                else:
+                    cur = _realpath(probe)
+            else:
+                cur = _realpath(nxt)
         except (FileNotFoundError, NotADirectoryError, RuntimeError):
             cur = nxt
     return cur

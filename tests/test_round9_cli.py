@@ -139,6 +139,25 @@ class CppParentAndVerbatimTest(unittest.TestCase):
         self.assertFalse((self.base / "fresh").exists(), "不得创建无点的兄弟目录")
         self.assertIn("fresh..", os.listdir(VB + str(self.base)))
 
+    def test_drive_relative_output_stays_in_current_directory(self):
+        # F52-02: E:review.png 的父路径 E: 是该盘的当前目录；补分隔符会变成 E:\ 卷根。
+        for option in ("-o", "--deps"):
+            work = self.base / ("drive-" + ("out" if option == "-o" else "deps"))
+            work.mkdir()
+            drive = os.path.splitdrive(str(work))[0]
+            target = drive + "review" + (".png" if option == "-o" else ".tsv")
+            mode, opt = ("compile", "-o") if option == "-o" else ("check", "--deps")
+            completed = subprocess.run(
+                [str(self.cli), mode, "entry.pxl", "--asset-root", str(self.root),
+                 opt, target], cwd=str(work), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(0, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+            written = work / ("review" + (".png" if option == "-o" else ".tsv"))
+            self.assertTrue(written.is_file(), option + ": 盘符相对输出必须落在该盘当前目录")
+            if option == "-o":
+                self.assertTrue(written.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+            else:
+                self.assertIn(b"entry\tpxl\tentry.pxl", written.read_bytes())
+
     def test_native_nt_prefix_keeps_trailing_dot_leaf(self):
         # R9-2: \??\ 与 \\?\ 同为逐字命名空间；旧实现只认 \\?\，把 out.png. 剥成
         # out.png，Win32 打开带点文件、C++ 却改写无点兄弟。
@@ -207,6 +226,18 @@ class CppConformanceProfileSelectionTest(unittest.TestCase):
         self.assertNotEqual(0, completed.returncode)
         self.assertNotIn(b"passed 1", completed.stdout)
 
+    def test_other_profile_rows_do_not_affect_selected_profile(self):
+        # F52-08: 别的档案里写了非法 suite 不能连累当前档案（公共选择器同样先过滤档案名）。
+        self._index(["single-fill-4x4"])
+        self._write_case("single-fill-4x4")
+        (self.tmp / "profiles.tsv").write_text(
+            "pxl-v1\tcomponents\tinclude_all\t-\nother\tv1\tinclude_all\t-\n",
+            encoding="utf-8")
+        completed = self._run_runner()
+        self.assertEqual(0, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+        self.assertTrue(completed.stdout.decode("utf-8").strip().startswith("total 1 {"),
+                        completed.stdout)
+
     def test_unknown_v1_suite_alias_is_rejected(self):
         self._index(["single-fill-4x4"])
         self._write_case("single-fill-4x4")
@@ -242,6 +273,53 @@ class V1OracleDottedAssetTest(unittest.TestCase):
         (base / "entry.pxl").write_text(json.dumps(entry), encoding="utf-8")
         rendered = oracle.render_entry(base)
         self.assertEqual("ff0000ff", rendered[2].hex(), "oracle 必须读带点素材（红），不是蓝色兄弟")
+
+    def test_dotted_intermediate_directory_is_enumerated_verbatim(self):
+        # F52-05: 目录枚举必须与类型判断/读取用同一个逐字宿主拼写。
+        if os.name != "nt":
+            self.skipTest("尾点目录只在 Windows NTFS 上有意义")
+        sys.path.insert(0, str(REPO / "spec" / "conformance" / "v1" / "tools"))
+        sys.path.insert(0, str(REPO / "spec" / "conformance" / "tools"))
+        import compiler_render_ref as oracle
+        WORK.mkdir(parents=True, exist_ok=True)
+        base = WORK / ("r9_oracledir_" + uuid.uuid4().hex[:8])
+        base.mkdir()
+        self.addCleanup(_remove_tree, base)
+        doc = {"format": "PXL", "version": 1, "width": 1, "height": 1, "encoding": "char",
+               "palette": ["FF0000FF"],
+               "layers": [{"name": "base", "blend": "normal", "ops": [{"op": "fill", "slot": 1}]}]}
+        (base / "dir").mkdir()          # 无点兄弟目录存在但为空，制造误读条件
+        os.mkdir(VB + str(base / "dir."))
+        _write_verbatim(base / "dir." / "paint.pxl", json.dumps(doc).encode("utf-8"))
+        entry = dict(doc, assets={"paint": {"kind": "pxl", "path": "dir./paint.pxl"}},
+                     layers=[{"name": "base", "blend": "normal",
+                              "ops": [{"op": "stamp", "asset": "paint", "x": 0, "y": 0}]}])
+        (base / "entry.pxl").write_text(json.dumps(entry), encoding="utf-8")
+        rendered = oracle.render_entry(base)
+        self.assertEqual("ff0000ff", rendered[2].hex(), "oracle 必须枚举字面 dir. 并读其中素材")
+
+    def test_relative_and_drive_root_relative_base_are_accepted(self):
+        # F52-06: 合法相对基目录、含结构性 .. 的绝对路径、盘符根相对路径都必须可用。
+        if os.name != "nt":
+            self.skipTest("盘符根相对路径只在 Windows 上有意义")
+        sys.path.insert(0, str(REPO / "spec" / "conformance" / "v1" / "tools"))
+        sys.path.insert(0, str(REPO / "spec" / "conformance" / "tools"))
+        import compiler_render_ref as oracle
+        WORK.mkdir(parents=True, exist_ok=True)
+        base = WORK / ("r9_oraclerel_" + uuid.uuid4().hex[:8])
+        (base / "sub").mkdir(parents=True)
+        self.addCleanup(_remove_tree, base)
+        (base / "entry.pxl").write_text(ENTRY, encoding="utf-8")
+        previous = os.getcwd()
+        os.chdir(str(base / "sub"))
+        try:
+            rendered = oracle.render_entry("..")
+            self.assertEqual("ff0000ff", rendered[2].hex())
+        finally:
+            os.chdir(previous)
+        for form in (str(base / "sub" / ".."), os.path.splitdrive(str(base))[1]):
+            rendered = oracle.render_entry(form)
+            self.assertEqual("ff0000ff", rendered[2].hex(), form)
 
 
 class JavaDottedAssetRebuildTest(unittest.TestCase):
@@ -292,6 +370,54 @@ class JavaDottedAssetRebuildTest(unittest.TestCase):
                 self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
             else:
                 self.assertIn(b"entry\tpxl\tentry.pxl", data)
+
+    def test_verbatim_output_to_missing_dotted_entry_is_rejected(self):
+        # F52-01: \\?\...\entry.pxl. 在 Java 实际发布时会折回无点的 entry.pxl，
+        # 不能因为逐字键保留了尾点就放行、覆盖入口源文件。
+        doc = json.loads(ENTRY)
+        for mode, opt in (("compile", "-o"), ("check", "--deps")):
+            folder = self.base / ("vdot-" + mode)
+            folder.mkdir()
+            entry = folder / "entry.pxl"
+            entry.write_bytes(json.dumps(doc).encode("utf-8"))
+            target = VB + str(entry) + "."
+            completed = self._run_java([mode, "entry.pxl", "--asset-root", str(folder),
+                                        opt, target])
+            self.assertEqual(2, completed.returncode,
+                             completed.stderr.decode("utf-8", "replace"))
+            self.assertIn(b"CLI002", completed.stderr)
+            self.assertEqual(json.dumps(doc).encode("utf-8"), entry.read_bytes(),
+                             "入口源文件必须保持原样")
+            self.assertFalse(os.path.exists(VB + str(entry) + "."),
+                             "逐字尾点文件不应被创建")
+
+    def test_hardlink_to_dotted_asset_is_still_cli002(self):
+        # F52-04: paint.pxl. 是真正读取的素材，普通拼写 paint.pxl 是它的硬链接；
+        # 输出指定硬链接仍必须按真实文件身份拒绝（独立兄弟文件仍允许，见上一条用例）。
+        doc = {'format': 'PXL', 'version': 1, 'width': 1, 'height': 1, 'encoding': 'char',
+               'palette': ['FF0000FF'],
+               'layers': [{'name': 'base', 'blend': 'normal', 'ops': [{'op': 'fill', 'slot': 1}]}]}
+        entry = dict(doc, assets={'paint': {'kind': 'pxl', 'path': 'paint.pxl.'}},
+                     layers=[{'name': 'base', 'blend': 'normal',
+                              'ops': [{'op': 'stamp', 'asset': 'paint', 'x': 0, 'y': 0}]}])
+        for mode, opt in (("compile", "-o"), ("check", "--deps")):
+            folder = self.base / ("hardlink-" + mode)
+            folder.mkdir()
+            (folder / "entry.pxl").write_text(json.dumps(entry), encoding="utf-8")
+            dotted = folder / "paint.pxl."
+            _write_verbatim(dotted, json.dumps(doc).encode("utf-8"))
+            alias = folder / "paint.pxl"
+            try:
+                os.link(VB + str(dotted), str(alias))
+            except OSError as failure:
+                self.skipTest("该文件系统不支持硬链接: " + str(failure))
+            before = _read_verbatim(dotted)
+            completed = self._run_java([mode, "entry.pxl", "--asset-root", str(folder),
+                                        opt, str(alias)])
+            self.assertEqual(2, completed.returncode,
+                             completed.stderr.decode("utf-8", "replace"))
+            self.assertIn(b"CLI002", completed.stderr)
+            self.assertEqual(before, _read_verbatim(dotted), "带点源必须保持原样")
 
 
 if __name__ == "__main__":

@@ -1020,7 +1020,15 @@ public final class PxlCompiler {
             return null;
         }
         String targetKey = identityKey(candidate);
-        boolean targetVerbatim = isVerbatimText(candidate);
+        java.nio.file.Path publishedTarget = null;
+        try {
+            // F52-01：发布阶段（Main.publish）把输出写成 Paths.get(candidate).toAbsolutePath()。
+            // 冲突判定必须用同一个 Host 表示：\\?\...\entry.pxl. 在词法键上保留尾点，但发布时
+            // Win32 会把它折成无点的 entry.pxl，真会覆盖入口。这里先算出实际发布路径再问身份。
+            publishedTarget = java.nio.file.Paths.get(candidate).toAbsolutePath();
+        } catch (java.nio.file.InvalidPathException invalid) {
+            // 发布阶段同样用不了这条路径（非法字符）：保留下面的词法键比较即可。
+        }
         for (Dependency item : dependencies) {
             // R9-3：以 resolver 实际读到的宿主拼写为准（尾点叶文件在 Windows 上需要 \\?\
             // 拼写；用 logicalPath 重建会把 paint.pxl. 折成无点兄弟）。没有记录时退回旧做法。
@@ -1031,25 +1039,82 @@ public final class PxlCompiler {
             if (targetKey.equals(identityKey(sourceText))) {
                 return item.logicalPath();
             }
-            // 路径相等只能抓住"同一个目录项"。硬链接是**另一个目录项指向同一个 inode**，
-            // 路径绝不相等，但写入会截断同一份内容——所以必须再按文件身份比一次。
-            // NIO 会剥掉 \\?\ 前缀，尾点文件的 toPath() 会折成无点兄弟，故 verbatim
-            // 拼写不走 isSameFile，只按上面的逐字键判定。
-            if (!targetVerbatim && !isVerbatimText(sourceText)) {
-                java.nio.file.Path target = realPath(candidate);
-                java.nio.file.Path source = realPath(sourceText);
-                if (java.nio.file.Files.exists(target) && java.nio.file.Files.exists(source)) {
-                    try {
-                        if (java.nio.file.Files.isSameFile(target, source)) {
-                            return item.logicalPath();
-                        }
-                    } catch (java.io.IOException ignored) {
-                        // 身份查不出来就退化为路径比较（上面的判断已经做过）。
-                    }
-                }
+            if (sameHostFile(publishedTarget, sourceText)) {
+                return item.logicalPath();
             }
         }
         return null;
+    }
+
+    /**
+     * 发布目标是否就是依赖实际读取的宿主文件（F52-01、F52-04）。
+     *
+     * <p>普通拼写直接问 {@code Files.isSameFile}。逐字（verbatim）素材的带点路径 NIO 无法
+     * 寻址：{@code Paths.get} 会剥掉 {@code \\?\} 前缀、把尾点折成无点兄弟，所以改用
+     * {@code java.io.File} 打开两份文件并各加一把共享字节锁——同一 inode 的第二个锁会
+     * 触发 {@link java.nio.channels.OverlappingFileLockException}，独立目录项（含同目录的
+     * 独立兄弟文件 paint.pxl）不会。身份拿不准（锁不上/打不开已有文件）一律按冲突拒绝，
+     * 不能把「问不出来」当「不冲突」。
+     */
+    private static boolean sameHostFile(java.nio.file.Path publishedTarget, String sourceText) {
+        if (publishedTarget == null) {
+            return false;
+        }
+        if (!isVerbatimText(sourceText)) {
+            java.nio.file.Path source = realPath(sourceText);
+            try {
+                return java.nio.file.Files.exists(publishedTarget)
+                        && java.nio.file.Files.exists(source)
+                        && java.nio.file.Files.isSameFile(publishedTarget, source);
+            } catch (java.io.IOException failure) {
+                try {
+                    return java.nio.file.Files.exists(publishedTarget);
+                } catch (RuntimeException unreadable) {
+                    return false;
+                }
+            }
+        }
+        java.io.File literal = new java.io.File(sourceText);
+        if (!literal.exists() || !literal.isFile()) {
+            return false;
+        }
+        if (!java.nio.file.Files.exists(publishedTarget)
+                || java.nio.file.Files.isDirectory(publishedTarget)) {
+            // 目标还不存在，或存在却是目录（后面 nonFileTarget 会拒）：不可能与普通源文件同 inode。
+            return false;
+        }
+        try (java.io.FileInputStream left = new java.io.FileInputStream(literal);
+             java.io.FileInputStream right = new java.io.FileInputStream(
+                     new java.io.File(publishedTarget.toString()))) {
+            java.nio.channels.FileChannel a = left.getChannel();
+            java.nio.channels.FileChannel b = right.getChannel();
+            java.nio.channels.FileLock held = a.tryLock(0L, 1L, true);
+            if (held == null) {
+                // 别的进程/线程正锁着这份源：问不出身份，按冲突拒绝（不阻塞构建）。
+                return true;
+            }
+            try {
+                try {
+                    java.nio.channels.FileLock probe = b.tryLock(0L, 1L, true);
+                    if (probe == null) {
+                        return true;
+                    }
+                    probe.release();
+                    return false;
+                } catch (java.nio.channels.OverlappingFileLockException same) {
+                    return true;
+                }
+            } finally {
+                held.release();
+            }
+        } catch (java.io.IOException failure) {
+            // 源与目标都存在却无法验证身份：保守拒绝，避免覆盖源。
+            return true;
+        } catch (RuntimeException failure) {
+            // 同一 JVM 其他线程已持有该文件的锁（OverlappingFileLockException）等：
+            // 身份同样无法判定，按冲突拒绝而不是把未检查异常抛给调用方。
+            return true;
+        }
     }
 
     /** Windows verbatim (\\?\ / //?/) 或原生 NT 拼写：关闭了 Win32 名字规范化。 */

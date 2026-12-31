@@ -294,6 +294,51 @@ class MidDottedDirectoryIdentityTest(unittest.TestCase):
                          "另一个目录的源不得被改写")
 
 
+class DottedSiblingOutputTest(unittest.TestCase):
+    """F52-03：首次创建合法 dotted 兄弟目录中的输出不得被误判为覆盖源。"""
+
+    def setUp(self):
+        if os.name != "nt":
+            self.skipTest("尾点多点目录只在 Windows NTFS 上有意义")
+        WORK.mkdir(parents=True, exist_ok=True)
+        self.base = WORK / ("r52_sib_" + uuid.uuid4().hex[:8])
+        self.base.mkdir()
+        self.root = self.base / "dir"
+        self.root.mkdir()
+        (self.root / "entry.pxl").write_bytes(DOC.encode("utf-8"))
+        self.addCleanup(_remove_tree, self.base)
+
+    def _run(self, args):
+        environment = dict(os.environ)
+        environment["PYTHONPATH"] = str(COMPILER)
+        environment["PYTHONIOENCODING"] = "utf-8"
+        return subprocess.run([sys.executable, "-m", "texel_compiler"] + args,
+                              cwd=str(REPO), env=environment,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def _check(self, spelling):
+        folder = self.base / spelling
+        os.mkdir(VB + str(folder))
+        dest = folder / "entry.pxl"
+        # 输出指向已存在的字面目录 dir.. / dir (尾空格) / dir.. (尾空格) 中尚不存在的 entry.pxl
+        completed = self._run(["compile", "entry.pxl", "--asset-root", str(self.root),
+                               "-o", str(dest)])
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertTrue(_read_dotted(dest).startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(DOC.encode("utf-8"), (self.root / "entry.pxl").read_bytes(),
+                         "入口源文件必须保持原样")
+        os.remove(VB + str(dest))
+        completed = self._run(["check", "entry.pxl", "--asset-root", str(self.root),
+                               "--deps", str(dest)])
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertTrue(_read_dotted(dest).startswith(b"entry\tpxl\tentry.pxl"))
+        self.assertEqual(DOC.encode("utf-8"), (self.root / "entry.pxl").read_bytes())
+
+    def test_first_creation_in_dotted_sibling_stays_allowed(self):
+        for spelling in ("dir..", "dir ", "dir.. "):
+            self._check(spelling)
+
+
 class DottedAssetRootTest(unittest.TestCase):
     """F45-03 Python 侧：只有 roots. 存在时，普通/相对拼写都必须认这个目录。"""
 
