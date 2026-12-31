@@ -5,7 +5,9 @@ labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
-      value: "Please search existing issues and do not include secrets."
+      value: |
+        Search existing issues first. For an early idea use Discussions. For a concrete change, describe a verifiable outcome and any PXL compatibility impact. Remove private data.
+        [Contributing](https://github.com/gt6-modern/texel/blob/master/CONTRIBUTING.md) · [Support](https://github.com/gt6-modern/texel/blob/master/SUPPORT.md)
 
   - type: textarea
     id: use-case

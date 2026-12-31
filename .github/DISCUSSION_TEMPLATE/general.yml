@@ -1,0 +1,10 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ask for troubleshooting help in Q&A. Keep observations separate from assumptions.
+        Remove private data from examples and attachments. [Support](https://github.com/gt6-modern/texel/blob/master/SUPPORT.md) · [中文](https://github.com/gt6-modern/texel/blob/master/SUPPORT.zh-CN.md)
+  - type: textarea
+    attributes:
+      label: 讨论主题 / Topic
+      description: Give context and the question you want the community to consider.

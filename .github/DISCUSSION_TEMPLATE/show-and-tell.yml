@@ -1,0 +1,10 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Credit the authors and sources of the samples you share.
+        Remove private data from examples and attachments. [Support](https://github.com/gt6-modern/texel/blob/master/SUPPORT.md) · [中文](https://github.com/gt6-modern/texel/blob/master/SUPPORT.zh-CN.md)
+  - type: textarea
+    attributes:
+      label: 作品与复现 / Project and reproduction
+      description: Show the result, source or commands, tool versions and known limitations.
