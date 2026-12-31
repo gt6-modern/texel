@@ -17,7 +17,8 @@ from pathlib import Path
 
 from . import capabilities, pngenc, pxlcompile
 from .errors import PxlError
-from .resolver import FileSystemResolver, is_directory, publish_spelling
+from .resolver import (EXTENDED_PREFIX, NT_PREFIX, FileSystemResolver, host_identity,
+                       is_directory, publish_spelling)
 
 EXIT_OK = 0
 EXIT_BATCH_FAILED = 1
@@ -140,23 +141,45 @@ def _note(message):
     sys.stderr.write(PROGRAM + ": " + _escape(message) + "\n")
 
 
-def _same_output(left, right):
-    """两个产物路径是否其实是**同一份内容**：路径相同、符号链接归一后相同，或硬链接。
+def _output_identity(path):
+    """产物**实际落盘位置**的比较身份：(比较键, (dev, ino) 或 None)。
 
-    ``resolve()`` 只能认出前两种。两个路径指向同一个 inode 时它看不出来，于是
-    ``-o out.png --deps deps.tsv``（deps.tsv 是 out.png 的硬链接）会被当成两个产物：
-    清单写进同一份文件后又被 PNG 覆盖，命令还报成功。Java 侧同一处判据用的是
-    ``Files.isSameFile``，两边必须一致。
+    与 host_identity 的区别只在 Windows 普通拼写（非 \\?\\ 逐字路径）的末段：
+    host_identity 的缺失落点预测保留原始尾点（逐字输出的语义），但普通输出经
+    os.replace 落盘时 Win32 会把末段的尾点/空格折掉。"混合前缀"的两个产物
+    如果都还不存在（例如 \\?\\R\\out.png 与 R\\out.png. 实际都会写成 R\\out.png），
+    只比 host_identity 的键会把它们当成两个目标，先写 PNG 后被清单覆盖且返回 0
+    （F55-01）。普通末段先按 Win32 规则折叠再比较。
     """
-    resolved_left = _safe_resolve(left)
-    resolved_right = _safe_resolve(right)
-    if resolved_left is not None and resolved_left == resolved_right:
-        return True
-    try:
-        return left.exists() and right.exists() and os.path.samefile(str(left), str(right))
-    except OSError:
-        return False
+    text = str(path)
+    key, ident = host_identity(text)
+    if ident is not None or os.name != "nt":
+        return key, ident
+    verbatim = (text.startswith(EXTENDED_PREFIX) or text.startswith("//?/")
+                or text.startswith(NT_PREFIX))
+    if verbatim:
+        return key, ident
+    head, sep, leaf = key.rpartition(os.sep)
+    if not sep:
+        return key, ident
+    folded = leaf.rstrip(". ")
+    if folded == leaf or not folded:
+        return key, ident
+    return head + sep + folded, ident
 
+
+def _same_output(left, right):
+    """两个产物路径是否其实是**同一份内容**：同一路径、符号链接归一后相同，或硬链接。
+
+    已存在的两份产物按宿主身份 (dev, ino) 判（硬链接是另一个目录项指向同一个 inode）；
+    尚不存在的产物按**预计落盘位置**判（含 Windows 普通末段折点，见 _output_identity），
+    否则 ``-o \\?\\out.png --deps out.png.`` 会先写 PNG 再被清单覆盖并返回 0。
+    """
+    left_key, left_id = _output_identity(left)
+    right_key, right_id = _output_identity(right)
+    if left_id is not None and right_id is not None:
+        return left_id == right_id
+    return left_key == right_key
 
 def _identity(path):
     """路径的**文件身份**：存在的文件用 (设备号, inode)，否则用解析后的路径。
@@ -272,13 +295,6 @@ def _run_target(args):
     except OSError as failure:
         _note("CLI001: I/O 失败: " + str(failure))
         return EXIT_IO
-    # 输出与清单指向同一路径时，先写出的清单会被 PNG 覆盖，命令还报成功（发布态复核 P2）。
-    if not check and output is not None and deps is not None and deps != "-":
-        # `--deps -` 是 stdout 哨兵，不是文件路径：把它当路径比较只会得出"输出=清单"
-        # 的假冲突（`-o - --deps -` 就会撞上），而 `-o` 的 `-` 是普通文件名。
-        if _same_output(Path(output), Path(deps)):
-            _note("CLI002: 输出与清单指向同一路径: " + output)
-            return EXIT_USAGE
 
     # PRD §13.2 CLI002:输出与清单都不得落到**入口或任何依赖**上。判定用的是本次编译的依赖
     # 清单,所以入口与全部被读到的素材一起被挡住;比较按真实路径。判在写任何文件之前。
@@ -295,6 +311,20 @@ def _run_target(args):
                    (output if not check else None)):
         if target is not None and _symlink_cycle(target):
             _note("CLI002: 输出路径包含符号链接环，拒绝写出: " + target)
+            return EXIT_USAGE
+    # 输出与清单指向同一路径时，先写出的清单会被 PNG 覆盖，命令还报成功（发布态复核 P2）。
+    # F55-01：两个产物可能用不同前缀（\\?\\ 与普通）指向同一尚未创建的目标，必须在
+    # staging 之前按**预计落盘位置**比较；身份查询失败按受控 I/O 错误拒绝，不能当成不同。
+    if not check and output is not None and deps is not None and deps != "-":
+        # `--deps -` 是 stdout 哨兵，不是文件路径：把它当路径比较只会得出"输出=清单"
+        # 的假冲突（`-o - --deps -` 就会撞上），而 `-o` 的 `-` 是普通文件名。
+        try:
+            same_products = _same_output(Path(output), Path(deps))
+        except (OSError, RuntimeError, ValueError) as failure:
+            _note("CLI003: I/O 失败: 无法确认输出与清单是否指向同一路径: " + str(failure))
+            return EXIT_IO
+        if same_products:
+            _note("CLI002: 输出与清单指向同一路径: " + output)
             return EXIT_USAGE
     for label, candidate in candidates:
         try:
@@ -327,6 +357,24 @@ def _run_target(args):
         if deps is not None and deps != "-":
             staged.append((_stage_bytes(Path(deps), compiled.manifest_text().encode("utf-8"),
                                        "deps"), Path(deps)))
+        # F55-01：staging 可能创建缺失父目录，让两个原本不同的预计落点变成同一目录项
+        # （普通拼写的尾点父目录会折叠）。发布前再确认一次两份产物不互相覆盖，
+        # 冲突或身份查询失败都先清掉暂存文件，绝不 os.replace。
+        if not check and output is not None and deps is not None and deps != "-":
+            try:
+                same_products = _same_output(Path(output), Path(deps))
+            except (OSError, RuntimeError, ValueError) as failure:
+                for temporary, _target in staged:
+                    _discard(temporary)
+                staged = []
+                _note("CLI003: I/O 失败: 无法确认输出与清单是否指向同一路径: " + str(failure))
+                return EXIT_IO
+            if same_products:
+                for temporary, _target in staged:
+                    _discard(temporary)
+                staged = []
+                _note("CLI002: 输出与清单指向同一路径: " + output)
+                return EXIT_USAGE
         # F51-03：staging 可能创建了缺失的父目录（例如 missing/../entry.pxl 里的 missing），
         # 让原本 ENOENT 的目标重新解析到已有源文件上。发布前按**落盘后**的路径再确认一次
         # 身份与冲突；有冲突或身份查询失败就丢弃暂存文件，绝不 os.replace。

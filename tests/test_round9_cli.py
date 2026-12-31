@@ -505,5 +505,120 @@ class JavaDottedAssetRebuildTest(unittest.TestCase):
             self.assertEqual(before, _read_verbatim(dotted), "带点源必须保持原样")
 
 
+class MixedPrefixDualOutputTest(unittest.TestCase):
+    """F55-01: -o and --deps naming the same not-yet-created target via different
+    Win32 spellings (native NT prefix vs plain) must be refused as CLI002, not let the
+    manifest overwrite the PNG and exit 0."""
+
+    def setUp(self):
+        if os.name != "nt":
+            self.skipTest("混合 NT 前缀/普通拼写只在 Windows 上有意义")
+        WORK.mkdir(parents=True, exist_ok=True)
+        self.base = WORK / ("r55_alias_" + uuid.uuid4().hex[:8])
+        self.base.mkdir()
+        self.addCleanup(_remove_tree, self.base)
+
+    def _case(self, name):
+        folder = self.base / name
+        folder.mkdir()
+        (folder / "entry.pxl").write_text(ENTRY, encoding="utf-8")
+        return folder
+
+    def _run(self, folder, output, deps):
+        environment = dict(os.environ)
+        environment["PYTHONPATH"] = str(REPO / "compiler" / "python")
+        environment["PYTHONIOENCODING"] = "utf-8"
+        return subprocess.run(
+            [sys.executable, "-m", "texel_compiler", "compile", "entry.pxl",
+             "--asset-root", str(folder), "-o", output, "--deps", deps],
+            cwd=str(folder), env=environment,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def _names(self, folder):
+        return sorted(os.listdir(VB + str(folder)))
+
+    def test_mixed_prefix_same_missing_target_is_cli002_both_directions(self):
+        variants = (
+            ("nt-plain", lambda out: (NT + str(out), str(out))),
+            ("plain-nt", lambda out: (str(out), NT + str(out))),
+            ("nt-extended", lambda out: (NT + str(out), VB + str(out))),
+        )
+        for tag, spelling in variants:
+            with self.subTest(tag=tag):
+                folder = self._case(tag)
+                out = folder / "out.png"
+                output, deps = spelling(out)
+                completed = self._run(folder, output, deps)
+                self.assertEqual(2, completed.returncode,
+                                 completed.stderr.decode("utf-8", "replace"))
+                self.assertIn(b"CLI002", completed.stderr)
+                self.assertEqual(["entry.pxl"], self._names(folder),
+                                 "冲突时不得留下任何产物或临时文件")
+                self.assertEqual(ENTRY, (folder / "entry.pxl").read_text(encoding="utf-8"))
+
+    def test_mixed_prefix_same_existing_target_is_rejected_unchanged(self):
+        folder = self._case("existing")
+        out = folder / "out.png"
+        out.write_bytes(b"OLD")
+        completed = self._run(folder, NT + str(out), str(out))
+        self.assertEqual(2, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+        self.assertIn(b"CLI002", completed.stderr)
+        self.assertEqual(b"OLD", out.read_bytes())
+
+    def test_mixed_prefix_same_missing_parent_is_cli002_without_creating_dir(self):
+        folder = self._case("missing-parent")
+        fresh = folder / "fresh"
+        out = fresh / "out.png"
+        completed = self._run(folder, NT + str(out), str(out))
+        self.assertEqual(2, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+        self.assertIn(b"CLI002", completed.stderr)
+        self.assertFalse(fresh.exists(), "拒绝前不得创建缺失父目录")
+        self.assertEqual(["entry.pxl"], self._names(folder))
+
+    def test_plain_trailing_dot_folds_onto_extended_target(self):
+        for tag, first in (("nt-then-plain-dot", True), ("plain-dot-then-nt", False)):
+            with self.subTest(tag=tag):
+                folder = self._case(tag)
+                out = folder / "out.png"
+                folded = str(out) + "."
+                if first:
+                    completed = self._run(folder, NT + str(out), folded)
+                else:
+                    completed = self._run(folder, folded, NT + str(out))
+                self.assertEqual(2, completed.returncode,
+                                 completed.stderr.decode("utf-8", "replace"))
+                self.assertIn(b"CLI002", completed.stderr)
+                self.assertEqual(["entry.pxl"], self._names(folder))
+
+    def test_literal_dotted_targets_remain_distinct_and_publish(self):
+        # NT 前缀保留尾点：\??\...\out.png. 是字面 out.png.，普通 out.png 是另一个名字。
+        folder = self._case("distinct-dot")
+        out = folder / "out.png"
+        completed = self._run(folder, NT + str(out) + ".", str(out))
+        self.assertEqual(0, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+        self.assertTrue(_read_verbatim(folder / "out.png.").startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(out.read_bytes().startswith(b"entry\tpxl\tentry.pxl"))
+
+        folder = self._case("distinct-swapped")
+        out = folder / "out.png"
+        completed = self._run(folder, str(out), NT + str(out) + ".")
+        self.assertEqual(0, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+        self.assertTrue(out.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(_read_verbatim(folder / "out.png.").startswith(b"entry\tpxl\t"))
+
+    def test_literal_dotted_parent_directory_remains_distinct(self):
+        folder = self._case("distinct-parent")
+        plain_dir = folder / "dir"
+        dotted_dir = folder / "dir."
+        plain_dir.mkdir()
+        os.mkdir(VB + str(dotted_dir))
+        output = NT + str(dotted_dir / "out.png")
+        deps = str(plain_dir / "out.png")
+        completed = self._run(folder, output, deps)
+        self.assertEqual(0, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+        self.assertTrue(_read_verbatim(dotted_dir / "out.png").startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue((plain_dir / "out.png").read_bytes().startswith(b"entry\tpxl\t"))
+
+
 if __name__ == "__main__":
     unittest.main()
