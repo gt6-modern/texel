@@ -466,6 +466,25 @@ def _final_write_path(path):
     else:
         cur = Path(os.getcwd())
         parts = p.parts
+    # F56-01：普通 Win32 拼写的结构性 `.`/`..` 在展开目录链接/卷点之前按词法消解
+    # （Win32 对普通路径先做词法规范，所以 `link\..\out.png` 回到 link 的父目录，
+    # 而不是链接目标 nested 的父目录）。扩展/原生 NT 逐字拼写保留现有的解析顺序
+    # （F53-01），逐段的名字（含 `dir..`、`dir.`、尾空格）一律不动，避免重复 R9-1 的
+    # 名字规范化错误。
+    if os.name == "nt" and not verbatim:
+        rooted = bool(getattr(p, "root", ""))
+        collapsed = []
+        for part in parts:
+            if part in ("", ".", os.sep, "/"):
+                continue
+            if part == "..":
+                if collapsed and collapsed[-1] != "..":
+                    collapsed.pop()
+                elif not rooted:
+                    collapsed.append(part)
+                continue
+            collapsed.append(part)
+        parts = collapsed
     final_part = len(parts) - 1
     for index, part in enumerate(parts):
         if part in ("", ".", os.sep, "/"):

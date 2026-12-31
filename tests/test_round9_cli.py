@@ -620,5 +620,101 @@ class MixedPrefixDualOutputTest(unittest.TestCase):
         self.assertTrue((plain_dir / "out.png").read_bytes().startswith(b"entry\tpxl\t"))
 
 
+class DirectoryLinkDotDotIdentityTest(unittest.TestCase):
+    """F56-01: for plain Win32 outputs, structural `..` collapses lexically before
+    directory links/junctions are followed (link\\..\\out.png -> R\\out.png), both
+    for collision detection (same target) and for genuinely distinct sibling dirs."""
+
+    def setUp(self):
+        if os.name != "nt":
+            self.skipTest("目录链接/接合点后接 .. 的 Win32 语义只在 Windows 上可测")
+        WORK.mkdir(parents=True, exist_ok=True)
+        self.base = WORK / ("r56_link_" + uuid.uuid4().hex[:8])
+        self.base.mkdir()
+        self.addCleanup(shutil.rmtree, str(self.base), True)
+
+    def _drop_link(self, link):
+        # 先摘掉 junction/符号链接本身，避免清理时穿过链接删到别处或循环。
+        try:
+            os.rmdir(str(link))
+        except OSError:
+            try:
+                os.unlink(str(link))
+            except OSError:
+                pass
+
+    def _case(self, kind):
+        folder = self.base / (kind + "_" + uuid.uuid4().hex[:6])
+        folder.mkdir()
+        (folder / "entry.pxl").write_text(ENTRY, encoding="utf-8")
+        (folder / "alt" / "nested").mkdir(parents=True)
+        link = folder / "link"
+        target = folder / "alt" / "nested"
+        if kind == "junction":
+            completed = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if completed.returncode != 0:
+                self.skipTest("无法创建 junction: " + completed.stderr.decode("utf-8", "replace"))
+        else:
+            try:
+                os.symlink(str(target), str(link), target_is_directory=True)
+            except (OSError, NotImplementedError) as failure:
+                self.skipTest("无法创建目录符号链接: " + str(failure))
+        self.addCleanup(self._drop_link, link)
+        return folder
+
+    def _run(self, folder, output, deps):
+        environment = dict(os.environ)
+        environment["PYTHONPATH"] = str(REPO / "compiler" / "python")
+        environment["PYTHONIOENCODING"] = "utf-8"
+        return subprocess.run(
+            [sys.executable, "-m", "texel_compiler", "compile", "entry.pxl",
+             "--asset-root", str(folder), "-o", output, "--deps", deps],
+            cwd=str(folder), env=environment,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def _check_kind(self, kind):
+        # 先在 subTest 之外创建全部用例目录：目录符号链接不可用（如无特权）时整条 skip。
+        names = ("same", "same-swap", "distinct")
+        folders = [(tag, self._case(kind)) for tag in names]
+        for tag, folder in folders:
+            with self.subTest(kind=kind, case=tag):
+                plain_out = folder / "out.png"
+                alt_out = folder / "alt" / "out.png"
+                via_link = folder / "link" / ".." / "out.png"
+                if tag == "same":
+                    completed = self._run(folder, str(plain_out), str(via_link))
+                elif tag == "same-swap":
+                    completed = self._run(folder, str(via_link), str(plain_out))
+                else:
+                    completed = self._run(folder, str(alt_out), str(via_link))
+                if tag == "distinct":
+                    self.assertEqual(0, completed.returncode,
+                                     completed.stderr.decode("utf-8", "replace"))
+                    self.assertTrue(alt_out.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+                    self.assertTrue(plain_out.read_bytes()
+                                    .startswith(b"entry\tpxl\tentry.pxl"))
+                else:
+                    self.assertEqual(2, completed.returncode,
+                                     completed.stderr.decode("utf-8", "replace"))
+                    self.assertIn(b"CLI002", completed.stderr)
+                    self.assertFalse(plain_out.exists(), "同一目标冲突不得写出产物")
+                    self.assertEqual([], sorted(folder.glob(".texel-*")))
+
+    def test_junction_dotdot_resolves_lexically_before_link(self):
+        self._check_kind("junction")
+
+    def test_directory_symlink_dotdot_resolves_lexically_before_link(self):
+        self._check_kind("symlink")
+
+    def test_directory_link_dotdot_existing_target_is_rejected_unchanged(self):
+        folder = self._case("junction")
+        out = folder / "out.png"
+        out.write_bytes(b"OLD")
+        completed = self._run(folder, str(out), str(folder / "link" / ".." / "out.png"))
+        self.assertEqual(2, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+        self.assertIn(b"CLI002", completed.stderr)
+        self.assertEqual(b"OLD", out.read_bytes())
+
 if __name__ == "__main__":
     unittest.main()
