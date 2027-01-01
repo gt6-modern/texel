@@ -89,6 +89,24 @@ bool native_to_utf8_strict(const NativeString& value, std::string* out) {
 #endif
 }
 
+// R11-01：Win32 也接受正斜杠拼写的扩展前缀 `//?/...`。统一规范化为标准 `\\?\...`
+// 拼写（并统一分隔符），后续所有路径辅助函数只管一种 verbatim 前缀，逐字语义与
+// `\\?\` 完全相同；否则只有建目录逻辑认得 `//?/`，身份判定与发布会折掉尾点。
+std::filesystem::path normalize_verbatim_prefix(const std::filesystem::path& path) {
+#ifdef _WIN32
+  const NativeString& native = path.native();
+  if (native.size() >= 4 && native[0] == L'/' && native[1] == L'/'
+      && native[2] == L'?' && native[3] == L'/') {
+    NativeString text = native;
+    for (NativeChar& unit : text) {
+      if (unit == L'/') unit = L'\\';
+    }
+    return std::filesystem::path(text);
+  }
+#endif
+  return path;
+}
+
 // 仅用于诊断：未配对代理项换成 U+FFFD（不会抛异常）。
 std::string native_to_utf8_display(const NativeString& value) {
 #ifdef _WIN32
@@ -752,7 +770,29 @@ NativeKey target_key(const std::filesystem::path& target, bool as_directory = fa
       bool ignored = false;
       NativeString composed = strip_verbatim_prefix(resolved, &ignored);
       if (existing != probe) {
-        const std::filesystem::path rel = probe.lexically_relative(existing);
+        std::filesystem::path rel = probe.lexically_relative(existing);
+        if (verbatim && !rel.empty()) {
+          // R11-02 Windows 对称面：staging 会把缺失分量建成目录，其后的 `..` 从该分量回退。
+          // 折叠未存在后缀里的 `..`（不触碰已存在前缀与字面分量名），使
+          // `\\?\...\missing\..\entry.pxl` 在 ensure_output_parent 建目录前就判为源冲突。
+          std::vector<NativeString> kept;
+          for (const auto& part : rel) {
+            const NativeString& text = part.native();
+            if (text.empty() || text == L".") continue;
+            if (text == L"..") {
+              if (!kept.empty() && kept.back() != L"..") kept.pop_back();
+              else kept.push_back(text);
+            } else {
+              kept.push_back(text);
+            }
+          }
+          NativeString joined;
+          for (std::size_t index = 0; index < kept.size(); ++index) {
+            if (index != 0) joined.push_back(L'\\');
+            joined += kept[index];
+          }
+          rel = std::filesystem::path(joined);
+        }
         if (!rel.empty() && rel.native() != L".") {
           if (!composed.empty() && composed.back() != L'\\' && composed.back() != L'/') {
             composed.push_back(L'\\');
@@ -767,33 +807,35 @@ NativeKey target_key(const std::filesystem::path& target, bool as_directory = fa
   return comparable_spelling(std::filesystem::path(fallback), verbatim, as_directory);
 #else
   std::error_code code;
-  // R10-02：POSIX 链接语义是“先解析已有目录链接，再处理其后的 ..”。不能在解析
-  // 链接之前 lexically_normal()（那会把 link/../x 折成 ./x，丢掉链接目标的父目录）。
+  // R10-02/R11-02：POSIX 链接语义是“先解析已有目录链接，再处理其后的 ..”。不能在
+  // 解析链接之前 lexically_normal()（那会把 link/../x 折成 ./x，丢掉链接目标的父目录）。
+  // 同时必须预测 staging 的落点：已存在分量按内核语义规范化（canonical 跟随目录链接），
+  // 缺失分量会被 create_directories 建成真实目录，所以其后的 `..` 从该分量回退，而不是
+  // 原样留在比较键里。这样 `missing/../entry.pxl` 会在建目录、加锁之前就判为同一目标。
   std::filesystem::path probe = std::filesystem::absolute(target, code);
-  if (code) probe = target;
-  std::filesystem::path existing = probe;
-  bool found = false;
-  for (;;) {
+  if (code) return target.native();
+  std::filesystem::path current = probe.root_path();
+  for (const auto& component : probe.relative_path()) {
+    const NativeString& part = component.native();
+    if (part.empty() || part == ".") continue;
+    if (part == "..") {
+      const std::filesystem::path parent = current.parent_path();
+      if (!parent.empty()) current = parent;
+      continue;
+    }
+    const std::filesystem::path candidate = current / component;
     code.clear();
-    const auto status = std::filesystem::status(existing, code);
+    const auto status = std::filesystem::status(candidate, code);
     if (!code && std::filesystem::exists(status)) {
-      found = true;
-      break;
+      std::error_code resolve_code;
+      const std::filesystem::path resolved = std::filesystem::canonical(candidate, resolve_code);
+      current = resolve_code ? candidate : resolved;
+    } else {
+      current = candidate;
     }
-    const std::filesystem::path parent = existing.parent_path();
-    if (parent.empty() || parent == existing) break;
-    existing = parent;
   }
-  if (found) {
-    std::filesystem::path resolved = std::filesystem::canonical(existing, code);
-    if (code) resolved = existing;
-    if (existing != probe) {
-      const std::filesystem::path rel = probe.lexically_relative(existing);
-      if (!rel.empty() && rel.native() != ".") resolved /= rel;
-    }
-    return resolved.native();
-  }
-  return std::filesystem::absolute(target, code).native();
+  if (!current.empty()) return current.native();
+  return probe.native();
 #endif
 }
 // 锁文件名必须是确定的原生短名（ASCII）：从比较键的原生字节取 SHA-256。
@@ -1434,7 +1476,7 @@ int run_main(const std::vector<NativeString>& args) {
         if (value.empty()) {
           return usage("--asset-root 需要非空路径");
         }
-        options.asset_root = std::filesystem::path(value);
+        options.asset_root = normalize_verbatim_prefix(std::filesystem::path(value));
         options.has_asset_root = true;
       } else if (native_equals(argument, "--deps")) {
         // 显式给出空值是用法错误：`--deps ""` 会让 options.deps 变成空串，而空串与「没给
@@ -1443,12 +1485,12 @@ int run_main(const std::vector<NativeString>& args) {
         if (value.empty()) {
           return usage("--deps 需要非空路径（省略 --deps 不写清单，--deps - 写到标准输出）");
         }
-        options.deps = std::filesystem::path(value);
+        options.deps = normalize_verbatim_prefix(std::filesystem::path(value));
       } else if (native_equals(argument, "-o") || native_equals(argument, "--out")) {
         if (options.has_out) {
           return usage("只能给出一个输出参数（-o / --out）");
         }
-        options.out = std::filesystem::path(value);
+        options.out = normalize_verbatim_prefix(std::filesystem::path(value));
         options.has_out = true;
       }
       if (native_equals(argument, "--bind")) {

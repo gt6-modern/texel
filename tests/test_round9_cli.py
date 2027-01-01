@@ -37,6 +37,10 @@ def _read_verbatim(path):
 
 
 def _remove_tree(base):
+    if os.name != "nt":
+        # POSIX 上 VB 前缀不存在；rmtree 不跟随符号链接，能安全清理 junction-like 目录链接。
+        shutil.rmtree(str(base), ignore_errors=True)
+        return
     stack = [VB + str(base)]
     while stack:
         current = stack.pop()
@@ -247,6 +251,82 @@ class CppParentAndVerbatimTest(unittest.TestCase):
                     else:
                         self.assertTrue(data.startswith(b"entry\tpxl\tentry.pxl"))
 
+    def test_slash_verbatim_prefix_keeps_trailing_dot_and_missing_dotted_parent(self):
+        # R11-01：//?/ 只在建目录时被识别，会让带尾点的输出走普通 Win32 规范化：
+        # 写进无点兄弟，或把缺失的 fresh.. 建成 fresh。入口统一规范化为 \\?\ 后，
+        # 所有身份判定、锁与发布都保持逐字语义。
+        for option, leaf in (("-o", "slash-out.file."), ("--deps", "slash-deps.file.")):
+            with self.subTest(option=option):
+                dotted = self.base / leaf
+                sibling = self.base / leaf[:-1]
+                _write_verbatim(dotted, b"dotted data")
+                _write_verbatim(sibling, b"sibling data")
+                request = "//?/" + dotted.as_posix()
+                mode, opt = ("compile", "-o") if option == "-o" else ("check", "--deps")
+                completed = self._run([mode, "entry.pxl", "--asset-root", str(self.root),
+                                       opt, request])
+                self.assertEqual(0, completed.returncode,
+                                 completed.stderr.decode("utf-8", "replace"))
+                data = _read_verbatim(dotted)
+                if opt == "-o":
+                    self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+                else:
+                    self.assertTrue(data.startswith(b"entry\tpxl\tentry.pxl"))
+                self.assertEqual(b"sibling data", _read_verbatim(sibling),
+                                 option + ": //?/ 不得改写无点兄弟")
+        out = self.base / "slashfresh.." / "out.png"
+        completed = self._run(["compile", "entry.pxl", "--asset-root", str(self.root),
+                               "-o", "//?/" + out.as_posix()])
+        self.assertEqual(0, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+        self.assertTrue(_read_verbatim(out).startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertFalse((self.base / "slashfresh").exists(), "不得创建无点兄弟目录")
+        self.assertIn("slashfresh..", os.listdir(VB + str(self.base)))
+
+    def test_slash_verbatim_prefix_conflicts_with_literal_dotted_asset(self):
+        # R11-01：逐字输出 //?/.../paint.pxl. 就是字面素材 paint.pxl. 本身；入口规范化后
+        # 必须与 \\?\ 一样报 CLI002，不能折成无点兄弟并静默发布。
+        doc = {"format": "PXL", "version": 1, "encoding": "char", "width": 1, "height": 1,
+               "palette": ["FF0000FF"],
+               "layers": [{"name": "base", "blend": "normal",
+                           "ops": [{"op": "fill", "slot": 1}]}]}
+        entry = dict(doc, assets={"paint": {"kind": "pxl", "path": "paint.pxl."}},
+                     layers=[{"name": "base", "blend": "normal",
+                              "ops": [{"op": "stamp", "asset": "paint", "x": 0, "y": 0}]}])
+        for mode, opt in (("compile", "-o"), ("check", "--deps")):
+            with self.subTest(mode=mode):
+                folder = self.base / ("slash-conflict-" + mode)
+                folder.mkdir()
+                (folder / "entry.pxl").write_text(json.dumps(entry), encoding="utf-8")
+                _write_verbatim(folder / "paint.pxl.", json.dumps(doc).encode("utf-8"))
+                request = "//?/" + (folder / "paint.pxl.").as_posix()
+                completed = self._run([mode, "entry.pxl", "--asset-root", str(folder),
+                                       opt, request])
+                self.assertEqual(2, completed.returncode,
+                                 completed.stderr.decode("utf-8", "replace"))
+                self.assertIn(b"CLI002", completed.stderr)
+                self.assertFalse((folder / "paint.pxl").exists(),
+                                 "逐字源冲突不得写出无点兄弟")
+                self.assertTrue(_read_verbatim(folder / "paint.pxl.").startswith(b"{\"format\""))
+
+    def test_verbatim_missing_prefix_before_dotdot_conflicts_without_creating_dir(self):
+        # R11-02（Windows 逐字路径对称面）：staging 会创建缺失的 missing 目录，所以
+        # \\?\...\missing\..\entry.pxl 指向源本身；必须在建目录/加锁之前判为 CLI002。
+        for mode, opt in (("compile", "-o"), ("check", "--deps")):
+            with self.subTest(mode=mode):
+                folder = self.base / ("vb-missing-" + mode)
+                folder.mkdir()
+                (folder / "entry.pxl").write_text(ENTRY, encoding="utf-8")
+                request = VB + str(folder / "missing" / ".." / "entry.pxl")
+                completed = self._run([mode, "entry.pxl", "--asset-root", str(folder),
+                                       opt, request])
+                self.assertEqual(2, completed.returncode,
+                                 completed.stderr.decode("utf-8", "replace"))
+                self.assertIn(b"CLI002", completed.stderr)
+                self.assertFalse((folder / "missing").exists(),
+                                 "源冲突必须在建目录之前报出")
+                self.assertEqual([], list(folder.glob(".texel-lock.*")))
+                self.assertEqual(ENTRY, (folder / "entry.pxl").read_text(encoding="utf-8"))
+
 
 class CppPosixLinkDotDotTest(unittest.TestCase):
     """R10-02: POSIX resolves an existing directory link before applying a following `..`."""
@@ -297,6 +377,54 @@ class CppPosixLinkDotDotTest(unittest.TestCase):
                         .startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertTrue((self.base / "pair.png").read_bytes()
                         .startswith(b"entry\tpxl\tentry.pxl"))
+
+    def _lock_files(self):
+        found = []
+        for root, _dirs, files in os.walk(str(self.base), followlinks=False):
+            for name in files:
+                if name.startswith(".texel-lock."):
+                    found.append(os.path.join(root, name))
+        return found
+
+    def test_missing_prefix_before_dotdot_conflicts_without_side_effects(self):
+        # R11-02：staging 会把缺失的 missing 建成目录，所以 missing/../entry.pxl 的
+        # 实际落点是仓库根的 entry.pxl；必须在建目录和加锁之前判为源冲突。
+        for mode, opt in (("compile", "-o"), ("check", "--deps")):
+            with self.subTest(mode=mode):
+                completed = self._run([mode, "entry.pxl", "--asset-root", ".",
+                                       opt, "missing/../entry.pxl"])
+                self.assertEqual(2, completed.returncode,
+                                 completed.stderr.decode("utf-8", "replace"))
+                self.assertIn(b"CLI002", completed.stderr)
+                self.assertFalse((self.base / "missing").exists())
+                self.assertEqual([], self._lock_files())
+                self.assertEqual(ENTRY, (self.base / "entry.pxl").read_text(encoding="utf-8"))
+
+    def test_missing_prefix_before_dotdot_predicts_dual_and_nested_targets(self):
+        completed = self._run(["compile", "entry.pxl", "--asset-root", ".",
+                               "-o", "missing/../out.png", "--deps", "out.png"])
+        self.assertEqual(2, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+        self.assertIn(b"CLI002", completed.stderr)
+        self.assertFalse((self.base / "missing").exists())
+        self.assertFalse((self.base / "out.png").exists())
+        self.assertEqual([], self._lock_files())
+        (self.base / "out").mkdir()
+        completed = self._run(["compile", "entry.pxl", "--asset-root", ".",
+                               "-o", "out/a.png",
+                               "--deps", "missing/../out/a.png/b.tsv"])
+        self.assertEqual(4, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+        self.assertIn(b"CLI003", completed.stderr)
+        self.assertFalse((self.base / "missing").exists())
+        self.assertFalse((self.base / "out" / "a.png").exists())
+        self.assertEqual([], self._lock_files())
+
+    def test_missing_prefix_dotdot_still_publishes_distinct_target(self):
+        completed = self._run(["compile", "entry.pxl", "--asset-root", ".",
+                               "-o", "missing/../valid.png"])
+        self.assertEqual(0, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+        self.assertTrue((self.base / "valid.png").read_bytes()
+                        .startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(ENTRY, (self.base / "entry.pxl").read_text(encoding="utf-8"))
 
 
 class CppConformanceProfileSelectionTest(unittest.TestCase):
