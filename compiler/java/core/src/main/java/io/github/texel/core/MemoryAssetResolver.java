@@ -80,12 +80,12 @@ public final class MemoryAssetResolver implements AssetResolver {
         }
         // 兜底：注册表里存在一个「折叠后相等」的条目，同样算拼写不匹配。
         for (String known : files.keySet()) {
-            if (known.equalsIgnoreCase(logicalPath)) {
+            if (AsciiFold.equalsIgnoreCase(known, logicalPath)) {
                 return Result.of(Status.CASE_MISMATCH);
             }
         }
         for (String known : mismatches.keySet()) {
-            if (known.equalsIgnoreCase(logicalPath)) {
+            if (AsciiFold.equalsIgnoreCase(known, logicalPath)) {
                 return Result.of(Status.CASE_MISMATCH);
             }
         }

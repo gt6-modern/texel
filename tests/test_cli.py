@@ -16,9 +16,15 @@ from pathlib import Path
 from importer import __main__ as main_mod
 from importer import extract_png
 from importer.__main__ import collect_inputs
-from pxl_oracle import render_pxl_text
 
-ROOT = Path(__file__).resolve().parent.parent
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    # pxl_oracle 与测试同目录:直接 `python -m unittest tests.test_cli` 时 tests/ 不在
+    # sys.path 上,不补这一条模块会在导入期就失败。
+    sys.path.insert(0, str(TESTS_DIR))
+from pxl_oracle import render_pxl_text  # noqa: E402
+
+ROOT = TESTS_DIR.parent
 FIXTURE = ROOT / "spec" / "conformance" / "cases" / "syn-16x16-tricolor" / "input.png"
 
 #: 临时目录放在仓库内(`.gitignore` 已忽略):系统 temp 在本机的沙箱下删除会被拒。
@@ -702,6 +708,226 @@ class CliTest(unittest.TestCase):
 
     def test_no_input_is_a_usage_error(self):
         self.assertEqual(2, run_cli().returncode)
+
+
+CPP_CLI_CANDIDATES = (
+    ROOT / "build" / "win" / "Release" / "texel-compiler-cpp.exe",
+    ROOT / "build" / "win" / "Release" / "texel-compiler-cpp",
+    ROOT / "build" / "win" / "texel-compiler-cpp.exe",
+    ROOT / "build" / "cpp" / "Release" / "texel-compiler-cpp.exe",
+    ROOT / "build" / "cpp" / "Release" / "texel-compiler-cpp",
+    ROOT / "build" / "cpp" / "texel-compiler-cpp.exe",
+    ROOT / "build" / "cpp" / "texel-compiler-cpp",
+)
+
+
+def find_cpp_cli():
+    override = os.environ.get("TEXEL_CPP_CLI")
+    candidates = ([Path(override)] if override else []) + list(CPP_CLI_CANDIDATES)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+class CppCliTerminatorTest(unittest.TestCase):
+    """F10：C++ CLI 用 `--` 结束选项解析,入口逻辑路径可以 '-' 开头。"""
+
+    ENTRY = (
+        '{"format":"PXL","version":1,"encoding":"char","width":1,"height":1,'
+        '"palette":["FF0000FF"],"layers":[{"name":"base","blend":"normal",'
+        '"ops":[{"op":"fill","slot":1}]}]}\n'
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cli = find_cpp_cli()
+        if cls.cli is None:
+            raise unittest.SkipTest("texel-compiler-cpp 未构建,跳过 C++ CLI 回归")
+
+    def setUp(self):
+        self.sandbox = ROOT / "tests" / "_sandbox" / (
+            "cpp-cli-%d-%s" % (os.getpid(), self._testMethodName))
+        shutil.rmtree(str(self.sandbox), ignore_errors=True)
+        self.root = self.sandbox / "root"
+        self.root.mkdir(parents=True)
+        (self.root / "-entry.pxl").write_text(self.ENTRY, encoding="utf-8")
+        self.addCleanup(shutil.rmtree, str(self.sandbox), True)
+
+    def run_cpp_cli(self, *args):
+        return subprocess.run(
+            [str(self.cli)] + [str(arg) for arg in args],
+            cwd=str(self.sandbox), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+
+    def test_check_accepts_hyphen_entry_after_double_dash(self):
+        # check 本身不产出;清单走 --deps - 写到标准输出。
+        completed = self.run_cpp_cli(
+            "check", "--asset-root", self.root, "--deps", "-", "--", "-entry.pxl")
+        stderr = completed.stderr.decode("utf-8", "replace")
+        self.assertEqual(0, completed.returncode, stderr)
+        lines = completed.stdout.decode("utf-8").splitlines()
+        self.assertTrue(lines, "check --deps - 应当打印清单")
+        columns = lines[0].split("\t")
+        self.assertEqual("entry", columns[0], lines[0])
+        self.assertEqual("-entry.pxl", columns[2], lines[0])
+
+        # 不带 --deps - 时同样接受 `--` 之后的连字符入口。
+        quiet = self.run_cpp_cli("check", "--asset-root", self.root, "--", "-entry.pxl")
+        self.assertEqual(0, quiet.returncode, quiet.stderr.decode("utf-8", "replace"))
+
+    def test_check_without_terminator_rejects_hyphen_entry_as_unknown_option(self):
+        completed = self.run_cpp_cli("check", "--asset-root", self.root, "-entry.pxl")
+        stderr = completed.stderr.decode("utf-8", "replace")
+        self.assertEqual(2, completed.returncode, stderr)
+        self.assertIn("CLI004", stderr)
+        self.assertIn("未知选项", stderr)
+        self.assertIn("-entry.pxl", stderr)
+
+    def test_double_dash_makes_all_following_arguments_positional(self):
+        out = self.sandbox / "out.png"
+        compiled = self.run_cpp_cli(
+            "compile", "--asset-root", self.root, "-o", out, "--", "-entry.pxl")
+        self.assertEqual(0, compiled.returncode, compiled.stderr.decode("utf-8", "replace"))
+        self.assertTrue(out.is_file(), "compile 应当真的写出 PNG")
+
+        # `--` 之后的 -o 也是位置参数:第二个位置参数触发只接受一个入口的用法错。
+        second_out = self.sandbox / "second.png"
+        duplicate = self.run_cpp_cli(
+            "compile", "--asset-root", self.root, "--", "-entry.pxl", "-o", second_out)
+        stderr = duplicate.stderr.decode("utf-8", "replace")
+        self.assertEqual(2, duplicate.returncode, stderr)
+        self.assertIn("CLI004", stderr)
+        self.assertIn("一次调用只接受一个入口", stderr)
+        self.assertFalse(second_out.exists())
+
+    def test_help_documents_double_dash(self):
+        completed = self.run_cpp_cli("--help")
+        stdout = completed.stdout.decode("utf-8")
+        self.assertEqual(0, completed.returncode, stdout)
+        self.assertIn("  --                 其后", stdout)
+
+
+class CppCliJunctionAliasConflictTest(unittest.TestCase):
+    r"""P2：输出/清单经 junction 别名（含 \\?\ 扩展拼写）指向同一物理目标时必须 CLI002，
+    并且拒绝发生在建目录/写盘之前。"""
+
+    ENTRY = (
+        '{"format":"PXL","version":1,"encoding":"char","width":1,"height":1,'
+        '"palette":["FF0000FF"],"layers":[{"name":"base","blend":"normal",'
+        '"ops":[{"op":"fill","slot":1}]}]}\n'
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cli = find_cpp_cli()
+        if cls.cli is None:
+            raise unittest.SkipTest("texel-compiler-cpp 未构建,跳过 C++ CLI 回归")
+
+    def setUp(self):
+        self.sandbox = ROOT / "tests" / "_sandbox" / (
+            "cpp-cli-junction-%d-%s" % (os.getpid(), self._testMethodName))
+        shutil.rmtree(str(self.sandbox), ignore_errors=True)
+        self.root = self.sandbox / "root"
+        self.root.mkdir(parents=True)
+        (self.root / "entry.pxl").write_text(self.ENTRY, encoding="utf-8")
+        self.real = self.sandbox / "pubreal"
+        self.real.mkdir()
+        self.alias = self.sandbox / "pubalias"
+        self.addCleanup(shutil.rmtree, str(self.sandbox), True)
+        if not make_junction(self.alias, self.real):
+            self.skipTest("本机无法创建 junction/目录符号链接")
+
+    def run_cpp_cli(self, *args):
+        return subprocess.run(
+            [str(self.cli)] + [str(arg) for arg in args],
+            cwd=str(self.sandbox), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+
+    def verbatim(self, path):
+        return "\\\\?\\" + os.path.abspath(str(path))
+
+    def test_verbatim_alias_same_leaf_is_cli002_and_writes_nothing(self):
+        output = self.verbatim(self.alias / "verbatim-r20.png")
+        deps = os.path.abspath(str(self.real / "verbatim-r20.png"))
+        completed = self.run_cpp_cli(
+            "compile", "--asset-root", self.root, "-o", output, "--deps", deps, "entry.pxl")
+        stderr = completed.stderr.decode("utf-8", "replace")
+        self.assertEqual(2, completed.returncode, stderr)
+        self.assertIn("CLI002", stderr)
+        self.assertFalse((self.real / "verbatim-r20.png").exists())
+        self.assertFalse((self.alias / "verbatim-r20.png").exists())
+        self.assertEqual([], sorted(item.name for item in self.real.iterdir()))
+
+    def test_nested_verbatim_alias_rejected_before_creating_subdir(self):
+        output = self.verbatim(self.alias / "sub" / "out.png")
+        deps = os.path.abspath(str(self.real / "sub" / "out.png"))
+        completed = self.run_cpp_cli(
+            "compile", "--asset-root", self.root, "-o", output, "--deps", deps, "entry.pxl")
+        stderr = completed.stderr.decode("utf-8", "replace")
+        self.assertEqual(2, completed.returncode, stderr)
+        self.assertIn("CLI002", stderr)
+        self.assertFalse((self.real / "sub").exists(), "拒绝前不得创建 sub 目录")
+        self.assertFalse((self.alias / "sub").exists())
+
+    def test_verbatim_alias_output_ancestor_of_deps_is_cli003_and_creates_no_dirs(self):
+        # 已有 CMake 契约(cli_output_probe_tests.cmake):嵌套的输出/清单路径是宿主 I/O
+        # 冲突 CLI003(退出码 4),并且判定必须早于任何建目录。别名只改变拼写,不改变判据。
+        output = self.verbatim(self.alias / "ancestor-out" / "out.png")
+        deps = os.path.abspath(str(self.real / "ancestor-out" / "out.png" / "child.tsv"))
+        completed = self.run_cpp_cli(
+            "compile", "--asset-root", self.root, "-o", output, "--deps", deps, "entry.pxl")
+        stderr = completed.stderr.decode("utf-8", "replace")
+        self.assertEqual(4, completed.returncode, stderr)
+        self.assertIn("CLI003", stderr)
+        self.assertFalse((self.real / "ancestor-out").exists(), "拒绝前不得创建 ancestor-out 目录")
+        self.assertFalse((self.alias / "ancestor-out").exists())
+        self.assertEqual([], sorted(item.name for item in self.real.iterdir()))
+
+    def test_verbatim_alias_output_ancestor_of_deps_leaf_is_cli003(self):
+        # 输出文件本身被 --deps 当作父目录(同一目标的叶子嵌套)。
+        output = self.verbatim(self.alias / "leaf-ancestor.png")
+        deps = os.path.abspath(str(self.real / "leaf-ancestor.png" / "child.tsv"))
+        completed = self.run_cpp_cli(
+            "compile", "--asset-root", self.root, "-o", output, "--deps", deps, "entry.pxl")
+        stderr = completed.stderr.decode("utf-8", "replace")
+        self.assertEqual(4, completed.returncode, stderr)
+        self.assertIn("CLI003", stderr)
+        self.assertFalse((self.real / "leaf-ancestor.png").exists())
+        self.assertFalse((self.alias / "leaf-ancestor.png").exists())
+        self.assertEqual([], sorted(item.name for item in self.real.iterdir()))
+
+    def test_deps_ancestor_of_verbatim_alias_output_is_cli003_and_creates_no_dirs(self):
+        deps = os.path.abspath(str(self.real / "deps-ancestor" / "deps.tsv"))
+        output = self.verbatim(self.alias / "deps-ancestor" / "deps.tsv" / "child.png")
+        completed = self.run_cpp_cli(
+            "compile", "--asset-root", self.root, "-o", output, "--deps", deps, "entry.pxl")
+        stderr = completed.stderr.decode("utf-8", "replace")
+        self.assertEqual(4, completed.returncode, stderr)
+        self.assertIn("CLI003", stderr)
+        self.assertFalse((self.real / "deps-ancestor").exists(), "拒绝前不得创建 deps-ancestor 目录")
+        self.assertFalse((self.alias / "deps-ancestor").exists())
+        self.assertEqual([], sorted(item.name for item in self.real.iterdir()))
+
+    def test_non_verbatim_alias_is_cli002(self):
+        output = os.path.abspath(str(self.alias / "plain-alias.png"))
+        deps = os.path.abspath(str(self.real / "plain-alias.png"))
+        completed = self.run_cpp_cli(
+            "compile", "--asset-root", self.root, "-o", output, "--deps", deps, "entry.pxl")
+        stderr = completed.stderr.decode("utf-8", "replace")
+        self.assertEqual(2, completed.returncode, stderr)
+        self.assertIn("CLI002", stderr)
+        self.assertFalse((self.real / "plain-alias.png").exists())
+
+    def test_distinct_outputs_through_alias_control_succeeds(self):
+        output = os.path.abspath(str(self.alias / "distinct.png"))
+        deps = os.path.abspath(str(self.real / "distinct.tsv"))
+        completed = self.run_cpp_cli(
+            "compile", "--asset-root", self.root, "-o", output, "--deps", deps, "entry.pxl")
+        stderr = completed.stderr.decode("utf-8", "replace")
+        self.assertEqual(0, completed.returncode, stderr)
+        self.assertTrue((self.real / "distinct.png").is_file())
+        self.assertTrue((self.real / "distinct.tsv").is_file())
 
 
 if __name__ == "__main__":

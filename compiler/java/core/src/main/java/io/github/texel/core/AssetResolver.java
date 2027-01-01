@@ -36,11 +36,18 @@ public interface AssetResolver {
         private final Status status;
         private final byte[] content;
         private final boolean pngSignature;
+        /** 实际读到的宿主文件拼写（仅文件 resolver 的 OK 结果携带；可为 null）。 */
+        private final String hostPath;
 
         private Result(Status status, byte[] content, boolean pngSignature) {
+            this(status, content, pngSignature, null);
+        }
+
+        private Result(Status status, byte[] content, boolean pngSignature, String hostPath) {
             this.status = status;
             this.content = content;
             this.pngSignature = pngSignature;
+            this.hostPath = hostPath;
         }
 
         /** 命中，返回内容（调用方不得修改返回数组）。 */
@@ -49,6 +56,19 @@ public interface AssetResolver {
                 throw new NullPointerException("content");
             }
             return new Result(Status.OK, content, false);
+        }
+
+        /** 命中，同时带回实际读取的宿主文件拼写（尾点/扩展拼写冲突判定用，R9-3）。 */
+        public static Result ok(byte[] content, String hostPath) {
+            if (content == null) {
+                throw new NullPointerException("content");
+            }
+            return new Result(Status.OK, content, false, hostPath);
+        }
+
+        /** 实际读取的宿主路径拼写；非文件 resolver 或非 OK 结果时为 {@code null}。 */
+        public String hostPath() {
+            return hostPath;
         }
 
         /** 超限结果：调用方按文件头和声明类型决定报 {@code PXL002} 或 {@code PXL009}，不携带内容。 */

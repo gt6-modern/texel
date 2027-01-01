@@ -49,6 +49,7 @@ Windows users may run `gradlew.bat`. If a custom Gradle cache is required, set `
 - Color arithmetic is integer-only; operations never create partial pixel coverage.
 - Only exact `00000000` uses the transparent slot. RGB values with alpha 0 remain distinct colors.
 - No runtime dependency: production code binds to `java.base` only, enforced by a build gate that checks every class major version and module dependency.
+- Windows asset-root limitation: `FileAssetResolver` conservatively refuses (reports `PXL008`) when the asset root itself needs the extended spelling (any component ending in `.` or a space) or when a relative path enters such a component as a directory. Java 8 public API on the Windows provider cannot reliably resolve those directories to a real path or prove their full descendant chain contains no reparse point, so they are rejected instead of risking a read outside the root. Note that CLI argument parsing may reject such spellings earlier: the Windows provider strips a leading `\\?\` when the remainder is an ordinary path (so `\\?\R` behaves like `R`), while `\??\` and components ending in a space fail `Paths.get` and exit with usage error `CLI004`. Plain roots with trailing-dot **file** names (for example `a.pxl.`) remain fully supported. The C++ and Python resolvers accept trailing-dot directories.
 
 ## Registries
 

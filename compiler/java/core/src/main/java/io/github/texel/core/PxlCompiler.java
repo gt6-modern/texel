@@ -76,8 +76,10 @@ public final class PxlCompiler {
             throw new NullPointerException("entryLogicalPath/resolver");
         }
         Session session = new Session(resolver);
+        // 入口逻辑路径先规范化(与 compile() 同一判据):依赖发现与编译对同一入口必须同判。
+        String normalizedEntry = normalizeEntry(entryLogicalPath);
         try {
-            session.loadGraph(entryLogicalPath, true,
+            session.loadGraph(normalizedEntry, true,
                     bindings == null ? java.util.Collections.<String, String>emptyMap() : bindings);
         } catch (PxlFormatException failure) {
             collectPartial(session, partial);
@@ -136,13 +138,26 @@ public final class PxlCompiler {
             throw new NullPointerException("resolver");
         }
         Session session = new Session(resolver);
+        // 入口逻辑路径先规范化（与 C++ normalize_entry 同判据）：非法字符、尾随斜杠、
+        // 字符串层逃逸报 PXL008 并带入口引用链；合法的 `..` 段在读取前折叠。
+        String normalizedEntry = normalizeEntry(entryLogicalPath);
         // 相位 A：只解析与记账，一个像素都不写。
-        Node root = session.loadGraph(entryLogicalPath, true, bindings);
+        Node root = session.loadGraph(normalizedEntry, true, bindings);
         // 相位 B：R4。依赖图已经固定，此刻"依赖缺失"该报的早就报了（§11.2 的 R2 先于 R4）。
         session.checkBudgets();
         // 相位 C：预算通过，才允许写像素。
         byte[] rgba = session.rasterize(root);
         return new Compiled(root.doc.width, root.doc.height, rgba, session.manifest());
+    }
+
+    /** 入口逻辑路径规范化（与 C++ normalize_entry 同判据）：非法字符、尾随斜杠、
+     *  字符串层逃逸报 PXL008 并带入口引用链；合法的 `..` 段在读取前折叠。 */
+    private static String normalizeEntry(String entryLogicalPath) throws PxlFormatException {
+        try {
+            return LogicalPath.normalize(entryLogicalPath);
+        } catch (PxlFormatException failure) {
+            throw failure.withChain(entryLogicalPath);
+        }
     }
 
     /** 编译产物：位图 + 依赖清单（规范 §9.4）。 */
@@ -188,12 +203,24 @@ public final class PxlCompiler {
         private final String kind;
         private final String logicalPath;
         private final String sha256;
+        /** 实际读取的宿主文件拼写（尾点/扩展路径冲突判定用；旧调用方为 null）。 */
+        private final String hostPath;
 
         Dependency(String role, String kind, String logicalPath, String sha256) {
+            this(role, kind, logicalPath, sha256, null);
+        }
+
+        Dependency(String role, String kind, String logicalPath, String sha256, String hostPath) {
             this.role = role;
             this.kind = kind;
             this.logicalPath = logicalPath;
             this.sha256 = sha256;
+            this.hostPath = hostPath;
+        }
+
+        /** 实际读取时的宿主拼写（例如 Windows 的 \\?\...paint.pxl.）；无记录时为 null。 */
+        public String hostPath() {
+            return hostPath;
         }
 
         public String role() {
@@ -371,6 +398,13 @@ public final class PxlCompiler {
         Node loadGraph(String logicalPath, boolean entry, Map<String, String> bindings,
                 Map<String, Json.Value> typedBindings, Map<String, String> sourceKinds)
                 throws PxlFormatException {
+            return loadGraph(logicalPath, entry, bindings, typedBindings, sourceKinds, null);
+        }
+
+        /** 同上；{@code assetName} 非 null 时缺必需参数的诊断定位到该 asset 声明。 */
+        Node loadGraph(String logicalPath, boolean entry, Map<String, String> bindings,
+                Map<String, Json.Value> typedBindings, Map<String, String> sourceKinds,
+                String assetName) throws PxlFormatException {
             if (stack.size() >= MAX_DEPTH) {
                 // 印**实际进到第几篇**（= 祖先数 + 1），与 Python 侧的措辞口径一致；
                 // 只写"超过 64"会让 66 层的链与 65 层的链报出同一句话。
@@ -378,7 +412,7 @@ public final class PxlCompiler {
                 // 否则同一句话会出现两段「引用链」（内联段 + 传播段），且两段尾端还不一样。
                 // 链必须收口到被拒绝的那一篇：否则引用链停在父节点，与 Python 不一致
                 // （发布态复核 F20：缓存根/父节点截断）。
-                throw withChain(fail(Codes.PXL011, "PXL 引用深度 " + (stack.size() + 1)
+                throw withEdgeChain(fail(Codes.PXL011, "PXL 引用深度 " + (stack.size() + 1)
                         + " 超过 " + MAX_DEPTH + "（已进入 " + stack.size() + " 篇，拒绝再进入第 "
                         + (stack.size() + 1) + " 篇；更深的层未被读取）"), logicalPath);
             }
@@ -399,7 +433,7 @@ public final class PxlCompiler {
             }
             stack.add(logicalPath);
             try {
-                return loadNode(logicalPath, entry, bindings, typedBindings, sourceKinds);
+                return loadNode(logicalPath, entry, bindings, typedBindings, sourceKinds, assetName);
             } catch (PxlFormatException failure) {
                 // §9.3：被引用文档**原样传播上来的码**（PXL001..PXL012 都算）也要带
                 // 「入口 -> … -> 失败文件」。首见即定型：内层已经补过就原样抛。
@@ -427,6 +461,12 @@ public final class PxlCompiler {
         private Node loadNode(String logicalPath, boolean entry, Map<String, String> bindings,
                 Map<String, Json.Value> typedBindings, Map<String, String> sourceKinds)
                 throws PxlFormatException {
+            return loadNode(logicalPath, entry, bindings, typedBindings, sourceKinds, null);
+        }
+
+        private Node loadNode(String logicalPath, boolean entry, Map<String, String> bindings,
+                Map<String, Json.Value> typedBindings, Map<String, String> sourceKinds,
+                String assetName) throws PxlFormatException {
             // asset 名 -> 参数名 -> 来源参数的声明类型；由 substitute 填，供子节点绑定校验。
             Map<String, Map<String, String>> forwarded =
                     new LinkedHashMap<String, Map<String, String>>();
@@ -447,38 +487,41 @@ public final class PxlCompiler {
             }
 
             Json.Value root = Json.parse(raw);
-        if (!root.isObject()) {
-            // 顶层不是对象：此前会在这里 ClassCastException / NPE（发布态复核旧账 D）。
-            throw fail(Codes.PXL001, "顶层必须是 JSON 对象");
-        }
-        Json.Value formatValue = root.members.get("format");
-        if (formatValue == null || !formatValue.isString() || !"PXL".equals(formatValue.text)) {
-            // §11.2：format 先于 version 判定。此前 format 错 + 版本不支持时先报 PXL007，
-            // 而 Python 一直是 PXL001（发布态复核 F06 残余）。
-            throw fail(Codes.PXL001, "format 必须是字符串 PXL");
-        }
+            if (!root.isObject()) {
+                // 顶层不是对象：此前会在这里 ClassCastException / NPE（发布态复核旧账 D）。
+                throw fail(Codes.PXL001, "顶层必须是 JSON 对象");
+            }
+            Json.Value formatValue = root.members.get("format");
+            if (formatValue == null || !formatValue.isString() || !"PXL".equals(formatValue.text)) {
+                // §11.2：format 先于 version 判定。此前 format 错 + 版本不支持时先报 PXL007，
+                // 而 Python 一直是 PXL001（发布态复核 F06 残余）。
+                throw fail(Codes.PXL001, "format 必须是字符串 PXL");
+            }
             int version = versionOf(root);
             Doc doc;
             Map<String, Json.Value> canonical = Collections.<String, Json.Value>emptyMap();
             if (version == 1) {
                 // 阶段 P：声明 → bindings → 替换。替换后的**具体文档**才进入 v0 阶段 3 起的校验。
-                Map<String, Params.Decl> declarations = Params.parse(root);
-        Params.scanReferences(root);
-        Params.validateSymbolDefaults(declarations, root.members.get("assets"),
-                root.members.get("sprites"));
+                // 规范 §11.2 行 3（参引禁令 PXL012）先于行 4（params 成员/名字语法 PXL001）。
+                Params.requireParamsObject(root);
+                Params.validateDefaultTypes(root);
+                Params.scanReferences(root);
+                Map<String, Params.Decl> declarations = Params.lenientDeclarations(root);
+                Params.validateSymbolDefaults(declarations, root.members.get("assets"),
+                        root.members.get("sprites"));
                 canonical = typedBindings != null
-                    ? Params.bindTyped(declarations, typedBindings, sourceKinds)
+                    ? Params.bindTyped(declarations, typedBindings, sourceKinds, assetName)
                     : Params.bind(declarations, bindings);
                 Params.validateSymbolValues(canonical, declarations,
                         root.members.get("assets"), root.members.get("sprites"));
-                // 声明数上限属于文档级数值域（阶段表第 7 行）：要在 encoding（第 5 行）之后、
-                // op 名（第 9 行）之前报。encoding 非法时交给 Validator 报 PXL003；否则这里先报
-                // PXL002，避免被阶段 9 的 PXL004 抢先（发布态复核 F2）。
-                if (validEncoding(root)) {
-                    Params.validateDeclarationCounts(root);
-                }
                 Json.Value concrete = Params.substitute(root, canonical, declarations, forwarded);
-                doc = Validator.validate(raw, concrete, true, logicalPath);
+                // 阶段 P 全部通过后，才做阶段 4 的严格参数声明校验（名字/成员/类型域 PXL001）。
+                Params.parse(root);
+                // 声明数上限属于阶段 6，必须排在阶段 3（结构）与阶段 4（encoding 取值）之后：
+                // 在这里提前判会让「257 个 params + 未定义顶层字段」报 PXL002 而不是 PXL001。
+                // 所以把它交给 Validator 在正确阶段执行，并把**替换前**的 root 传进去——
+                // concrete 里已经没有 params 成员，Validator 数不出来。
+                doc = Validator.validate(raw, concrete, true, logicalPath, root);
             } else {
                 throw fail(Codes.PXL007, "不支持的文档版本 " + version + ": " + logicalPath);
             }
@@ -634,6 +677,26 @@ public final class PxlCompiler {
             return failure.withChain(chainOf(failing));
         }
 
+        /** 给一条「尝试进入子文档」的边补链：即使子文档就是当前栈顶（自环/自引用），
+         *  也要保留这一跳（C++ 的引用链同样保留 entry.pxl -> entry.pxl）。 */
+        private PxlFormatException withEdgeChain(PxlFormatException failure, String failing) {
+            if (failure.hasChain()) {
+                return failure;
+            }
+            StringBuilder out = new StringBuilder();
+            for (String step : stack) {
+                if (out.length() > 0) {
+                    out.append(" -> ");
+                }
+                out.append(step);
+            }
+            if (out.length() > 0) {
+                out.append(" -> ");
+            }
+            out.append(failing);
+            return failure.withChain(out.toString());
+        }
+
         /** 解析本文档实际选中的 asset（§9.1），只记尺寸与几何量。 */
         private void resolveAssets(Node node, Map<String, Map<String, String>> forwarded)
                 throws PxlFormatException {
@@ -674,7 +737,8 @@ public final class PxlCompiler {
                         Node child = loadGraph(childPath, false,
                         new java.util.LinkedHashMap<String, String>(),
                         childTypedBindings(decl.params),
-                        forwarded == null ? null : forwarded.get(op.asset));
+                        forwarded == null ? null : forwarded.get(op.asset),
+                        op.asset);
                 node.subtree.addAll(child.subtree);
                 // 键必须是**渲染节点身份**（路径 + 规范化 bindings）：同一文件的 deep/short 两次
                 // 绑定是两个节点，只用路径会让后者覆盖前者（发布态复核 F1）。
@@ -722,10 +786,8 @@ public final class PxlCompiler {
          *   <li><b>有签名但结构非法</b>——v0 §8.5 的任何一条：{@code PXL006}（与 Importer 同一 decoder）。</li>
          * </ul>
          *
-         * <p>预算口径（§10.2 / §10.3）：像素数在**读到 IHDR 时**就计入并即时判断，超限即**不再
-         * 解码**后续 PNG——否则"累计 PNG 解码像素数"只约束了内存里的唯一文件数，不约束解码工作量
-         * （审查 R4-02：32 张 2048² 会全部解完才报错，4096 张先 OOM）。判读仍在相位 B（§11.2
-         * R4），所以「依赖缺失」（PXL009）依旧优先于本预算。
+         * <p>像素数在读到 IHDR 时计入；任一会话预算超限后，后续 PNG 只检查签名，不再解析结构（§11.2）。
+         * 预算错误仍在相位 B（R4）报告，依赖缺失和类型不符（PXL009）依旧优先。
          */
         private Ref loadPng(String childPath) throws PxlFormatException {
             try {
@@ -734,11 +796,14 @@ public final class PxlCompiler {
                     // §11.1：PXL009 含「声明类型与实际资源不符」。链由外层 withChain 补。
                     throw fail(Codes.PXL009, "asset 声明为 png，但实际字节不是 PNG: " + childPath);
                 }
+                if (nodeBudget.exceeded() || fileBudget.exceeded() || byteBudget.exceeded()
+                        || pixelBudget.exceeded() || rasterBudget.exceeded()) {
+                    return new Ref(null, null, 0, 0);
+                }
                 PngReader.Header header = PngReader.readHeader(png);
                 pixelBudget.add((long) header.width * (long) header.height, childPath,
                         chainOf(childPath));
                 if (pixelBudget.exceeded()) {
-                    // 已超预算:后面的 PNG 一律不再解码(仍继续解析,让 R2 的 PXL009/PXL008 优先)。
                     // 光栅化只在相位 B 通过后才发生,所以这里不需要像素;
                     // 万一走到相位 C,attachAssets 会以 IllegalStateException 暴露这条不变量被破坏。
                     return new Ref(null, null, header.width, header.height);
@@ -746,7 +811,7 @@ public final class PxlCompiler {
                 PngReader.Decoded decoded = PngReader.decode(png);
                 return new Ref(null, decoded.rgba, decoded.width, decoded.height);
             } catch (PxlFormatException failure) {
-                throw withChain(failure, childPath);
+                throw withEdgeChain(failure, childPath);
             }
         }
 
@@ -861,7 +926,7 @@ public final class PxlCompiler {
                 if (files.add(logicalPath)) {
                     fileBudget.add(1L, logicalPath, chainOf(logicalPath));
                 }
-                recordFile(role, kind, logicalPath, content);
+                recordFile(role, kind, logicalPath, content, result.hostPath());
                 return content;
             }
             if (status == AssetResolver.Status.TOO_LARGE) {
@@ -880,11 +945,12 @@ public final class PxlCompiler {
             throw fail(Codes.PXL008, "依赖路径不符合逻辑路径的实际拼写: " + logicalPath);
         }
 
-        private void recordFile(String role, String kind, String logicalPath, byte[] raw) {
+        private void recordFile(String role, String kind, String logicalPath, byte[] raw,
+                String hostPath) {
             if (manifest.containsKey(logicalPath)) {
                 return;
             }
-            manifest.put(logicalPath, new Dependency(role, kind, logicalPath, sha256(raw)));
+            manifest.put(logicalPath, new Dependency(role, kind, logicalPath, sha256(raw), hostPath));
         }
 
         List<Dependency> manifest() {
@@ -953,26 +1019,154 @@ public final class PxlCompiler {
         if (candidate == null || assetRoot == null || dependencies == null) {
             return null;
         }
-        java.nio.file.Path target = realPath(candidate);
+        String targetKey = identityKey(candidate);
+        java.nio.file.Path publishedTarget = null;
+        try {
+            // F52-01：发布阶段（Main.publish）把输出写成 Paths.get(candidate).toAbsolutePath()。
+            // 冲突判定必须用同一个 Host 表示：\\?\...\entry.pxl. 在词法键上保留尾点，但发布时
+            // Win32 会把它折成无点的 entry.pxl，真会覆盖入口。这里先算出实际发布路径再问身份。
+            publishedTarget = java.nio.file.Paths.get(candidate).toAbsolutePath();
+        } catch (java.nio.file.InvalidPathException invalid) {
+            // 发布阶段同样用不了这条路径（非法字符）：保留下面的词法键比较即可。
+        }
         for (Dependency item : dependencies) {
-            java.nio.file.Path source =
-                    realPath(new java.io.File(assetRoot, item.logicalPath()).getPath());
-            if (target.equals(source)) {
+            // R9-3：以 resolver 实际读到的宿主拼写为准（尾点叶文件在 Windows 上需要 \\?\
+            // 拼写；用 logicalPath 重建会把 paint.pxl. 折成无点兄弟）。没有记录时退回旧做法。
+            String sourceText = item.hostPath();
+            if (sourceText == null) {
+                sourceText = new java.io.File(assetRoot, item.logicalPath()).getPath();
+            }
+            if (targetKey.equals(identityKey(sourceText))) {
                 return item.logicalPath();
             }
-            // 路径相等只能抓住"同一个目录项"。硬链接是**另一个目录项指向同一个 inode**，
-            // 路径绝不相等，但写入会截断同一份内容——所以必须再按文件身份比一次。
-            if (java.nio.file.Files.exists(target) && java.nio.file.Files.exists(source)) {
-                try {
-                    if (java.nio.file.Files.isSameFile(target, source)) {
-                        return item.logicalPath();
-                    }
-                } catch (java.io.IOException ignored) {
-                    // 身份查不出来就退化为路径比较（上面的判断已经做过）。
-                }
+            if (sameHostFile(publishedTarget, sourceText)) {
+                return item.logicalPath();
             }
         }
         return null;
+    }
+
+    /**
+     * 发布目标是否就是依赖实际读取的宿主文件（F52-01、F52-04）。
+     *
+     * <p>普通拼写直接问 {@code Files.isSameFile}。逐字（verbatim）素材的带点路径 NIO 无法
+     * 寻址：{@code Paths.get} 会剥掉 {@code \\?\} 前缀、把尾点折成无点兄弟，所以改用
+     * {@code java.io.File} 打开两份文件并各加一把共享字节锁——同一 inode 的第二个锁会
+     * 触发 {@link java.nio.channels.OverlappingFileLockException}，独立目录项（含同目录的
+     * 独立兄弟文件 paint.pxl）不会。身份拿不准（锁不上/打不开已有文件）一律按冲突拒绝，
+     * 不能把「问不出来」当「不冲突」。
+     */
+    private static boolean sameHostFile(java.nio.file.Path publishedTarget, String sourceText) {
+        if (publishedTarget == null) {
+            return false;
+        }
+        if (!isVerbatimText(sourceText)) {
+            java.nio.file.Path source = realPath(sourceText);
+            try {
+                return java.nio.file.Files.exists(publishedTarget)
+                        && java.nio.file.Files.exists(source)
+                        && java.nio.file.Files.isSameFile(publishedTarget, source);
+            } catch (java.io.IOException failure) {
+                try {
+                    return java.nio.file.Files.exists(publishedTarget);
+                } catch (RuntimeException unreadable) {
+                    return false;
+                }
+            }
+        }
+        java.io.File literal = new java.io.File(sourceText);
+        if (!literal.exists() || !literal.isFile()) {
+            return false;
+        }
+        if (!java.nio.file.Files.exists(publishedTarget)
+                || java.nio.file.Files.isDirectory(publishedTarget)) {
+            // 目标还不存在，或存在却是目录（后面 nonFileTarget 会拒）：不可能与普通源文件同 inode。
+            return false;
+        }
+        try (java.io.FileInputStream left = new java.io.FileInputStream(literal);
+             java.io.FileInputStream right = new java.io.FileInputStream(
+                     new java.io.File(publishedTarget.toString()))) {
+            java.nio.channels.FileChannel a = left.getChannel();
+            java.nio.channels.FileChannel b = right.getChannel();
+            java.nio.channels.FileLock held = a.tryLock(0L, 1L, true);
+            if (held == null) {
+                // 别的进程/线程正锁着这份源：问不出身份，按冲突拒绝（不阻塞构建）。
+                return true;
+            }
+            try {
+                try {
+                    java.nio.channels.FileLock probe = b.tryLock(0L, 1L, true);
+                    if (probe == null) {
+                        return true;
+                    }
+                    probe.release();
+                    return false;
+                } catch (java.nio.channels.OverlappingFileLockException same) {
+                    return true;
+                }
+            } finally {
+                held.release();
+            }
+        } catch (java.io.IOException failure) {
+            // 源与目标都存在却无法验证身份：保守拒绝，避免覆盖源。
+            return true;
+        } catch (RuntimeException failure) {
+            // 同一 JVM 其他线程已持有该文件的锁（OverlappingFileLockException）等：
+            // 身份同样无法判定，按冲突拒绝而不是把未检查异常抛给调用方。
+            return true;
+        }
+    }
+
+    /** Windows verbatim (\\?\ / //?/) 或原生 NT 拼写：关闭了 Win32 名字规范化。 */
+    private static boolean isVerbatimText(String path) {
+        return path.startsWith("\\\\?\\") || path.startsWith("//?/")
+                || path.startsWith("\\??\\");
+    }
+
+    /**
+     * 冲突判定的规范化键：verbatim 拼写保留分量末尾的点/空格（\??\ 与 \\?\ 视为同一
+     * 逐字命名空间）；普通拼写走 toRealPath（展开链接并归一宿主大小写），不存在时退化为
+     * 绝对 + normalize。
+     */
+    private static String identityKey(String path) {
+        if (isVerbatimText(path)) {
+            String text = path;
+            if (text.startsWith("//?/")) {
+                text = "\\\\?\\" + text.substring(4);
+            }
+            String rest = text.substring(4).replace('/', '\\');
+            if (rest.startsWith("UNC\\")) {
+                rest = "\\\\" + rest.substring(4);
+            }
+            // 与普通拼写共用同一命名空间：\\?\...\entry.pxl 与解析后的 entry.pxl 是
+            // 同一个文件；而尾点（\...\paint.pxl.）保留在键里，不会和无点兄弟相等。
+            return foldCase(rest);
+        }
+        java.nio.file.Path resolved = realPath(path);
+        String key = resolved.toString();
+        if (WINDOWS && resolved.getParent() != null && resolved.getFileName() != null) {
+            // R10-05：普通拼写（非 verbatim）的末段在发布/打开时会被 Win32 去掉尾点与空格。
+            // 缺失目标的 toRealPath() 失败后 realPath 保留原始尾点，会把普通 paint.pxl. 与
+            // 逐字素材 paint.pxl. 误判成同一键；按实际发布路径折叠末段（中间目录分量保持
+            // 字面，见 Dotted intermediate 的既有约定）。
+            String leaf = resolved.getFileName().toString();
+            int end = leaf.length();
+            while (end > 0 && (leaf.charAt(end - 1) == '.' || leaf.charAt(end - 1) == ' ')) {
+                end--;
+            }
+            if (end > 0 && end < leaf.length()) {
+                key = resolved.getParent().resolve(leaf.substring(0, end)).toString();
+            }
+        }
+        return foldCase(key);
+    }
+
+    private static final boolean WINDOWS = System.getProperty("os.name", "")
+            .toLowerCase(java.util.Locale.ROOT).startsWith("windows");
+
+    /** 只在 Windows 上折叠大小写：POSIX 上 A.pxl 与 a.pxl 是两个文件。 */
+    private static String foldCase(String text) {
+        return WINDOWS ? text.toLowerCase(java.util.Locale.ROOT) : text;
     }
 
     /** 真实路径（存在时解符号链接并归一大小写）；不存在时退化为"绝对 + normalize"。 */

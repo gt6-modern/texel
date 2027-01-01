@@ -27,7 +27,8 @@ from . import jsonx, logicalpath, numlit, params as paramlib, pngdec
 from .doc import MAX_DOCUMENT_BYTES, Builder, ResolvedAsset
 from .errors import PxlError
 from .jsonx import JsonNumber
-from .resolver import CASE_MISMATCH, MISSING, OK
+from .resolver import CASE_MISMATCH, MISSING, OK, host_identity
+from .raster import clip_area
 
 SUPPORTED_VERSIONS = (1,)
 
@@ -49,13 +50,15 @@ def chain_text(steps):
 class Dependency(object):
     """§9.4 清单的一行。"""
 
-    __slots__ = ("role", "kind", "logical_path", "sha256")
+    __slots__ = ("role", "kind", "logical_path", "sha256", "host_path")
 
-    def __init__(self, role, kind, logical_path, sha256):
+    def __init__(self, role, kind, logical_path, sha256, host_path=None):
         self.role = role
         self.kind = kind
         self.logical_path = logical_path
         self.sha256 = sha256
+        #: 实际读到的宿主文件路径（解析器提供时）；只用于输出冲突判定，不进清单。
+        self.host_path = host_path
 
     def to_tsv(self):
         return "\t".join([self.role, self.kind, self.logical_path, self.sha256])
@@ -170,6 +173,13 @@ class Session(object):
     def error(self, code, message, failing=None):
         return PxlError(code, message, self.chain(failing))
 
+    def edge_chain(self, failing):
+        """「尝试进入子文档」的边链:即使目标就是当前栈顶(自引用),也保留这一跳。"""
+        return list(self.stack) + [failing]
+
+    def edge_error(self, code, message, failing):
+        return PxlError(code, message, self.edge_chain(failing))
+
     @staticmethod
     def _with_chain(failure, chain):
         """深层的 PxlError(doc/jsonx/params/pngdec 抛的)在这里补上引用链。"""
@@ -204,11 +214,13 @@ class Session(object):
 
     # ------------------------------------------------------------ 相位 A
 
-    def load_graph(self, logical_path, entry, raw_bindings, typed=False, source_kinds=None):
+    def load_graph(self, logical_path, entry, raw_bindings, typed=False, source_kinds=None,
+                   missing_location=None):
         """解析并校验一个节点(递归)。**不写任何像素**,只统计尺寸与几何量。"""
         # §10.4 第 3 条:深度在进入更深一层之前判。64 个祖先即第 65 篇 -> PXL011。
         if len(self.stack) >= MAX_REF_DEPTH:
-            raise self.error("PXL011", "PXL 引用深度 " + str(len(self.stack) + 1)
+            # 被拒绝的这一跳还没入栈;目标等于栈顶(最后一篇自引用)时也要保留这一跳。
+            raise self.edge_error("PXL011", "PXL 引用深度 " + str(len(self.stack) + 1)
                              + " 超过 " + str(MAX_REF_DEPTH) + "(已进入 "
                              + str(len(self.stack)) + " 篇,拒绝再进入第 "
                              + str(len(self.stack) + 1) + " 篇;更深的层未被读取)", logical_path)
@@ -220,13 +232,15 @@ class Session(object):
         self.stack.append(logical_path)
         try:
             return self._load_node(logical_path, entry, raw_bindings, typed=typed,
-                                  source_kinds=source_kinds)
+                                  source_kinds=source_kinds,
+                                  missing_location=missing_location)
         except PxlError as failure:
             raise self._with_chain(failure, self.stack)
         finally:
             self.stack.pop()
 
-    def _load_node(self, logical_path, entry, raw_bindings, typed=False, source_kinds=None):
+    def _load_node(self, logical_path, entry, raw_bindings, typed=False, source_kinds=None,
+                   missing_location=None):
         status, data = self.resolver.fetch(logical_path)
         if status == MISSING:
             raise PxlError("PXL009", "依赖缺失: " + logical_path)
@@ -256,38 +270,36 @@ class Session(object):
         if not isinstance(root, dict):
             raise PxlError("PXL001", "顶层必须是 JSON 对象")
         version = _dispatch_version(root)
-        # v1 阶段 P 的内部顺序是「参数声明语法 → 参引语法 → bindings → 白名单外参引」
-        # （PXL-v1 §11.2 行 3 的列举顺序）：声明外壳要先于参引扫描（发布态复核 E18）。
-        if version == 1 and "params" in root and not isinstance(root["params"], dict):
-            raise PxlError("PXL001", "params 必须是对象", [logical_path])
-        # 参数阶段先于结构阶段：白名单外的参引必须先报 PXL012（E10）。
-        if version == 1:
-            paramlib.scan_references(root)
-        # 显式 null 不等于「没写」：Java 侧一律 PXL001（发布态复核 F12）。
-        # 但 assets 的 null 检查要排在整个参数阶段之后（E16：参引错误先报 PXL012）。
-        if "params" in root and root["params"] is None:
-            raise PxlError("PXL001", "params 必须是对象", [logical_path])
         params = {}
         asset_decls = {}
         bound = {}
         sprites = root.get("sprites") if isinstance(root.get("sprites"), dict) else {}
         if version == 1:
-            params = paramlib.parse_params(root.get("params"))
-
-            # 整个参数阶段（缺必需、未声明、类型、默认符号）都要先于 assets 结构检查：
-            # 只提前某一种错误会被 parse_assets 抢先覆盖（发布态复核 E05/E06/E07）。
+            # 前置条件：顶层 params 存在时必须是对象（先于任何参引扫描）。
+            if "params" in root and not isinstance(root["params"], dict):
+                raise PxlError("PXL001", "params 必须是对象")
+            # §11.2 行 3/4：阶段 P 的全部 PXL012 必须先于阶段 4 的任何 params
+            # 名字/成员/type 域 PXL001，且与声明顺序无关。
+            # P1：所有「对象 + 五个合法 type 字符串」条目上的 default 字面量类型。
+            lenient = paramlib.parse_lenient_params(root.get("params"))
+            # P2：参引白名单 + 后缀语法（[a-z][a-z0-9_]{0,63}）。
+            paramlib.scan_references(root)
+            # 整个参数阶段都要先于 assets 结构检查（发布态复核 E05/E06/E07）：
+            # 结构合法性交给后面的 parse_assets，这里只提供原始字典供符号/绑定校验。
             raw_assets = root.get("assets") if isinstance(root.get("assets"), dict) else {}
-            bound = paramlib.canonical_bindings(params, raw_bindings, sprites, raw_assets,
-                                                source_kinds=source_kinds, typed=typed)
-            paramlib.validate_symbol_defaults(params, raw_assets, sprites)
-            # 参数替换也要在 assets 结构检查之前：替换阶段才发现的错误（未声明参引、
-            # 参引类型不符）必须先报（发布态复核 E11/E12）。这里用**原始** assets 字典，
-            # 结构合法性交给后面的 parse_assets。
+            # P3：asset/sprite 的 default 必须指向本文档已声明的名字。
+            paramlib.validate_symbol_defaults(lenient, raw_assets, sprites)
+            # P4：bindings 未知/类型、缺必需、参引存在性与 §6.2 类型兼容、完整替换。
+            bound = paramlib.canonical_bindings(lenient, raw_bindings, sprites, raw_assets,
+                                                source_kinds=source_kinds, typed=typed,
+                                                missing_location=missing_location)
             forwarded = {}
-            concrete = paramlib.substitute(root, params, bound, sprites, raw_assets,
+            concrete = paramlib.substitute(root, lenient, bound, sprites, raw_assets,
                                            forwarded=forwarded)
+            # 阶段 P 全部通过后，才轮到阶段 4 的严格 params / assets 结构校验。
+            params = paramlib.parse_params(root.get("params"))
             if "assets" in root and root["assets"] is None:
-                raise PxlError("PXL001", "assets 必须是对象", [logical_path])
+                raise PxlError("PXL001", "assets 必须是对象")
             asset_decls = paramlib.parse_assets(root.get("assets"))
         node_key = (logical_path, paramlib.identity_key(bound))
         cached = self.nodes.get(node_key)
@@ -391,8 +403,10 @@ class Session(object):
         for name in sorted(asset_decls):
             normalized[name] = logicalpath.normalize(asset_decls[name].path, base_directory)
         # ---- 阶段 R2:按 ASCII 升序解析**被选中**的依赖
+        self.node_budget.add(1, logical_path, self.chain(logical_path))
+        self.raster_budget.add(builder.work, logical_path, self.chain(logical_path))
         resolved = {}
-        for name in _selected_assets(builder):
+        for name, stamps in _selected_assets(builder):
             decl = asset_decls[name]
             target = normalized[name]
             if decl.kind == "pxl":
@@ -407,7 +421,8 @@ class Session(object):
                     else:
                         child_params[key] = value
                 child = self.load_graph(target, False, child_params, typed=True,
-                                        source_kinds=forwarded.get(name))
+                                        source_kinds=forwarded.get(name),
+                                        missing_location="assets." + name + ".params.")
                 asset = ResolvedAsset(name, "pxl", target)
                 asset.node = child
                 asset.width = child.doc.width
@@ -423,8 +438,11 @@ class Session(object):
                 asset.height = image.height
                 asset.rgba = image.rgba
                 resolved[name] = asset
+            for stamp in stamps:
+                work = clip_area(builder.width, builder.height, stamp.ints["x"], stamp.ints["y"],
+                                 asset.width, asset.height)
+                self.raster_budget.add(work, logical_path, self.chain(logical_path))
         builder.assets = resolved
-        builder.recheck_raster()
         doc = builder.build()
         node = _Node(logical_path, doc, node_key, order)
         for asset in resolved.values():
@@ -449,11 +467,6 @@ class Session(object):
                     if seen_deep is None or joined > seen_deep:
                         node.max_depth[descendant] = joined
         self.nodes[node_key] = node
-        self.node_budget.add(1, logical_path, self.chain(logical_path))
-        # 会话全局光栅 = 本文档内部 op 的工作(每唯一节点一次) + asset stamp 的写入面积
-        # (每次 stamp 都计,§10.3)。与 Java 侧口径逐句一致。
-        self.raster_budget.add(doc.work + builder.asset_stamp_work(), logical_path,
-                               self.chain(logical_path))
         return node
 
     def _decode_png(self, target):
@@ -469,19 +482,24 @@ class Session(object):
         """
         status, payload = self.resolver.fetch(target)
         if status == MISSING:
-            raise self.error("PXL009", "依赖缺失: " + target, target)
+            raise self.edge_error("PXL009", "依赖缺失: " + target, target)
         if status == CASE_MISMATCH:
-            raise self.error("PXL008", "逻辑路径的实际拼写与声明不一致: " + target, target)
+            raise self.edge_error("PXL008", "逻辑路径的实际拼写与声明不一致: " + target, target)
         if status != OK:
-            raise self.error("PXL008", "依赖逃出 asset root: " + target, target)
+            raise self.edge_error("PXL008", "依赖逃出 asset root: " + target, target)
         if not pngdec.has_signature(payload):
-            # §11.1:PXL009 含「声明类型与实际资源不符」。链由外层补(这里没有栈帧)。
-            raise self.error("PXL009", "asset 声明为 png,但实际字节不是 PNG: " + target, target)
+            # §11.1:PXL009 含「声明类型与实际资源不符」。这是「尝试进入 PNG 依赖」的边,
+            # 目标就是当前栈顶(自引用)时也要保留这一跳。
+            raise self.edge_error("PXL009", "asset 声明为 png,但实际字节不是 PNG: " + target, target)
         self.add_file(target, "png", payload)
+        if any(budget.exceeded() for budget in (self.node_budget, self.file_budget,
+                                                self.byte_budget, self.pixel_budget,
+                                                self.raster_budget)):
+            return pngdec.Image(0, 0, None)
         try:
             width, height = pngdec.read_header(payload)
         except PxlError as failure:
-            raise PxlError(failure.code, failure.message, self.chain(target))
+            raise PxlError(failure.code, failure.message, self.edge_chain(target))
         self.add_png_pixels(target, width * height)
         if self.pixel_budget.exceeded():
             # 已超预算:后面的 PNG 一律不再解码(仍继续解析,让 R2 的 PXL009/PXL008 优先)。
@@ -491,7 +509,7 @@ class Session(object):
             image = pngdec.decode(payload)
         except PxlError as failure:
             # PNG 不是节点,栈里没有它,所以在这里把"失败的 png"补进引用链(§9.3)。
-            raise PxlError(failure.code, failure.message, self.chain(target))
+            raise PxlError(failure.code, failure.message, self.edge_chain(target))
         return image
 
     # ------------------------------------------------------------ 相位 C
@@ -518,7 +536,9 @@ class Session(object):
         for path in sorted(self.files):
             role = "entry" if path == entry_path else "dependency"
             digest = hashlib.sha256(self.files[path]).hexdigest()
-            items.append(Dependency(role, self.kinds[path], path, digest))
+            lookup = getattr(self.resolver, "host_path", None)
+            host = lookup(path) if lookup is not None else None
+            items.append(Dependency(role, self.kinds[path], path, digest, host))
         entry = [item for item in items if item.role == "entry"]
         rest = [item for item in items if item.role != "entry"]
         return entry + rest
@@ -595,25 +615,46 @@ def conflicting_source(candidate, asset_root, dependencies):
     依赖清单就是"这次读了哪些文件"的权威答案:入口与全部依赖都在里面。只挡入口是不够的
     ——把输出指向被引用的素材,那份素材会被静默改写成 PNG,而编译还报成功。
 
-    比较按**真实路径**(Path.resolve):符号链接与宿主的大小写都归一。
+    比较按**宿主身份**(resolver.host_identity):按调用方给的拼写解析并把大小写归一，
+    同时看 (dev, ino)。依赖的实际宿主路径由 resolver 在读到时记录（host_path），
+    因此 Windows 上尾点文件名与无点兄弟不会被混为一谈（F45-02）。
 
     :return: 命中的逻辑路径;不冲突返回 None
     """
     if candidate is None or asset_root is None or dependencies is None:
         return None
+    # F51-01：这里不吞 OSError/ValueError。取不到目标/源的身份不等于“不冲突”，
+    # 调用方必须把它报成受控 I/O 错误并拒绝写出。
+    target_key, target_id = host_identity(candidate)
     try:
         target = Path(candidate).resolve()
     except (OSError, RuntimeError, ValueError):
-        # ValueError = 宿主不接受这个路径（Windows 的 NUL、超长路径等）：不是"不冲突"，
-        # 而是"这条路径根本用不了"。返回 None 让写入阶段把它报成受控的 I/O 失败，
-        # 而不是在这里抛 traceback（审查 P2）。
-        return None
+        target = None
     for item in dependencies:
+        host = getattr(item, "host_path", None)
+        if host is not None:
+            # 以编译时真正打开的宿主文件为准（F45-02）：host_path 是 resolver 实际读到的
+            # 扩展路径；候选则按 CLI 实际发布时的 Path(candidate) 语义取真实身份。
+            source_key, source_id = host_identity(host)
+            if target_id is not None and source_id is not None:
+                # 两边都真实存在：只认宿主身份。路径键可能把 Win32 会区分开的两个
+                # 目录项混为一谈（F50-01/02），而 (dev, ino) 相同才是真覆盖。
+                if target_id == source_id:
+                    return item.logical_path
+                continue
+            if target_id is None and source_id is not None:
+                # 候选路径没有对应的目录项（含 staging 创建缺失父目录之后的最终落点）：
+                # os.replace 只会新建一个名字，改不了任何已存在的源（F49-01、F51-03）。
+                continue
+            # 身份不可得（例如源宿主文件已消失）时才退回路径键比较。
+            if target_key == source_key:
+                return item.logical_path
+            continue
         try:
             source = (Path(asset_root) / item.logical_path).resolve()
         except (OSError, RuntimeError, ValueError):
             continue
-        if target == source:
+        if target is not None and target == source:
             return item.logical_path
         # 路径相等只抓「同一个目录项」。硬链接是另一个目录项指向同一 inode，路径绝不相等，
         # 但写入会截断同一份内容——按文件身份再比一次（发布态复核 F-R6-05；Java 侧已有）。
@@ -626,13 +667,13 @@ def conflicting_source(candidate, asset_root, dependencies):
 
 
 def _selected_assets(builder):
-    """当前 target 实际选中的 asset 名(§9.1)。按 ASCII 升序返回。"""
-    selected = set()
+    """Group stamps by selected asset, in ASCII order (§9.1)."""
+    selected = {}
     for layer in builder.draft_layers:
         for op in layer.ops:
             if op.known and op.name == "stamp" and "asset" in op.raw:
-                selected.add(op.raw["asset"])
-    return sorted(selected)
+                selected.setdefault(op.raw["asset"], []).append(op)
+    return sorted(selected.items())
 
 
 def _dispatch_version(root):

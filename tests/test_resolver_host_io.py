@@ -46,6 +46,11 @@ class ResolverHostIoTest(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def assert_failure(self, code, diagnostic, entry="entry.pxl"):
+        # 每个断言独立：上一次成功调用留下的产物不得让本次「失败不得写出」的检查误判
+        # （F49-02：subTest 之间会共用 self.output / self.manifest）。
+        for stale in (self.output, self.manifest):
+            if stale.exists():
+                stale.unlink()
         actual, out, err = self.run_cli(entry)
         self.assertEqual(code, actual, err)
         self.assertIn(diagnostic, err)
@@ -65,6 +70,30 @@ class ResolverHostIoTest(unittest.TestCase):
             return original(path, *args, **kwargs)
 
         return patch.object(Path, method, injected)
+
+    def resolve_boundary(self, target, failure, occurrence=None):
+        """Inject at the resolution seam the resolver actually uses (``resolver._realpath``).
+
+        Windows traverses through extended paths, where ``Path.resolve`` is bypassed, so
+        fault injection has to target ``_realpath``. ``occurrence`` picks which resolution
+        of ``target`` fails: ``1`` is the per-segment containment check (``_escapes``),
+        ``2`` is the terminal validation in ``_fetch_terminal``; ``None`` fails every
+        resolution. Both boundaries deliberately turn missing/loop resolution into the
+        PXL009 family and let permission/host errors escape to CLI001.
+        """
+        from texel_compiler import resolver as resolver_module
+        original = resolver_module._realpath
+        seen = [0]
+
+        def injected(path):
+            name = path.name if isinstance(path, Path) else Path(str(path)).name
+            if name == target.name:
+                seen[0] += 1
+                if occurrence is None or seen[0] == occurrence:
+                    raise failure
+            return original(path)
+
+        return patch.object(resolver_module, "_realpath", injected)
 
     def swallowed_predicate(self, method, target):
         # Model 3.14 predicates returning False when the underlying stat fails.
@@ -117,11 +146,15 @@ class ResolverHostIoTest(unittest.TestCase):
             self.assert_failure(4, "CLI001")
 
     def test_non_strict_resolve_failure_is_cli001(self):
-        with self.boundary("resolve", self.source, PermissionError(13, "real path denied"), strict=False):
+        with self.resolve_boundary(self.source, PermissionError(13, "real path denied"),
+                                   occurrence=1):
             self.assert_failure(4, "CLI001")
 
     def test_strict_resolve_failure_is_cli001(self):
-        with self.boundary("resolve", self.source, OSError(5, "real path failed"), strict=True):
+        # F50-03：第二个解析点是 _fetch_terminal 的终点校验，异常必须同样归 CLI001，
+        # 不能被吞成 PXL009（occurence=1 只命中逐段 _escapes，覆盖不到这里）。
+        with self.resolve_boundary(self.source, OSError(5, "real path failed"),
+                                   occurrence=2):
             self.assert_failure(4, "CLI001")
 
     def test_directory_stat_failure_is_cli001(self):
@@ -145,7 +178,7 @@ class ResolverHostIoTest(unittest.TestCase):
                 return link_stat
             return original(path, *args, **kwargs)
 
-        with self.boundary("resolve", self.source, FileNotFoundError(2, "dangling link"), strict=True):
+        with self.resolve_boundary(self.source, FileNotFoundError(2, "dangling link"), occurrence=2):
             with patch.object(Path, "lstat", injected):
                 with patch("texel_compiler.resolver.os.readlink", side_effect=PermissionError(13, "link read denied")):
                     self.assert_failure(4, "CLI001")
@@ -161,16 +194,20 @@ class ResolverHostIoTest(unittest.TestCase):
         self.assert_failure(3, "PXL009", entry="parts/tile.pxl/child.pxl")
 
     def test_disappearing_source_boundaries_are_pxl009(self):
-        for method, target, strict in (("iterdir", self.parts, None),
-                                       ("resolve", self.source, True),
-                                       ("read_bytes", self.source, None)):
+        for method, target in (("iterdir", self.parts),
+                               ("realpath", self.source),
+                               ("read_bytes", self.source)):
             for error in (FileNotFoundError, NotADirectoryError):
                 with self.subTest(method=method, error=error.__name__):
-                    with self.boundary(method, target, error(2, "source disappeared"), strict):
+                    if method == "realpath":
+                        bound = self.resolve_boundary(target, error(2, "source disappeared"))
+                    else:
+                        bound = self.boundary(method, target, error(2, "source disappeared"))
+                    with bound:
                         self.assert_failure(3, "PXL009")
 
     def test_source_resolve_runtime_loop_stays_controlled(self):
-        with self.boundary("resolve", self.source, RuntimeError("Symlink loop from source")):
+        with self.resolve_boundary(self.source, RuntimeError("Symlink loop from source")):
             self.assert_failure(3, "PXL009")
 
     def test_regular_sources_still_compile(self):

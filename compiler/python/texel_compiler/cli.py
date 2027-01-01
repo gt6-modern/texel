@@ -17,7 +17,8 @@ from pathlib import Path
 
 from . import capabilities, pngenc, pxlcompile
 from .errors import PxlError
-from .resolver import FileSystemResolver
+from .resolver import (EXTENDED_PREFIX, NT_PREFIX, FileSystemResolver, host_identity,
+                       is_directory, publish_spelling)
 
 EXIT_OK = 0
 EXIT_BATCH_FAILED = 1
@@ -140,23 +141,45 @@ def _note(message):
     sys.stderr.write(PROGRAM + ": " + _escape(message) + "\n")
 
 
-def _same_output(left, right):
-    """两个产物路径是否其实是**同一份内容**：路径相同、符号链接归一后相同，或硬链接。
+def _output_identity(path):
+    """产物**实际落盘位置**的比较身份：(比较键, (dev, ino) 或 None)。
 
-    ``resolve()`` 只能认出前两种。两个路径指向同一个 inode 时它看不出来，于是
-    ``-o out.png --deps deps.tsv``（deps.tsv 是 out.png 的硬链接）会被当成两个产物：
-    清单写进同一份文件后又被 PNG 覆盖，命令还报成功。Java 侧同一处判据用的是
-    ``Files.isSameFile``，两边必须一致。
+    与 host_identity 的区别只在 Windows 普通拼写（非 \\?\\ 逐字路径）的末段：
+    host_identity 的缺失落点预测保留原始尾点（逐字输出的语义），但普通输出经
+    os.replace 落盘时 Win32 会把末段的尾点/空格折掉。"混合前缀"的两个产物
+    如果都还不存在（例如 \\?\\R\\out.png 与 R\\out.png. 实际都会写成 R\\out.png），
+    只比 host_identity 的键会把它们当成两个目标，先写 PNG 后被清单覆盖且返回 0
+    （F55-01）。普通末段先按 Win32 规则折叠再比较。
     """
-    resolved_left = _safe_resolve(left)
-    resolved_right = _safe_resolve(right)
-    if resolved_left is not None and resolved_left == resolved_right:
-        return True
-    try:
-        return left.exists() and right.exists() and os.path.samefile(str(left), str(right))
-    except OSError:
-        return False
+    text = str(path)
+    key, ident = host_identity(text)
+    if ident is not None or os.name != "nt":
+        return key, ident
+    verbatim = (text.startswith(EXTENDED_PREFIX) or text.startswith("//?/")
+                or text.startswith(NT_PREFIX))
+    if verbatim:
+        return key, ident
+    head, sep, leaf = key.rpartition(os.sep)
+    if not sep:
+        return key, ident
+    folded = leaf.rstrip(". ")
+    if folded == leaf or not folded:
+        return key, ident
+    return head + sep + folded, ident
 
+
+def _same_output(left, right):
+    """两个产物路径是否其实是**同一份内容**：同一路径、符号链接归一后相同，或硬链接。
+
+    已存在的两份产物按宿主身份 (dev, ino) 判（硬链接是另一个目录项指向同一个 inode）；
+    尚不存在的产物按**预计落盘位置**判（含 Windows 普通末段折点，见 _output_identity），
+    否则 ``-o \\?\\out.png --deps out.png.`` 会先写 PNG 再被清单覆盖并返回 0。
+    """
+    left_key, left_id = _output_identity(left)
+    right_key, right_id = _output_identity(right)
+    if left_id is not None and right_id is not None:
+        return left_id == right_id
+    return left_key == right_key
 
 def _identity(path):
     """路径的**文件身份**：存在的文件用 (设备号, inode)，否则用解析后的路径。
@@ -250,11 +273,17 @@ def _run_target(args):
         return _usage("check 不接受输出路径")
     if not check and output is None:
         return _usage("compile 需要一个显式 -o 输出路径")
+    # F54-04：原生 NT 前缀输出（\??\...）在构造 Path 之前统一成 \\?\ 逐字拼写，
+    # 否则 pathlib 会把它当相对路径拼到 cwd 下，或在实际 staging 时才报 WinError 123。
+    if output is not None:
+        output = publish_spelling(output)
+    if deps is not None and deps != "-":
+        deps = publish_spelling(deps)
     # asset root 无效是**宿主 I/O 错误**，不是「依赖缺失」：否则无效 root 与
     # 「有效 root 下入口不存在」会给出同一个码（复核第二节；后者必须保持 PXL009）。
     root_path = Path(root)
     try:
-        if not root_path.is_dir():
+        if not is_directory(root_path):
             _note("CLI001: I/O 失败: asset root 不是目录: " + str(root))
             return EXIT_IO
         resolver = FileSystemResolver(root_path)
@@ -266,32 +295,45 @@ def _run_target(args):
     except OSError as failure:
         _note("CLI001: I/O 失败: " + str(failure))
         return EXIT_IO
-    # 输出与清单指向同一路径时，先写出的清单会被 PNG 覆盖，命令还报成功（发布态复核 P2）。
-    if not check and output is not None and deps is not None and deps != "-":
-        # `--deps -` 是 stdout 哨兵，不是文件路径：把它当路径比较只会得出"输出=清单"
-        # 的假冲突（`-o - --deps -` 就会撞上），而 `-o` 的 `-` 是普通文件名。
-        if _same_output(Path(output), Path(deps)):
-            _note("CLI002: 输出与清单指向同一路径: " + output)
-            return EXIT_USAGE
 
     # PRD §13.2 CLI002:输出与清单都不得落到**入口或任何依赖**上。判定用的是本次编译的依赖
     # 清单,所以入口与全部被读到的素材一起被挡住;比较按真实路径。判在写任何文件之前。
+    # F51-01：身份查询失败（EIO/EACCES 等）不是“不冲突”，必须作为受控 I/O 失败拒绝写出。
+    candidates = []
     if deps is not None and deps != "-":
-        clash = pxlcompile.conflicting_source(deps, root, compiled.dependencies)
-        if clash is not None:
-            _note("CLI002: --deps 路径与源文件相同: " + deps + "(" + clash + ")")
-            return EXIT_USAGE
+        candidates.append(("--deps 路径", deps))
     if not check:
-        clash = pxlcompile.conflicting_source(output, root, compiled.dependencies)
-        if clash is not None:
-            _note("CLI002: 输出路径与源文件相同: " + output + "(" + clash + ")")
-            return EXIT_USAGE
+        candidates.append(("输出路径", output))
     # 输出路径上出现符号链接环时一律拒绝：环的解析依赖宿主，允许跟随会让同一
-    # 输入在不同平台写到不同位置（复核第二节 + §5.4）。
+    # 输入在不同平台写到不同位置（复核第二节 + §5.4）。必须在身份查询之前判掉——
+    # 对环做 stat 拿到 ELOOP/1921，那是“拒绝写出”而不是“无法确认是否覆盖源文件”的 I/O 错。
     for target in ((deps if deps not in (None, "-") else None),
                    (output if not check else None)):
         if target is not None and _symlink_cycle(target):
             _note("CLI002: 输出路径包含符号链接环，拒绝写出: " + target)
+            return EXIT_USAGE
+    # 输出与清单指向同一路径时，先写出的清单会被 PNG 覆盖，命令还报成功（发布态复核 P2）。
+    # F55-01：两个产物可能用不同前缀（\\?\\ 与普通）指向同一尚未创建的目标，必须在
+    # staging 之前按**预计落盘位置**比较；身份查询失败按受控 I/O 错误拒绝，不能当成不同。
+    if not check and output is not None and deps is not None and deps != "-":
+        # `--deps -` 是 stdout 哨兵，不是文件路径：把它当路径比较只会得出"输出=清单"
+        # 的假冲突（`-o - --deps -` 就会撞上），而 `-o` 的 `-` 是普通文件名。
+        try:
+            same_products = _same_output(Path(output), Path(deps))
+        except (OSError, RuntimeError, ValueError) as failure:
+            _note("CLI003: I/O 失败: 无法确认输出与清单是否指向同一路径: " + str(failure))
+            return EXIT_IO
+        if same_products:
+            _note("CLI002: 输出与清单指向同一路径: " + output)
+            return EXIT_USAGE
+    for label, candidate in candidates:
+        try:
+            clash = pxlcompile.conflicting_source(candidate, root, compiled.dependencies)
+        except (OSError, RuntimeError, ValueError) as failure:
+            _note("CLI003: I/O 失败: 无法确认" + label + "是否覆盖源文件: " + str(failure))
+            return EXIT_IO
+        if clash is not None:
+            _note("CLI002: " + label + "与源文件相同: " + candidate + "(" + clash + ")")
             return EXIT_USAGE
     # 目标已经存在却**不是普通文件**（目录、设备 …）必须先挡住：走到改名那一步才发现的话，
     # 两份产物里先改名的那份已经替换成功，命令失败却留下了新产物（2026-11-20 审查 P2）。
@@ -315,6 +357,42 @@ def _run_target(args):
         if deps is not None and deps != "-":
             staged.append((_stage_bytes(Path(deps), compiled.manifest_text().encode("utf-8"),
                                        "deps"), Path(deps)))
+        # F55-01：staging 可能创建缺失父目录，让两个原本不同的预计落点变成同一目录项
+        # （普通拼写的尾点父目录会折叠）。发布前再确认一次两份产物不互相覆盖，
+        # 冲突或身份查询失败都先清掉暂存文件，绝不 os.replace。
+        if not check and output is not None and deps is not None and deps != "-":
+            try:
+                same_products = _same_output(Path(output), Path(deps))
+            except (OSError, RuntimeError, ValueError) as failure:
+                for temporary, _target in staged:
+                    _discard(temporary)
+                staged = []
+                _note("CLI003: I/O 失败: 无法确认输出与清单是否指向同一路径: " + str(failure))
+                return EXIT_IO
+            if same_products:
+                for temporary, _target in staged:
+                    _discard(temporary)
+                staged = []
+                _note("CLI002: 输出与清单指向同一路径: " + output)
+                return EXIT_USAGE
+        # F51-03：staging 可能创建了缺失的父目录（例如 missing/../entry.pxl 里的 missing），
+        # 让原本 ENOENT 的目标重新解析到已有源文件上。发布前按**落盘后**的路径再确认一次
+        # 身份与冲突；有冲突或身份查询失败就丢弃暂存文件，绝不 os.replace。
+        for label, candidate in candidates:
+            try:
+                clash = pxlcompile.conflicting_source(candidate, root, compiled.dependencies)
+            except (OSError, RuntimeError, ValueError) as failure:
+                for temporary, _target in staged:
+                    _discard(temporary)
+                staged = []
+                _note("CLI003: I/O 失败: 无法确认" + label + "是否覆盖源文件: " + str(failure))
+                return EXIT_IO
+            if clash is not None:
+                for temporary, _target in staged:
+                    _discard(temporary)
+                staged = []
+                _note("CLI002: " + label + "与源文件相同: " + candidate + "(" + clash + ")")
+                return EXIT_USAGE
         _publish(staged)
         staged = []
         if deps == "-":
@@ -741,6 +819,8 @@ def _run_legacy(args):
     sources = sorted(set(sources), key=_sort_key)
     if output is not None and len(sources) > 1:
         return _usage("-o 只允许在恰好一个输入时使用")
+    if output is not None:
+        output = publish_spelling(output)
     # -o 的值必须先按用途判一次再用：空串会被 Path("") 当成当前目录，指向一个
     # **已存在的目录**则会一路走到「临时文件 + 改名」，把内部临时文件名和改名目标
     # 一起印给使用者，退出码还是 1（"某个文件处理失败"）。这两条在 Java 侧的批量
@@ -814,9 +894,18 @@ def _run_legacy(args):
     # 每个输出都要对**所有**入口的依赖清单比一遍，然后整批拒绝——与"输出撞输入"同一类
     # 冲突（CLI002，写任何文件之前中止），而不是只跳过撞上的那一个。
     conflicts = []
+    identity_failures = []
     for source, target, _parent, _manifest in manifests:
         for other_source, _other_target, other_parent, other_manifest in manifests:
-            clash = pxlcompile.conflicting_source(target, other_parent, other_manifest)
+            try:
+                clash = pxlcompile.conflicting_source(target, other_parent, other_manifest)
+            except (OSError, RuntimeError, ValueError) as failure:
+                # F51-01：身份查询失败不能当作“不冲突”放行。整批拒绝写入（与冲突同一
+                # 屏障），作为逐文件 I/O 失败报告，不落到裸 traceback。
+                identity_failures.append(str(source) + ": I/O 失败: 无法确认输出 "
+                                         + str(target) + " 是否覆盖源文件: " + str(failure))
+                clash = None
+                break
             if clash is not None:
                 # 码放在最前：下游按 `CLI00x` 前缀分流（2026-11-14 审查 P2），Java 侧
                 # 的批量冲突也是这个形状（`texel-compiler: CLI002: <源>: 输出 …`）。
@@ -824,16 +913,20 @@ def _run_legacy(args):
                                  + " 会覆盖 " + str(other_source) + " 的编译依赖 "
                                  + clash + "（未写入）")
                 break
-    if conflicts:
+    if conflicts or identity_failures:
         # 先把解析失败的入口说出来：冲突是用法错（exit 2），但不能因此把一个"文件本身坏了"
         # 的事实藏起来——使用者修完冲突再看下一轮，等于多跑一次。
         for source, _target in planned:
             if source in broken:
                 _note(broken[source])
+        for message in identity_failures:
+            _note(message)
         for message in conflicts:
             _note(message)
-        _note("检测到 %d 处输出覆盖编译依赖，整批未写入任何文件" % len(conflicts))
-        return EXIT_USAGE
+        if conflicts:
+            _note("检测到 %d 处输出覆盖编译依赖，整批未写入任何文件" % len(conflicts))
+            return EXIT_USAGE
+        return EXIT_BATCH_FAILED
 
     if broken:
         # 预扫失败的入口说明我们**不知道它的完整依赖集**：相位 A 在读 png 素材之前就会

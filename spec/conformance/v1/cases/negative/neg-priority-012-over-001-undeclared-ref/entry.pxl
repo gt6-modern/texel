@@ -1,0 +1,1 @@
+{"format":"PXL","version":1,"encoding":"char","width":1,"height":1,"palette":["$foo"],"params":{"n":{"type":"integer","default":1},"B":{"type":"integer","default":1}},"layers":[{"name":"base","blend":"normal","ops":[{"op":"fill","slot":1}]}]}

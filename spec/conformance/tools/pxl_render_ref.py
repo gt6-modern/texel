@@ -169,10 +169,60 @@ def _decode_utf8(data):
         _fail("PXL001", "不是合法 UTF-8: %s" % (exc,))
 
 
+def _parse_decimal(text):
+    """JSON 小数字面量 → Decimal;指数超出 Decimal 可表示范围时按数学值归类。
+
+    零尾数(如 0e9999999999999999999)数学上就是 0;其余不可表示的幅度按 ±Infinity
+    处理,后续数值阶段报 PXL002(与三套生产编译器一致)。"""
+    try:
+        return decimal.Decimal(text)
+    except decimal.InvalidOperation:
+        mantissa = text.split("e")[0].split("E")[0]
+        if all(ch in "0.+-" for ch in mantissa):
+            return decimal.Decimal(0)
+        return (decimal.Decimal("-Infinity") if text.startswith("-")
+                else decimal.Decimal("Infinity"))
+
+
+class _BigInt(object):
+    """超出快速整数范围的 JSON 整数字面量:保留原始十进制文本。
+
+    不在解析阶段构造大整数:CPython 的 int<->str 转换在数千位以上是超线性的,
+    且受解释器全局位数上限约束(纯 Python decimal 内部同样走这条转换)。
+    数值阶段按量级直接拒绝,诊断直接回显原文。"""
+    __slots__ = ("text",)
+
+    def __init__(self, text):
+        self.text = text
+
+    def __repr__(self):
+        return self.text
+
+
+_INT_FAST_DIGITS = 18
+
+
+def _parse_int(text):
+    """JSON 整数字面量 → int 或 _BigInt,不受解释器全局 int<->str 位数上限影响。
+
+    Python 3.11+ 默认把 int(str) 限制在 4300 位;超过 18 位的字面量不构造 int
+    (构造与格式化都是超线性的),保留原文交给数值阶段按量级拒绝。"""
+    digits = text[1:] if text.startswith("-") else text
+    if len(digits) <= _INT_FAST_DIGITS:
+        return int(text)
+    return _BigInt(text)
+
+
+def _reject_constant(name):
+    """Python 的 json 默认接受 NaN/Infinity/-Infinity;它们不是合法 JSON(§11.2 阶段 D)。"""
+    _fail("PXL001", "不是合法 JSON: 非法常量 " + name)
+
+
 def _load_json(text):
     """阶段 3 的前半:合法 JSON。用 Decimal 解析小数字面量,以保留精确十进制。"""
     try:
-        return json.loads(text, parse_float=decimal.Decimal,
+        return json.loads(text, parse_float=_parse_decimal, parse_int=_parse_int,
+                          parse_constant=_reject_constant,
                           object_pairs_hook=_reject_duplicate_keys)
     except PxlRefError:
         raise
@@ -181,17 +231,27 @@ def _load_json(text):
 
 
 def _is_number(value):
-    return isinstance(value, (int, decimal.Decimal)) and not isinstance(value, bool)
+    return (isinstance(value, (int, decimal.Decimal, _BigInt))
+            and not isinstance(value, bool))
 
 
 def _as_int(value, where):
     """把 JSON 数转成整数;非整数值 → PXL002(§3.8 要求按原始词法精确判定)。"""
     if isinstance(value, bool) or not _is_number(value):
         _fail("PXL001", "%s 的类型不是数字" % (where,))
+    if isinstance(value, _BigInt):
+        # 超过 18 位的整数字面量:远超任何数值域上限(最大 2^24 量级),不构造 int。
+        _fail("PXL002", "%s 越出允许区间: %s" % (where, value.text))
     if isinstance(value, int):
         return value
+    if not value.is_finite():
+        _fail("PXL002", "%s 不是可表示的整数值: %s" % (where, value))
     if value != value.to_integral_value():
         _fail("PXL002", "%s 不是整数值: %s" % (where, value))
+    if not value.is_zero() and value.adjusted() > 18:
+        # 远超任何数值域上限(最大 2^24 量级):不展开成整数,避免百万位诊断与耗时。
+        # 零的 adjusted() 反映的是存储指数(0e19 → 19),数学上仍是 0,不能按量级拒绝。
+        _fail("PXL002", "%s 越出允许区间: %s" % (where, value))
     return int(value)
 
 
@@ -268,14 +328,21 @@ def _check_version(value):
     """
     if isinstance(value, bool) or not _is_number(value):
         _fail("PXL001", "version 的类型不是数字")
-    if isinstance(value, decimal.Decimal):
+    if isinstance(value, _BigInt):
+        digits = value.text[1:] if value.text.startswith("-") else value.text
+        if len(digits) > 19 or (len(digits) == 19 and digits > "9223372036854775808"):
+            _fail("PXL001", "version 超出 64 位可表示范围(§12 fail-closed)")
+        integral = int(value.text)
+    elif isinstance(value, decimal.Decimal):
         if not value.is_finite():
             _fail("PXL001", "version 不是有限数值(§12)")
         if value != value.to_integral_value():
             _fail("PXL001", "version 不是整数值(§12 fail-closed)")
         # 超过 64 位可表示范围就没有"值"可言，直接按 fail-closed 拒绝；
         # 这样既不用把巨大指数展开成整数，也不用格式化它。
-        if abs(value) > decimal.Decimal(2) ** 63:
+        # copy_abs() 不受 Decimal 上下文影响:abs(Decimal('1e1000000')) 会按默认上下文
+        # 抛 decimal.Overflow,而这里只需要一个精确的量级比较。
+        if value.copy_abs() > decimal.Decimal(2 ** 63):
             _fail("PXL001", "version 超出 64 位可表示范围(§12 fail-closed)")
         integral = int(value)
     else:
@@ -296,10 +363,35 @@ def _require_int(mapping, key, where):
     return _as_int(value, "%s.%s" % (where, key))
 
 
+#: 原生 int 分块转十进制:每块 500 位,远低于 Python 3.11+ 默认的 4300 位上限。
+_INT_TEXT_CHUNK = 500
+_INT_TEXT_BASE = 10 ** _INT_TEXT_CHUNK
+
+
+def _int_text(value):
+    """int/_BigInt → 十进制文本,不受解释器 int<->str 位数上限影响(诊断要显示完整值)。"""
+    if isinstance(value, _BigInt):
+        return value.text
+    try:
+        return str(value)
+    except ValueError:
+        # 调用方恢复了全局位数上限(原生 int 可来自 bindings 等接口):分块转十进制,
+        # 每块远小于上限,不再整串走受限制的 int->str。
+        negative = value < 0
+        magnitude = -value if negative else value
+        parts = []
+        while magnitude:
+            magnitude, remainder = divmod(magnitude, _INT_TEXT_BASE)
+            parts.append(remainder)
+        text = str(parts[-1]) + "".join(
+            "%0*d" % (_INT_TEXT_CHUNK, part) for part in reversed(parts[:-1]))
+        return "-" + text if negative else text
+
+
 def _check_range(value, bounds, where):
     low, high = bounds
     if not low <= value <= high:
-        _fail("PXL002", "%s = %d 越出 [%d, %d]" % (where, value, low, high))
+        _fail("PXL002", "%s = %s 越出 [%d, %d]" % (where, _int_text(value), low, high))
 
 
 def _check_rows(rows, where):
@@ -407,8 +499,9 @@ def parse_document(data):
     if not isinstance(raw["encoding"], str):
         _fail("PXL001", "encoding 的类型不是字符串")
 
-    width = _require_int(raw, "width", "document")
-    height = _require_int(raw, "height", "document")
+    # §11.1:阶段 3 只判类型类别;整数值与区间归阶段 6(在 encoding/token 检查之后)。
+    _require_number_type(raw, "width", "document")
+    _require_number_type(raw, "height", "document")
 
     if not isinstance(raw["palette"], list):
         _fail("PXL001", "palette 的类型不是数组")
@@ -507,6 +600,8 @@ def parse_document(data):
                                   "layers[%d].ops[%d].grid" % (layer_index, op_index))
 
     # ---- 阶段 6:数值域(文档级 + op 级) ----
+    width = _as_int(raw["width"], "document.width")
+    height = _as_int(raw["height"], "document.height")
     _check_range(width, (DIM_MIN, DIM_MAX), "width")
     _check_range(height, (DIM_MIN, DIM_MAX), "height")
     area = width * height                      # 任意精度,不依赖 32 位乘法

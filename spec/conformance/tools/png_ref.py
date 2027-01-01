@@ -70,6 +70,17 @@ def _unfilter(raw, height, stride, bpp):
 
 def decode_rgba8(data):
     """解码 PNG 字节串,返回 ``(width, height, RGBA8 字节流)``。"""
+    try:
+        return _decode_rgba8(data)
+    except PngRefError:
+        raise
+    except (struct.error, zlib.error, IndexError, ValueError) as error:
+        # 截断 IHDR、坏 IDAT 负载、过短的 tRNS 等畸形输入必须统一成 PngRefError；
+        # 让 struct/zlib/IndexError 逃出去会把门禁的逐用例失败变成整份崩溃。
+        raise PngRefError(str(error))
+
+
+def _decode_rgba8(data):
     if data[:8] != SIGNATURE:
         raise PngRefError("PNG 签名不符")
     pos = 8

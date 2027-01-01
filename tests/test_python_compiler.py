@@ -1431,11 +1431,20 @@ class PngAssetKindAndBudgetTest(unittest.TestCase):
             pngdec.decode = original
         elapsed = time.monotonic() - started
         self.assertIn("累计 PNG 解码像素数", failure.message)
-        self.assertIn("134217728", failure.message)
+        self.assertIn("20971520", failure.message)
         # 墙钟只打印、**不判定**：共享 CI 上"只解 4 张"也可能超过任何固定阈值，那种门禁不可判定。
         # 判据是上面两条确定性断言：解码次数 <= 4（spy 计数），且第 5 张起只有 IHDR。
         sys.stdout.write("\n[INFO] 像素预算判定耗时=%.3fs（解码 %d 次）\n" % (elapsed, len(calls)))
         self.assertLessEqual(len(calls), 4, "超限之后不得再解码")
+
+    def test_png_budget_precedes_later_header_error_but_not_signature(self):
+        files = many_distinct_pngs(6, 4)
+        last_path = "art/p0005.png"
+        header = files[last_path]
+        files[last_path] = header[:-1] + bytes([header[-1] ^ 1])
+        expect_failure(files, "PXL011", "第 6 张的 IHDR CRC 已超预算，不再检查")
+        files[last_path] = b""
+        expect_failure(files, "PXL009", "第 6 张仍须检查 PNG 签名")
 
     def test_png_asset_not_a_png_is_pxl009(self):
         # §11.1：声明的 kind 与实际字节不符（连 PNG 签名都没有）→ PXL009；

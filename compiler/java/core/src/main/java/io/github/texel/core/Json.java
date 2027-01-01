@@ -175,7 +175,7 @@ final class Json {
                     if (ch == '-' || (ch >= '0' && ch <= '9')) {
                         return Value.number(parseNumber());
                     }
-                    throw error("JSON 出现非法字符 '" + describe(ch) + "'");
+                    throw error("JSON 出现非法字符 '" + describeCodePoint(src.codePointAt(pos)) + "'");
             }
         }
 
@@ -287,7 +287,7 @@ final class Json {
                 case 'u':
                     return parseUnicodeEscape();
                 default:
-                    throw error("非法转义 \\" + describe(ch));
+                    throw error("非法转义 \\" + describeCodePoint(src.codePointAt(pos - 1)));
             }
         }
 
@@ -417,17 +417,23 @@ final class Json {
             return new PxlFormatException(Codes.PXL001, "JSON 语法错(偏移 " + pos + "): " + message);
         }
 
-        private static String describe(char ch) {
-            if (ch < 0x20 || ch == 0x7F) {
+        /**
+         * 按完整码点描述非法字符（与 C++ describe_code_point 同口径）：C0、DEL、C1 与
+         * U+2028/U+2029 转义成 \\uXXXX，其余原样输出。按 char 描述会把增补平面字符
+         * 截成半个代理项，编码后变成 '?'。
+         */
+        private static String describeCodePoint(int cp) {
+            if (cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F)
+                    || cp == 0x2028 || cp == 0x2029) {
                 // 不用 String.format：它受 locale 影响，而规范 §9 禁止 locale 依赖。
                 StringBuilder out = new StringBuilder(6);
                 out.append("\\u");
                 for (int shift = 12; shift >= 0; shift -= 4) {
-                    out.append("0123456789ABCDEF".charAt((ch >> shift) & 0xF));
+                    out.append("0123456789ABCDEF".charAt((cp >> shift) & 0xF));
                 }
                 return out.toString();
             }
-            return String.valueOf(ch);
+            return new String(Character.toChars(cp));
         }
 
         private static boolean isDigit(char ch) {

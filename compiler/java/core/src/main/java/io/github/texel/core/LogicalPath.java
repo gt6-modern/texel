@@ -141,6 +141,12 @@ final class LogicalPath {
         if (ch < 0x20 || ch == 0x7f) {
             return String.format("控制字符 U+%04X", Integer.valueOf(ch));
         }
+        if (Character.isSurrogate(ch)) {
+            // 孤立代理项没有合法的 UTF-8 编码：直接写出去会被编码成 '?'，
+            // 与 C++ 的 describe 一致，改用 ASCII 转义。
+            String hex = String.format("%04X", Integer.valueOf(ch));
+            return "'\\u" + hex + "' (U+" + hex + ")";
+        }
         return String.format("'%c' (U+%04X)", Character.valueOf(ch), Integer.valueOf(ch));
     }
 
