@@ -772,26 +772,41 @@ NativeKey target_key(const std::filesystem::path& target, bool as_directory = fa
       if (existing != probe) {
         std::filesystem::path rel = probe.lexically_relative(existing);
         if (verbatim && !rel.empty()) {
-          // R11-02 Windows 对称面：staging 会把缺失分量建成目录，其后的 `..` 从该分量回退。
-          // 折叠未存在后缀里的 `..`（不触碰已存在前缀与字面分量名），使
-          // `\\?\...\missing\..\entry.pxl` 在 ensure_output_parent 建目录前就判为源冲突。
+          // R11-02 Windows 对称面：staging 会把缺失分量建成目录，其后的 `..` 从该分量回退；
+          // 若还有多余的 `..`，它继续越过已存在的父目录（Python _final_write_path 同样逐段回退）。
+          // 折叠只发生在相对后缀，已存在前缀中原有的字面分量名不被规范化。
+          NativeString base = composed;
           std::vector<NativeString> kept;
           for (const auto& part : rel) {
             const NativeString& text = part.native();
             if (text.empty() || text == L".") continue;
             if (text == L"..") {
-              if (!kept.empty() && kept.back() != L"..") kept.pop_back();
-              else kept.push_back(text);
+              if (!kept.empty()) {
+                if (kept.back() != L"..") {
+                  kept.pop_back();
+                  continue;
+                }
+                kept.push_back(text);
+                continue;
+              }
+              const std::filesystem::path parent = std::filesystem::path(base).parent_path();
+              if (!parent.empty() && parent.native() != base) {
+                base = parent.native();
+              } else {
+                kept.push_back(text);
+              }
             } else {
               kept.push_back(text);
             }
           }
-          NativeString joined;
-          for (std::size_t index = 0; index < kept.size(); ++index) {
-            if (index != 0) joined.push_back(L'\\');
-            joined += kept[index];
+          composed = base;
+          for (const NativeString& piece : kept) {
+            if (!composed.empty() && composed.back() != L'\\' && composed.back() != L'/') {
+              composed.push_back(L'\\');
+            }
+            composed += piece;
           }
-          rel = std::filesystem::path(joined);
+          rel.clear();
         }
         if (!rel.empty() && rel.native() != L".") {
           if (!composed.empty() && composed.back() != L'\\' && composed.back() != L'/') {

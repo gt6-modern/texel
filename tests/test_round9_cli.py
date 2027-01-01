@@ -327,6 +327,25 @@ class CppParentAndVerbatimTest(unittest.TestCase):
                 self.assertEqual([], list(folder.glob(".texel-lock.*")))
                 self.assertEqual(ENTRY, (folder / "entry.pxl").read_text(encoding="utf-8"))
 
+    def test_verbatim_missing_dir_dotdot_pops_existing_parent(self):
+        # R11 复审 P3：sub 已存在、a 缺失时，sub\a\..\..\entry.pxl 的第二个 .. 还要越过
+        # 已存在的 sub，最终落到源文件本身；必须在建目录/加锁前判为 CLI002（与 Python 一致）。
+        for mode, opt in (("compile", "-o"), ("check", "--deps")):
+            with self.subTest(mode=mode):
+                folder = self.base / ("vb-cross-" + mode)
+                (folder / "sub").mkdir(parents=True)
+                (folder / "entry.pxl").write_text(ENTRY, encoding="utf-8")
+                request = VB + str(folder / "sub" / "a" / ".." / ".." / "entry.pxl")
+                completed = self._run([mode, "entry.pxl", "--asset-root", str(folder),
+                                       opt, request])
+                self.assertEqual(2, completed.returncode,
+                                 completed.stderr.decode("utf-8", "replace"))
+                self.assertIn(b"CLI002", completed.stderr)
+                self.assertFalse((folder / "sub" / "a").exists(),
+                                 "源冲突必须在建目录之前报出")
+                self.assertEqual([], list(folder.rglob(".texel-lock.*")))
+                self.assertEqual(ENTRY, (folder / "entry.pxl").read_text(encoding="utf-8"))
+
 
 class CppPosixLinkDotDotTest(unittest.TestCase):
     """R10-02: POSIX resolves an existing directory link before applying a following `..`."""
