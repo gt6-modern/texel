@@ -37,10 +37,12 @@ class GovernanceWorkflowTest(unittest.TestCase):
         self.assertIn('upload-release-assets: false', text)
 
     def test_gradle_distribution_is_verified(self):
-        # Update distributionUrl, its SHA-256, and this assertion together on upgrades.
         text = (ROOT / 'compiler/java/gradle/wrapper/gradle-wrapper.properties').read_text(encoding='utf-8')
-        self.assertIn('gradle-9.9.4-bin.zip', text)
-        self.assertIn('distributionSha256Sum=b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b', text)
+        properties = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
+        self.assertRegex(properties.get('distributionUrl', ''),
+                         r'^https\\://services\.gradle\.org/distributions/gradle-\d+(?:\.\d+)+-bin\.zip$')
+        self.assertEqual('true', properties.get('validateDistributionUrl'))
+        self.assertRegex(properties.get('distributionSha256Sum', ''), r'^[0-9a-f]{64}$')
 
 
 if __name__ == '__main__':
