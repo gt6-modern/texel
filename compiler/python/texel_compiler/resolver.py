@@ -461,8 +461,14 @@ def _final_write_path(path):
     verbatim = os.name == "nt" and str(p).startswith(EXTENDED_PREFIX)
     anchor = p.anchor
     if anchor:
-        cur = Path(anchor)
-        parts = p.parts[len(cur.parts):]
+        anchor_path = Path(anchor)
+        if os.name == "nt" and not getattr(p, "root", ""):
+            # F57-01：盘符相对路径（E:foo、E:..\foo）以该盘当前目录为起点。
+            # Path("E:").parent 仍是 "E:"，前导 .. 会被丢掉；先展开到真实的盘符当前目录。
+            cur = Path(os.path.abspath(anchor))
+        else:
+            cur = anchor_path
+        parts = p.parts[len(anchor_path.parts):]
     else:
         cur = Path(os.getcwd())
         parts = p.parts

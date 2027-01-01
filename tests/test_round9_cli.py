@@ -179,6 +179,125 @@ class CppParentAndVerbatimTest(unittest.TestCase):
             self.assertEqual(b"sibling data", _read_verbatim(sibling),
                              option + ": 无点兄弟不得被改写")
 
+    def test_distinct_dotted_and_plain_directories_are_not_same_target(self):
+        # R10-03：同时存在 dir 与 dir..（或尾空格目录）时，中间分量按字面目录解析；
+        # 双产物 -o dir..\a --deps dir\a 是两个不同文件，不得误报 CLI002。
+        for name in ("dir..", "dir "):
+            with self.subTest(name=name):
+                folder = self.base / ("pair-" + str(len(name)) + str(ord(name[-1])))
+                folder.mkdir()
+                plain = folder / "dir"
+                plain.mkdir()
+                os.mkdir(VB + str(folder / name))
+                first = folder / name / "a"
+                second = plain / "a"
+                completed = self._run(["compile", "entry.pxl", "--asset-root", str(self.root),
+                                       "-o", str(first), "--deps", str(second)])
+                self.assertEqual(0, completed.returncode,
+                                 completed.stderr.decode("utf-8", "replace"))
+                self.assertTrue(_read_verbatim(first).startswith(b"\x89PNG\r\n\x1a\n"))
+                self.assertTrue(_read_verbatim(second).startswith(b"entry\tpxl\tentry.pxl"))
+                self.assertFalse(os.path.samefile(str(first), str(second)))
+
+    def test_literal_dotted_output_is_not_confused_with_plain_source(self):
+        # R10-03 源冲突方向：源在普通 dir\entry.pxl，输出是字面 dir..\entry.pxl（或尾空格
+        # 目录）时必须成功写进字面目录，不能把中间目录折成 dir 误报与源相同。
+        for name in ("dir..", "dir "):
+            for mode, opt in (("compile", "-o"), ("check", "--deps")):
+                with self.subTest(name=name, mode=mode):
+                    folder = self.base / ("src-" + str(len(name)) + str(ord(name[-1])) + mode)
+                    folder.mkdir()
+                    plain = folder / "dir"
+                    plain.mkdir()
+                    source = plain / "entry.pxl"
+                    source.write_text(ENTRY, encoding="utf-8")
+                    os.mkdir(VB + str(folder / name))
+                    target = folder / name / "entry.pxl"
+                    _write_verbatim(target, b"old")
+                    completed = self._run([mode, "entry.pxl", "--asset-root", str(plain),
+                                           opt, str(target)])
+                    self.assertEqual(0, completed.returncode,
+                                     completed.stderr.decode("utf-8", "replace"))
+                    self.assertEqual(ENTRY, source.read_text(encoding="utf-8"),
+                                     "普通目录里的源不得被改写")
+                    data = _read_verbatim(target)
+                    if opt == "-o":
+                        self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+                    else:
+                        self.assertTrue(data.startswith(b"entry\tpxl\tentry.pxl"))
+
+    def test_slash_verbatim_prefix_publishes_output_and_manifest(self):
+        # R10-04：//?/E:/... 形式的扩展前缀必须与 \\?\ 同等处理，已存在父目录不得报
+        # Access denied；缺失父目录也要能创建。
+        for missing in (False, True):
+            for mode, opt in (("compile", "-o"), ("check", "--deps")):
+                with self.subTest(missing=missing, mode=mode):
+                    folder = self.base / ("slash-" + str(missing) + mode)
+                    folder.mkdir()
+                    parent = folder / "fresh" if missing else folder
+                    target = parent / ("out.png" if mode == "compile" else "deps.tsv")
+                    request = "//?/" + target.as_posix()
+                    completed = self._run([mode, "entry.pxl", "--asset-root", str(self.root),
+                                           opt, request])
+                    self.assertEqual(0, completed.returncode,
+                                     completed.stderr.decode("utf-8", "replace"))
+                    data = target.read_bytes()
+                    if mode == "compile":
+                        self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+                    else:
+                        self.assertTrue(data.startswith(b"entry\tpxl\tentry.pxl"))
+
+
+class CppPosixLinkDotDotTest(unittest.TestCase):
+    """R10-02: POSIX resolves an existing directory link before applying a following `..`."""
+
+    def setUp(self):
+        if os.name == "nt":
+            self.skipTest("POSIX 先解析目录链接再处理 .. 的语义在 Windows 上不适用")
+        self.cli = _find_cpp_cli()
+        if self.cli is None:
+            self.skipTest("texel-compiler-cpp 未构建")
+        WORK.mkdir(parents=True, exist_ok=True)
+        self.base = WORK / ("r10_posix_" + uuid.uuid4().hex[:8])
+        self.base.mkdir()
+        (self.base / "tree" / "child").mkdir(parents=True)
+        try:
+            (self.base / "link").symlink_to("tree/child", target_is_directory=True)
+        except (OSError, NotImplementedError) as failure:
+            self.skipTest("无法创建目录符号链接: " + str(failure))
+        (self.base / "entry.pxl").write_text(ENTRY, encoding="utf-8")
+        self.addCleanup(_remove_tree, self.base)
+
+    def _run(self, args):
+        return subprocess.run([str(self.cli)] + args, cwd=str(self.base),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def test_link_dotdot_output_and_manifest_resolve_through_link(self):
+        for mode, opt in (("compile", "-o"), ("check", "--deps")):
+            target = self.base / "tree" / "entry.pxl"
+            if target.exists():
+                target.unlink()
+            completed = self._run([mode, "entry.pxl", "--asset-root", ".", opt,
+                                   "link/../entry.pxl"])
+            self.assertEqual(0, completed.returncode,
+                             completed.stderr.decode("utf-8", "replace"))
+            data = target.read_bytes()
+            if mode == "compile":
+                self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+            else:
+                self.assertTrue(data.startswith(b"entry\tpxl\tentry.pxl"))
+            self.assertEqual(ENTRY, (self.base / "entry.pxl").read_text(encoding="utf-8"),
+                             "真实入口源文件必须保持原样")
+
+    def test_link_dotdot_dual_outputs_are_distinct(self):
+        completed = self._run(["compile", "entry.pxl", "--asset-root", ".",
+                               "-o", "link/../pair.png", "--deps", "pair.png"])
+        self.assertEqual(0, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+        self.assertTrue((self.base / "tree" / "pair.png").read_bytes()
+                        .startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue((self.base / "pair.png").read_bytes()
+                        .startswith(b"entry\tpxl\tentry.pxl"))
+
 
 class CppConformanceProfileSelectionTest(unittest.TestCase):
     """R9-4: profile mode follows spec/conformance/tools/profile_select.py semantics."""
@@ -279,6 +398,20 @@ class CppConformanceProfileSelectionTest(unittest.TestCase):
             "pxl-v1\t\x0ccomponents\tinclude_all\t-\n", encoding="utf-8")
         completed = self._run_runner()
         self.assertNotEqual(0, completed.returncode, "\x0c 不得被当作 tab 分隔符")
+    def test_empty_base_suite_during_include_all_is_allowed(self):
+        # R10-07：公共选择器的 include_all 只是把该 suite 索引里的用例加入集合；索引文件
+        # 存在但只有表头（空套件）不报错。缺索引仍必须拒绝（见上一条用例）。
+        (self.tmp / "CASES.tsv").write_text("case\tform\tdefect\texpected\tnotes\n", encoding="utf-8")
+        self._index(["single-fill-4x4"])
+        self._write_case("single-fill-4x4")
+        (self.tmp / "profiles.tsv").write_text(
+            "pxl-v1\tcomponents\tinclude_all\t-\npxl-v1\tbase\tinclude_all\t-\n",
+            encoding="utf-8")
+        completed = self._run_runner()
+        self.assertEqual(0, completed.returncode, completed.stderr.decode("utf-8", "replace"))
+        self.assertTrue(completed.stdout.decode("utf-8").strip().startswith("total 1 {"),
+                        completed.stdout)
+
 
 class V1OracleDottedAssetTest(unittest.TestCase):
     """R9-5: the reference oracle must read the exact directory entry named by the document."""
@@ -504,6 +637,41 @@ class JavaDottedAssetRebuildTest(unittest.TestCase):
             self.assertIn(b"CLI002", completed.stderr)
             self.assertEqual(before, _read_verbatim(dotted), "带点源必须保持原样")
 
+    def test_plain_trailing_dot_output_is_not_a_conflict_without_sibling(self):
+        # R10-05：输出用普通 Win32 拼写 paint.pxl.（无点兄弟不存在）时，实际发布会写入
+        # 无点的 paint.pxl（创建或替换兄弟）；它与逐字素材 paint.pxl. 不是同一目录项，
+        # 不得因 missing 目标的 toRealPath 保留尾点而误报 CLI002。兄弟存在或缺失都成功。
+        doc = {'format': 'PXL', 'version': 1, 'width': 1, 'height': 1, 'encoding': 'char',
+               'palette': ['FF0000FF'],
+               'layers': [{'name': 'base', 'blend': 'normal', 'ops': [{'op': 'fill', 'slot': 1}]}]}
+        entry = dict(doc, assets={'paint': {'kind': 'pxl', 'path': 'paint.pxl.'}},
+                     layers=[{'name': 'base', 'blend': 'normal',
+                              'ops': [{'op': 'stamp', 'asset': 'paint', 'x': 0, 'y': 0}]}])
+        for sibling_exists in (False, True):
+            for mode, opt in (('compile', '-o'), ('check', '--deps')):
+                with self.subTest(sibling=sibling_exists, mode=mode):
+                    folder = self.base / ('plain-dot-%s-%s' % (sibling_exists, mode))
+                    folder.mkdir()
+                    (folder / 'entry.pxl').write_text(json.dumps(entry), encoding='utf-8')
+                    literal = folder / 'paint.pxl.'
+                    _write_verbatim(literal, json.dumps(doc).encode('utf-8'))
+                    plain = folder / 'paint.pxl'
+                    if sibling_exists:
+                        plain.write_bytes(b'OLD')
+                    target = str(literal)
+                    completed = self._run_java([mode, 'entry.pxl', '--asset-root', str(folder),
+                                                opt, target])
+                    self.assertEqual(0, completed.returncode,
+                                     completed.stderr.decode('utf-8', 'replace'))
+                    self.assertEqual(json.dumps(doc).encode('utf-8'),
+                                     _read_verbatim(literal), '逐字素材必须保持原样')
+                    self.assertTrue(plain.is_file(), '普通拼写必须落到无点文件')
+                    data = plain.read_bytes()
+                    if mode == 'compile':
+                        self.assertTrue(data.startswith(b'\x89PNG\r\n\x1a\n'))
+                    else:
+                        self.assertTrue(data.startswith(b'entry\tpxl\tentry.pxl'))
+
 
 class MixedPrefixDualOutputTest(unittest.TestCase):
     """F55-01: -o and --deps naming the same not-yet-created target via different
@@ -618,6 +786,37 @@ class MixedPrefixDualOutputTest(unittest.TestCase):
         self.assertEqual(0, completed.returncode, completed.stderr.decode("utf-8", "replace"))
         self.assertTrue(_read_verbatim(dotted_dir / "out.png").startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertTrue((plain_dir / "out.png").read_bytes().startswith(b"entry\tpxl\t"))
+
+    def test_drive_relative_dotdot_matches_absolute_sibling_target(self):
+        # R10-01：在 E:\work\child 执行时 E:..\out.png 等于 E:\work\out.png；
+        # 盘符相对锚点必须先展开到该盘当前目录，再处理前导 ..，两次冲突检查才会发现
+        # 它与绝对路径 --deps 是同一目标。
+        for tag, swap in (("drive-first", False), ("drive-swapped", True)):
+            with self.subTest(tag=tag):
+                base = self.base / tag
+                work = base / "work"
+                child = work / "child"
+                child.mkdir(parents=True)
+                assets = base / "assets"
+                assets.mkdir()
+                (assets / "entry.pxl").write_text(ENTRY, encoding="utf-8")
+                drive = os.path.splitdrive(str(child))[0]
+                relative = drive + "..\\out.png"
+                absolute = str(work / "out.png")
+                output, deps = (absolute, relative) if swap else (relative, absolute)
+                environment = dict(os.environ)
+                environment["PYTHONPATH"] = str(REPO / "compiler" / "python")
+                environment["PYTHONIOENCODING"] = "utf-8"
+                completed = subprocess.run(
+                    [sys.executable, "-m", "texel_compiler", "compile", "entry.pxl",
+                     "--asset-root", str(assets), "-o", output, "--deps", deps],
+                    cwd=str(child), env=environment,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.assertEqual(2, completed.returncode,
+                                 completed.stderr.decode("utf-8", "replace"))
+                self.assertIn(b"CLI002", completed.stderr)
+                self.assertFalse((work / "out.png").exists(), "冲突场景不得写出产物")
+                self.assertEqual(["entry.pxl"], sorted(os.listdir(VB + str(assets))))
 
 
 class DirectoryLinkDotDotIdentityTest(unittest.TestCase):

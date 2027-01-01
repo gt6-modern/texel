@@ -602,7 +602,8 @@ std::uint16_t fold_unit(std::uint16_t unit) {
 // 比较键直接建立在原生表示上（Windows 是 UTF-16 码元序列，POSIX 是字节串）：此前的实现走
 // path.generic_u8string()，对含未配对代理项的 NTFS 名字直接抛 system_error（CLI001），
 // 而这类名字是合法的宿主路径。POSIX 上保持原始字节串（区分大小写）。
-NativeKey comparable_spelling(const std::filesystem::path& path, bool verbatim_hint = false) {
+NativeKey comparable_spelling(const std::filesystem::path& path, bool verbatim_hint = false,
+                              bool as_directory = false) {
   const NativeString& native = path.native();
 #ifdef _WIN32
   // \\?\ 前缀关闭了 Win32 的名字规范化：末尾的点与空格有意义（x.png. 与 x.png 是两个文件），
@@ -629,25 +630,23 @@ NativeKey comparable_spelling(const std::filesystem::path& path, bool verbatim_h
   for (const NativeChar raw : text) {
     folded.push_back(static_cast<NativeChar>(fold_unit(static_cast<std::uint16_t>(raw))));
   }
-  if (verbatim) return folded;
-  // Win32 会去掉每个路径分量末尾的点与空格（分隔符是 '\\'，也可能混入 '/'）。
-  NativeKey trimmed;
-  trimmed.reserve(folded.size());
-  std::size_t segment = 0;
-  for (std::size_t index = 0; index <= folded.size(); ++index) {
-    if (index == folded.size() || folded[index] == L'/' || folded[index] == L'\\') {
-      std::size_t stop = index;
-      while (stop > segment && (folded[stop - 1] == L'.' || folded[stop - 1] == L' ')) {
-        --stop;
-      }
-      trimmed.append(folded, segment, stop - segment);
-      if (index < folded.size()) trimmed.push_back(folded[index]);
-      segment = index + 1;
-    }
+  if (verbatim || as_directory) return folded;
+  // R10-03：Win32 普通拼写只在**末段**（真正被打开/创建的文件名）去掉末尾点与空格；
+  // 中间目录分量保留字面名字（dir..\a 的 dir.. 是字面目录，见 R9-1）。因此只裁最后
+  // 一个分隔符之后的部分；末段为空（尾随分隔符）时不裁。
+  std::size_t start = 0;
+  for (std::size_t index = 0; index < folded.size(); ++index) {
+    if (folded[index] == L'/' || folded[index] == L'\\') start = index + 1;
   }
-  return trimmed;
+  std::size_t stop = folded.size();
+  while (stop > start && (folded[stop - 1] == L'.' || folded[stop - 1] == L' ')) {
+    --stop;
+  }
+  folded.erase(stop);
+  return folded;
 #else
   (void)verbatim_hint;
+  (void)as_directory;
   return native;
 #endif
 }
@@ -704,7 +703,10 @@ NativeString real_path_of_existing(const std::filesystem::path& path) {
 // 输出目标的规范比较键：把最深的存在祖先（目标本身若存在就是它）经文件系统真实路径解析，
 // 再把尚不存在的后缀分量按词法接回。普通拼写与 \\?\ 拼写因此得到同一个键；尾点/空格
 // 仍按 comparable_spelling 的规则处理（verbatim 保留，普通拼写去掉）。
-NativeKey target_key(const std::filesystem::path& target) {
+NativeKey target_key(const std::filesystem::path& target, bool as_directory = false) {
+#ifndef _WIN32
+  (void)as_directory;
+#endif
 #ifdef _WIN32
   bool verbatim = false;
   const NativeString plain = strip_verbatim_prefix(target.native(), &verbatim);
@@ -719,11 +721,25 @@ NativeKey target_key(const std::filesystem::path& target) {
   }
 
   std::filesystem::path existing = probe;
+  std::filesystem::path probe_path = probe;
   bool found = false;
   for (;;) {
-    const auto status = std::filesystem::status(existing, code);
+    // R10-03：目标前缀在真实路径里处于中间分量位置时，Win32 保留字面尾点/尾空格
+    // （dir..\\a 的 dir..）；只有把该前缀当末段查询才会折成 dir。给目录前缀补尾随
+    // 分隔符，status 与句柄解析才会命中完整目标实际经过的那一层目录。
+    std::filesystem::path check = existing;
+    if (as_directory || existing != probe) {
+      NativeString text = check.native();
+      if (!text.empty() && text.back() != L'\\' && text.back() != L'/') {
+        text.push_back(L'\\');
+        check = std::filesystem::path(text);
+      }
+    }
+    code.clear();
+    const auto status = std::filesystem::status(check, code);
     if (!code && std::filesystem::exists(status)) {
       found = true;
+      probe_path = check;
       break;
     }
     const std::filesystem::path parent = existing.parent_path();
@@ -731,7 +747,7 @@ NativeKey target_key(const std::filesystem::path& target) {
     existing = parent;
   }
   if (found) {
-    const NativeString resolved = real_path_of_existing(existing);
+    const NativeString resolved = real_path_of_existing(probe_path);
     if (!resolved.empty()) {
       bool ignored = false;
       NativeString composed = strip_verbatim_prefix(resolved, &ignored);
@@ -744,19 +760,21 @@ NativeKey target_key(const std::filesystem::path& target) {
           composed += rel.native();
         }
       }
-      return comparable_spelling(std::filesystem::path(composed), verbatim);
+      return comparable_spelling(std::filesystem::path(composed), verbatim, as_directory);
     }
   }
   const NativeString fallback = verbatim ? plain : probe.native();
-  return comparable_spelling(std::filesystem::path(fallback), verbatim);
+  return comparable_spelling(std::filesystem::path(fallback), verbatim, as_directory);
 #else
   std::error_code code;
+  // R10-02：POSIX 链接语义是“先解析已有目录链接，再处理其后的 ..”。不能在解析
+  // 链接之前 lexically_normal()（那会把 link/../x 折成 ./x，丢掉链接目标的父目录）。
   std::filesystem::path probe = std::filesystem::absolute(target, code);
   if (code) probe = target;
-  probe = probe.lexically_normal();
   std::filesystem::path existing = probe;
   bool found = false;
   for (;;) {
+    code.clear();
     const auto status = std::filesystem::status(existing, code);
     if (!code && std::filesystem::exists(status)) {
       found = true;
@@ -775,10 +793,9 @@ NativeKey target_key(const std::filesystem::path& target) {
     }
     return resolved.native();
   }
-  return probe.native();
+  return std::filesystem::absolute(target, code).native();
 #endif
 }
-
 // 锁文件名必须是确定的原生短名（ASCII）：从比较键的原生字节取 SHA-256。
 // Windows 上取 UTF-16 码元的小端字节序列（含未配对代理项，无损、确定）；
 // POSIX 上取原始字节串。哈希结果只取决于比较键，与平台文本编码无关。
@@ -833,10 +850,9 @@ bool strict_ancestor(const std::filesystem::path& first, const std::filesystem::
 #else
   probe = std::filesystem::absolute(second, code);
   if (code) probe = second;
-  probe = probe.lexically_normal();
 #endif
   for (auto directory = probe.parent_path(); !directory.empty();) {
-    if (target_key(directory) == ancestor) return true;
+    if (target_key(directory, true) == ancestor) return true;
     auto next = directory.parent_path();
     if (next == directory) break;
     directory = std::move(next);
@@ -1247,9 +1263,16 @@ bool uses_internal_namespace(const std::filesystem::path& path) {
 bool create_parent_directories(const std::filesystem::path& parent, std::error_code* failure) {
 #ifdef _WIN32
   const NativeString& native = parent.native();
-  const bool verbatim = native.size() >= 4 && native[0] == L'\\'
+  bool verbatim = native.size() >= 4 && native[0] == L'\\'
       && ((native[1] == L'\\' && native[2] == L'?' && native[3] == L'\\')
           || (native[1] == L'?' && native[2] == L'?' && native[3] == L'\\'));
+  // R10-04：Win32 也接受正斜杠拼写的扩展前缀 `//?/...`（14b3f7f 用
+  // create_directories 时可通过）。这种拼写不能走下面的逐前缀 CreateDirectoryW
+  // 循环，否则会把根前缀/E: 当普通分量重复建目录并报 Access denied。
+  if (native.size() >= 4 && native[0] == L'/' && native[1] == L'/'
+      && native[2] == L'?' && native[3] == L'/') {
+    verbatim = true;
+  }
   if (verbatim) {
     std::filesystem::create_directories(parent, *failure);
     return !*failure;

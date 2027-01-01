@@ -1142,7 +1142,23 @@ public final class PxlCompiler {
             // 同一个文件；而尾点（\...\paint.pxl.）保留在键里，不会和无点兄弟相等。
             return foldCase(rest);
         }
-        return foldCase(realPath(path).toString());
+        java.nio.file.Path resolved = realPath(path);
+        String key = resolved.toString();
+        if (WINDOWS && resolved.getParent() != null && resolved.getFileName() != null) {
+            // R10-05：普通拼写（非 verbatim）的末段在发布/打开时会被 Win32 去掉尾点与空格。
+            // 缺失目标的 toRealPath() 失败后 realPath 保留原始尾点，会把普通 paint.pxl. 与
+            // 逐字素材 paint.pxl. 误判成同一键；按实际发布路径折叠末段（中间目录分量保持
+            // 字面，见 Dotted intermediate 的既有约定）。
+            String leaf = resolved.getFileName().toString();
+            int end = leaf.length();
+            while (end > 0 && (leaf.charAt(end - 1) == '.' || leaf.charAt(end - 1) == ' ')) {
+                end--;
+            }
+            if (end > 0 && end < leaf.length()) {
+                key = resolved.getParent().resolve(leaf.substring(0, end)).toString();
+            }
+        }
+        return foldCase(key);
     }
 
     private static final boolean WINDOWS = System.getProperty("os.name", "")

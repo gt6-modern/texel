@@ -2491,8 +2491,8 @@ def select_profile(profile):
             raise SystemExit("profiles.tsv 引用了缺少索引的 suite: " + suite
                              + " (" + str(index) + ")")
         known = set(case for case, _cells in _index_rows(suite))
-        if bucket["include_all"] and not known:
-            raise SystemExit("profiles.tsv 选中了空索引的 suite: " + suite)
+        # R10-07：公共选择器的 include_all 只是“把该 suite 索引里的用例加入集合”，空索引的
+        # suite 本身不报错（只有最终选择集为空才报错）。缺索引仍在上面的检查里拒绝。
         for case in sorted(bucket["include"] | bucket["exclude"]):
             if case not in known:
                 raise SystemExit("profiles.tsv 引用了不存在的 case: " + suite + "/" + case)

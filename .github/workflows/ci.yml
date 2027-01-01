@@ -177,6 +177,13 @@ jobs:
       - name: gradlew check
         working-directory: compiler/java
         run: ./gradlew.bat --no-daemon check -Ppython=python
+      # R10-06：冷快照上 unittest 跑在 Gradle 构建之前，Java CLI jar 尚不存在，
+      # JavaDottedAssetRebuildTest 会被跳过。jar 就绪后再跑一遍，确保真实 CLI 回归生效。
+      - name: 构建 Java CLI jar
+        working-directory: compiler/java
+        run: ./gradlew.bat --no-daemon :core:jar :cli:jar
+      - name: Java CLI 路径身份回归（jar 就绪后）
+        run: python -m unittest -v tests.test_round9_cli.JavaDottedAssetRebuildTest
       # 冲突门禁在 Windows 上跑：大小写身份（G）与 NTFS 硬链接（J/K）只有这里有意义；
       # 符号链接相关的 H/I/M 在没有特权的 runner 上会显式 SKIP。
       - name: 构建集成的冲突门禁
@@ -226,6 +233,11 @@ jobs:
           TEXEL_REQUIRE_SYMLINKS: "1"
         shell: bash
         run: ctest --test-dir build/cpp -C Release --output-on-failure
+      # R10-06：冷快照上 C++ 还没构建，CppParentAndVerbatimTest 整类被跳过；构建完成后
+      # 显式运行，确保尾点中间目录 / 盘符相对 / NT 前缀的真实 CLI 回归生效。
+      # CppPosixLinkDotDotTest 在 Linux 上覆盖链接后接 .. 的 POSIX 解析顺序（R10-02）。
+      - name: C++ CLI 路径身份回归（构建后）
+        run: python -m unittest -v tests.test_round9_cli.CppParentAndVerbatimTest tests.test_round9_cli.CppPosixLinkDotDotTest
       - name: 语料门禁
         shell: bash
         run: |
